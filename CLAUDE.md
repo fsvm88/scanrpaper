@@ -37,6 +37,13 @@ Everything durable belongs in `ai-docs/`. Treat docs as the project's long-term 
 - Public APIs of shared crates get rustdoc. Internal modules: only when *why* is non-obvious.
 - No feature flags or compatibility shims for hypothetical future needs — this project has no external users yet. Change code directly.
 
+## Codebase memory (MCP)
+
+This repo is indexed in the `codebase-memory` MCP server (project name `home-user-projects-fsvm88-scanrpaper`) — use it for structural exploration (`search_graph`, `trace_path`, `get_code_snippet`, `query_graph`, `get_architecture`) before falling back to grep, per that server's own tool guidance.
+
+- **Keep the index current.** After a session with substantive code changes (new files, renamed modules, non-trivial refactors), re-run `index_repository` on `/home/user/projects/fsvm88/scanrpaper` so the graph doesn't drift from the tree. Small edits within already-indexed files don't need a re-index (the server watches and auto-refreshes in the background per its own instructions) — but always check `index_status`/`check_index_coverage` before trusting the graph on a file you're about to act on, and re-index on demand if it looks stale.
+- Excluded by design: `.git`, `reference/` (the vendored scantpaper/gscan2pdf checkouts — not our code), `target/`, `.claude/`. That's intentional, not a gap.
+
 ## Working with the user
 
 - Exploratory prompts ("how should we…", "what about X") get a recommendation + the main trade-off in a few sentences, not a finished plan. Wait for the go-ahead before implementing.
