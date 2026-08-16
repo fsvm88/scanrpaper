@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      # Package list, from what building/testing this crate actually needs:
+      #   - libsane-dev: scanrpaper/src/sane.rs links against libsane and
+      #     libsane-sys's build.rs bindgens /usr/include/sane/sane.h.
+      #   - sane-utils: provides the SANE `test` backend the CI test suite
+      #     scans against (no real hardware in CI, see sane.rs's
+      #     sane_test_backend module).
+      #   - clang/libclang-dev: bindgen (via libsane-sys) needs libclang.
+      #   - libxkbcommon-dev, libwayland-dev: libcosmic's own build
+      #     requirement (see its own CI at pop-os/libcosmic).
+      #   - pkg-config: general build-dep discovery.
+      # If a fresh runner still fails to build, it's almost certainly a
+      # missing package here — add it and update this comment.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libsane-dev sane-utils \
+            clang libclang-dev pkg-config \
+            libxkbcommon-dev libwayland-dev
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run CI checks
+        run: ./scripts/ci.sh

@@ -150,6 +150,15 @@ fn option_numeric_values<S: WithSane>(
             let step = if quant <= 0 { 1 } else { quant } as usize;
             Ok((min..=max).step_by(step).collect())
         }
+        Some(DeviceOptionConstraint::RangeFixed { min, max, quant }) => {
+            let (min, max) = (f64::from(min), f64::from(max));
+            let step = f64::from(quant);
+            let step = if step <= 0.0 { 1.0 } else { step };
+            let count = ((max - min) / step).floor() as i32 + 1;
+            Ok((0..count.max(1))
+                .map(|i| (min + f64::from(i) * step) as i32)
+                .collect())
+        }
         _ => Err(format!("`{name}` option has no numeric constraint")),
     }
 }
@@ -282,5 +291,69 @@ fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, String>
                     "scanned grayscale buffer had the wrong size for its dimensions".to_string()
                 })
         }
+    }
+}
+
+/// CI/local smoke test against SANE's `test` backend (`man sane-test`) — no
+/// real scanner needed. Exercises the same `SaneContext` code path real
+/// hardware does: device enumeration, option-constraint discovery (the
+/// test backend's `resolution` option is a `RangeFixed`, unlike our
+/// Brother device's `ListInt` — this is what caught `option_numeric_values`
+/// missing that branch entirely, now fixed above), and a full scan.
+#[cfg(test)]
+mod sane_test_backend {
+    use super::{SaneContext, ScanRequest};
+    use std::sync::Once;
+
+    /// Points `SANE_CONFIG_DIR` at a fixture `dll.conf` containing only
+    /// `test`, so `Sane::init_no_auth()` loads solely the virtual test
+    /// backend — no real hardware probing. Must run before any
+    /// `SaneContext::new()` call in this process; `Once`-guarded since
+    /// this is the only test in the binary that touches SANE.
+    fn use_test_backend() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let config_dir = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/sane-test-config"
+            );
+            // SAFETY: single-threaded `Once`-guarded call before any other
+            // test in this binary touches SANE or reads this variable.
+            unsafe { std::env::set_var("SANE_CONFIG_DIR", config_dir) };
+        });
+    }
+
+    #[test]
+    fn lists_describes_and_scans_test_backend_device() {
+        use_test_backend();
+
+        let context = SaneContext::new().expect("SANE init against the test backend");
+        let devices = context.list_devices().expect("list_devices");
+        let device = devices
+            .iter()
+            .find(|d| d.name.starts_with("test:"))
+            .expect("sane-test backend should expose at least one `test:` device");
+
+        let capabilities = context
+            .describe_options(&device.name)
+            .expect("describe_options");
+        assert!(
+            capabilities.modes.iter().any(|m| m == "Gray"),
+            "test backend should support Gray mode, got {:?}",
+            capabilities.modes
+        );
+        assert!(
+            !capabilities.resolutions.is_empty(),
+            "test backend's resolution range should yield at least one value"
+        );
+
+        let outcome = context
+            .scan(&ScanRequest {
+                device_name: device.name.clone(),
+                mode: "Gray".to_string(),
+                resolution: capabilities.resolutions[0],
+            })
+            .expect("scan against the test backend");
+        assert!(outcome.image.width() > 0 && outcome.image.height() > 0);
     }
 }

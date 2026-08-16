@@ -30,12 +30,20 @@ Everything durable belongs in `ai-docs/`. Treat docs as the project's long-term 
 
 ## Code conventions
 
-- `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test` before declaring work done.
+- `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test` before declaring work done — or just run `./scripts/ci.sh`, which runs exactly these (see "Continuous integration" below).
 - New deps: name 2–3 alternatives, pick one, justify in an ADR or `tech-stack.md` if non-obvious. Pin versions.
 - Workspace layout: a top-level Cargo workspace; split crates along architectural boundaries (`sane` backend, image pipeline, OCR, PDF/DjVu writers, UI) once those boundaries are real. Don't pre-create empty crates.
 - Tests scale with stakes: unit tests for image-processing and format-writing logic (deterministic, easy to fixture); integration tests for the SANE backend where a virtual/test scanner (`sane-test` backend) can substitute for real hardware; UI is smoke-tested manually until a libcosmic testing story exists.
 - Public APIs of shared crates get rustdoc. Internal modules: only when *why* is non-obvious.
 - No feature flags or compatibility shims for hypothetical future needs — this project has no external users yet. Change code directly.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push/PR: `scripts/ci.sh` (fmt --check, clippy -D warnings, build, test), after installing the system packages the build needs (SANE headers, libclang for bindgen, libcosmic's own xkbcommon/wayland deps — see the workflow's comments for why each one is there).
+
+- **Run it locally without CI**: `./scripts/ci.sh` runs the exact same checks CI does — no Docker needed, fastest iteration loop.
+- **Run the actual workflow locally**: `act` (nektos/act) replays the real YAML in Docker. `.actrc` pins the runner image to `catthehacker/ubuntu:act-latest` (has apt/build tooling the default minimal act image lacks), so a bare `act` just works.
+- **No real scanner in CI.** `sane.rs`'s `sane_test_backend` test module exercises `SaneContext` (device list, option-constraint discovery, a full scan) against SANE's built-in `test` backend (`man sane-test`) via a fixture `SANE_CONFIG_DIR` (`scanrpaper/tests/fixtures/sane-test-config/dll.conf`) instead of real hardware — the `sane-test`-backend integration testing this file's "Code conventions" section called for, now implemented.
 
 ## Codebase memory (MCP)
 
