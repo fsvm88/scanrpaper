@@ -3,7 +3,7 @@
 > **Contents:** Candidate and committed crates/libraries for SANE access, imaging, OCR, and PDF/DjVu export, plus the libcosmic UI toolkit.
 > **When to read:** Adding a dependency; checking what's already committed.
 >
-> **Status:** UI, SANE, PNG/PNM imaging, the file-based document model, PDF export (image-only and searchable), DjVu export (image-only and searchable), crop/pixel adjustments, `unpaper`-based cleanup, and OCR are all committed (as of 2026-08-16, Phase 5). Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
+> **Status:** UI, SANE (with live scan progress), PNG/PNM imaging, the file-based document model, PDF export (image-only and searchable), DjVu export (image-only and searchable), crop/pixel adjustments, `unpaper`-based cleanup, and OCR are all committed (as of 2026-08-16, Phase 6 in progress). Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
 
 ## Language
 
@@ -54,4 +54,5 @@ System requirement either way: `sane` / `sane-backends` installed (provides `lib
 
 ## Concurrency / runtime
 
-- **`tokio`** (`features = ["full"]`, pulled in by the `cosmic-app-template` scaffold) — **[committed]**. libcosmic/iced's executor is tokio-backed; blocking SANE calls run via `tokio::task::spawn_blocking` from a `cosmic::task::future(async move { ... })` command, keeping the UI thread free. See `architecture.md`'s "Blocking SANE calls" section. The same pattern is the default plan for OCR calls (also blocking C-library calls) once that lands.
+- **`tokio`** (`features = ["full"]`, pulled in by the `cosmic-app-template` scaffold) — **[committed]**. libcosmic/iced's executor is tokio-backed; blocking SANE/OCR/DjVu calls run via `tokio::task::spawn_blocking` from a `cosmic::task::future(async move { ... })` (or `cosmic::task::stream`, for `StartScan`'s progress — see below) command, keeping the UI thread free. See `architecture.md`'s "Blocking SANE calls" section.
+- **`futures`** (default features) — **[committed]**, Phase 6, `app.rs`'s `StartScan`. Already present transitively (iced/cosmic pull `futures-channel`/`futures-util`/`futures-core`), added as a direct dependency for `channel::mpsc::unbounded` and `stream::{once, StreamExt::chain}` — the plumbing behind live scan progress (`cosmic::task::stream` needs an actual `Stream`, which an `UnboundedReceiver` provides natively, chained with a `stream::once` that awaits the `spawn_blocking` `JoinHandle` for the final message).

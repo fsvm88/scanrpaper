@@ -4458,6 +4458,7 @@ name = "scanrpaper"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "futures",
  "i18n-embed",
  "i18n-embed-fl",
  "image 0.25.10",

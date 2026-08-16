@@ -51,9 +51,57 @@ Per user direction, built directly as a libcosmic app rather than CLI-first:
 - Found and fixed two real bugs along the way: (1) `image`'s default PNM "Dynamic" header strategy writes PAM (`P7`) for 8-bit grayscale images, which neither `c44` nor `unpaper` accept (classic PGM/`P5` only) — fixed in both `djvu.rs` and `unpaper.rs` (the latter had the same latent bug, just never exercised until a grayscale/thresholded-page test hit it); (2) `djvm` has no invocation that exits 0 (always prints usage and exits 1 without a real command), so `djvu::is_available()` checks that the process could be *spawned* rather than its exit status.
 - Verified: permanent, hardware-independent CI tests (`djvu.rs`'s `djvu_pipeline_probe`, `app.rs`'s `export_djvu`) exercise the full write→compress→merge→OCR→embed pipeline and the atomic-rename crash-safety property; a real DjVu was also rendered to PNG (`ddjvu`) and its text extracted (`djvutxt`) for visual/manual confirmation.
 
-## Phase 6 — polish toward parity
+## Phase 6 — polish toward parity (in progress, 2026-08-16)
 
-- Batch/ADF workflows (duplex, multi-pass sessions), scan presets/profiles, remaining gscan2pdf conveniences tracked in `gaps.md`.
-- Packaging (Flatpak and/or distro packages) — revisit once the app is usable end to end.
+A broad survey of scantpaper's full feature set (menus/dialogs beyond what
+earlier phases already covered) turned this from "a few remaining items"
+into a real backlog. Landing it as a sequence of small, independently
+verified/committed slices rather than one big change — each sub-item below
+gets its own commit once implemented+tested+doc-updated, per this phase's
+own working style. Roughly prioritized low-risk/high-value first;
+high-risk items (interactive canvas UI in particular) intentionally last.
+
+**Delivered so far:**
+- ✅ Live scan progress (`sane::SaneContext::scan`'s `on_progress`
+  callback, `cosmic::task::stream`-based UI wiring) — see
+  `engineering-log.md` #7.
+
+**Backlog** (ordered, not all committed to — re-prioritize as needed):
+- Dependency-detection startup banner: scantpaper probes for every optional
+  external tool (tesseract, unpaper, djvulibre, poppler-utils, etc.) and
+  greys out/warns rather than failing at first use. scanrpaper already
+  does the per-tool `is_available()` checks (`unpaper_available`,
+  `ocr_available`, `djvu_available`) that gate their own UI — this item is
+  surfacing *why* something is greyed out (a startup warning listing what's
+  missing), not new detection logic.
+- Named scan profiles (save/load current device+mode+resolution settings).
+- Full unpaper option set (border scan/align/margin, gray/blur filters,
+  deskew-scan-direction, black/white thresholds) — mostly plumbing more
+  `unpaper` CLI flags through `UnpaperOptions`, see `gaps.md` #5.
+- Export format matrix: plain image (PNG/JPEG per-page), plain text (OCR
+  dump), TIFF. PDF/DjVu-specific extras (encryption via `qpdf`, downsample,
+  compression choice) as a follow-up once the format matrix itself exists.
+- Filename templating (strftime + metadata codes) for default export
+  filenames.
+- "View file after export" preference (auto-launch the default viewer via
+  the already-present `open` crate).
+- Unsaved-work guard on "New Session" / quit when the current session has
+  pages.
+- Zoom controls (100% / fit / in / out) on the page preview.
+- Crash-session recovery: scan for abandoned session directories under
+  `sessions_base_dir` at startup (extends `gaps.md` #3's "resume last
+  session", generalized to *any* not-explicitly-closed session, not just
+  the most recent).
+- Paper-size selector integrated into the scan dialog.
+- Split-page dialog, multi-page-selection helpers (select odd/even/blank/
+  dark pages, cut/copy/paste), and the OCR text-layer/annotation editor are
+  the highest-risk items (new interactive-canvas or multi-select UI
+  infrastructure scanrpaper doesn't have yet) — deferred to the end of this
+  phase, scoped individually when reached rather than planned in detail now.
+- Batch/ADF workflows (duplex, multi-pass sessions) — still blocked on not
+  having ADF hardware to verify against; SANE option wiring can follow the
+  existing `describe_options` pattern once there's a way to test it.
+- Packaging (Flatpak and/or distro packages) — revisit once the feature
+  set is closer to settled.
 
 Phases are sequential in intent but not a hard gate — e.g., Phase 2's UI work will likely start before Phase 1 is fully polished. Update this file when a phase boundary meaningfully shifts.

@@ -55,6 +55,9 @@ pub struct AppModel {
     selected_resolution: Option<usize>,
     /// Whether a device listing, capability query, scan, or export is in flight.
     busy: bool,
+    /// Running `0.0..=1.0` fraction of the in-flight scan, if any — drives
+    /// the "Scanning… NN%" status text. `None` outside of `StartScan`.
+    scan_progress: Option<f32>,
     /// Human-readable status line.
     status: String,
     /// The current multi-page scan session.
@@ -99,6 +102,7 @@ pub enum Message {
     SelectMode(usize),
     SelectResolution(usize),
     StartScan,
+    ScanProgress(f32),
     ScanFinished(Result<ScanOutcome, String>),
     SelectPage(usize),
     RotatePage { clockwise: bool },
@@ -194,6 +198,7 @@ impl cosmic::Application for AppModel {
             selected_mode: None,
             selected_resolution: None,
             busy: false,
+            scan_progress: None,
             status: fl!("status-idle"),
             document,
             selected_page: None,
@@ -540,19 +545,44 @@ impl cosmic::Application for AppModel {
                 };
 
                 self.busy = true;
-                self.status = fl!("status-scanning");
+                self.scan_progress = Some(0.0);
+                self.status = fl!("status-scanning-progress", percent = 0);
                 let sane_context = self.sane_context.clone();
 
-                return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || sane_context.scan(&request))
-                        .await
-                        .unwrap_or_else(|err| Err(err.to_string()));
+                // Progress updates and the final result both flow through
+                // one channel: `scan`'s `on_progress` callback pushes
+                // `ScanProgress` from inside `spawn_blocking` as bytes
+                // arrive, and once that closure returns (dropping its
+                // sender) the stream is closed and chained onto awaiting
+                // the `spawn_blocking` JoinHandle for the final
+                // `ScanFinished` — same panic-safety as the plain
+                // `.await.unwrap_or_else(...)` pattern used elsewhere,
+                // just spread across a `Task::stream` instead of one
+                // `Task::future`.
+                let (tx, rx) = futures::channel::mpsc::unbounded();
+                let handle = tokio::task::spawn_blocking(move || {
+                    sane_context.scan(&request, move |fraction| {
+                        let _ = tx.unbounded_send(Message::ScanProgress(fraction));
+                    })
+                });
+                let finished = futures::stream::once(async move {
+                    let result = handle.await.unwrap_or_else(|err| Err(err.to_string()));
                     Message::ScanFinished(result)
                 });
+                return cosmic::task::stream(futures::stream::StreamExt::chain(rx, finished));
+            }
+
+            Message::ScanProgress(fraction) => {
+                self.scan_progress = Some(fraction);
+                self.status = fl!(
+                    "status-scanning-progress",
+                    percent = ((fraction * 100.0).round() as i32)
+                );
             }
 
             Message::ScanFinished(result) => {
                 self.busy = false;
+                self.scan_progress = None;
                 match result {
                     Ok(outcome) => {
                         self.add_scanned_page(outcome);

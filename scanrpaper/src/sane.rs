@@ -62,7 +62,22 @@ impl SaneContext {
         })
     }
 
-    pub fn scan(&self, request: &ScanRequest) -> Result<ScanOutcome, String> {
+    /// Scans, calling `on_progress` with a running `0.0..=1.0` fraction
+    /// (of the current frame's expected byte count) as data arrives — SANE
+    /// exposes progress only implicitly, via how much of a frame has been
+    /// read against `FrameParameters`' declared size, not as an explicit
+    /// percentage API. Reads in `CHUNK_SIZE` pieces (`FrameReader::read_frame`)
+    /// instead of `read_full_frame` specifically to get these checkpoints;
+    /// a hand-scanner with unknown height (`params.lines == None`) would
+    /// have no total to report against, but that never applies to our
+    /// flatbed/eSCL devices, which always know their height upfront.
+    pub fn scan(
+        &self,
+        request: &ScanRequest,
+        mut on_progress: impl FnMut(f32),
+    ) -> Result<ScanOutcome, String> {
+        const CHUNK_SIZE: usize = 64 * 1024;
+
         let sane = self.sane.lock().unwrap();
         let device_name = to_sane_string(&request.device_name)?;
         let mut device = sane.connect(&device_name).map_err(|e| e.to_string())?;
@@ -77,15 +92,32 @@ impl SaneContext {
 
         let mut reader = device.scan_blocking();
         let mut buf = Vec::new();
+        let mut chunk = vec![0u8; CHUNK_SIZE];
         let mut decoder = FrameDecoder::builder()
             .decode_black_and_white_as_bytes(true)
             .build();
 
         while let Some(mut frame_reader) = reader.next_frame().map_err(|e| e.to_string())? {
+            let params = frame_reader.parameters();
+            let total_bytes = params
+                .lines
+                .map(|lines| u64::from(lines) * u64::from(params.bytes_per_line));
+
             buf.clear();
-            frame_reader
-                .read_full_frame(&mut buf)
-                .map_err(|e| e.to_string())?;
+            let mut read_bytes: u64 = 0;
+            loop {
+                match frame_reader.read_frame(&mut chunk) {
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        read_bytes += n as u64;
+                        if let Some(total) = total_bytes.filter(|&total| total > 0) {
+                            on_progress((read_bytes as f32 / total as f32).min(1.0));
+                        }
+                    }
+                    Err(err) if err.sys_status() == libsane::sys::Status::Eof => break,
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
             decoder
                 .write(&buf, frame_reader.parameters())
                 .map_err(|e| format!("failed to decode scanned frame: {e:?}"))?;
@@ -347,13 +379,25 @@ mod sane_test_backend {
             "test backend's resolution range should yield at least one value"
         );
 
+        let mut progress_updates = Vec::new();
         let outcome = context
-            .scan(&ScanRequest {
-                device_name: device.name.clone(),
-                mode: "Gray".to_string(),
-                resolution: capabilities.resolutions[0],
-            })
+            .scan(
+                &ScanRequest {
+                    device_name: device.name.clone(),
+                    mode: "Gray".to_string(),
+                    resolution: capabilities.resolutions[0],
+                },
+                |fraction| progress_updates.push(fraction),
+            )
             .expect("scan against the test backend");
         assert!(outcome.image.width() > 0 && outcome.image.height() > 0);
+        assert!(
+            !progress_updates.is_empty(),
+            "expected at least one progress callback during the scan"
+        );
+        assert!(
+            (progress_updates.last().copied().unwrap_or(0.0) - 1.0).abs() < f32::EPSILON,
+            "expected the final progress update to reach 1.0, got {progress_updates:?}"
+        );
     }
 }

@@ -15,11 +15,11 @@ scanrpaper status: ...
 
 Closed items move verbatim to `engineering-log.md` so this file stays open-only.
 
-## 1. No scan/OCR progress reporting
+## 1. No OCR/export progress reporting
 
 **Status:** open
 scantpaper/gscan2pdf behavior: progress indication during a scan/OCR pass.
-scanrpaper status: a static "Scanning…"/"Exporting…" status line with no progress fraction; see `architecture.md`'s open questions for the `Subscription`-based shape this would need. Not a correctness issue at ~6-20s per scan or a few seconds per OCR export on this device, but ADF batches or multi-page OCR exports will make it one.
+scanrpaper status: live scan progress is done (`sane::SaneContext::scan`'s `on_progress` callback, see `engineering-log.md` #7) — the status line now reads "Scanning… NN%", computed from bytes read against the frame's declared size. Export (`ocrmypdf`/`djvused`, both single subprocess calls with no incremental byte-progress hook) still shows a static "Exporting…"/"Cleaning up…" with no fraction. Not a correctness issue at a few seconds per page, but multi-page OCR exports will make it one.
 
 ## 2. DjVu: no bitonal (`cjb2`) compression, no real line-grouping in the text layer
 
