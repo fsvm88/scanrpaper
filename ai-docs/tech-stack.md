@@ -3,7 +3,7 @@
 > **Contents:** Candidate and committed crates/libraries for SANE access, imaging, OCR, and PDF/DjVu export, plus the libcosmic UI toolkit.
 > **When to read:** Adding a dependency; checking what's already committed.
 >
-> **Status:** nothing is committed yet (as of 2026-08-16) — this file lists candidates pending the first real implementation work. Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
+> **Status:** UI, SANE, and basic PNG imaging are committed (as of 2026-08-16, Phase 1); OCR and PDF/DjVu export are still candidates pending implementation. Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
 
 ## Language
 
@@ -11,7 +11,11 @@
 
 ## UI
 
-- **`libcosmic`** — **[chosen, per user direction]** the application UI toolkit, built on `iced`. Elm-architecture (Message/update/view). Younger and less documented than Gtk3/GTK3 (gscan2pdf's and scantpaper's toolkit) or mature `iced` apps — expect to read libcosmic's own source/examples more than usual. **Exception to the "pin versions" convention:** consumed as a git dependency (no crates.io releases) — pin by git `rev`, not a version string; record the pinned rev here once Step 5 (workspace scaffold) lands.
+- **`libcosmic`** — **[committed]** the application UI toolkit, built on `iced`. Elm-architecture (Message/update/view). Younger and less documented than Gtk3/GTK3 (gscan2pdf's and scantpaper's toolkit) or mature `iced` apps — expect to read libcosmic's own source/examples more than usual. **Exception to the "pin versions" convention:** consumed as a git dependency (no crates.io releases) — pinned by git `rev`, not a version string:
+  ```toml
+  libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "1f8d8786940cc6db59d412153c5a03f69a20375c" }
+  ```
+  Scaffolded via `cargo generate gh:pop-os/cosmic-app-template`, wrapped in a workspace (root `Cargo.toml`, `members = ["scanrpaper"]`) so future crates (SANE wrapper, document model, etc., see `architecture.md`) are sibling additions, not a restructuring.
 - `iced` — the underlying toolkit libcosmic wraps; relevant directly for anything libcosmic doesn't yet expose (custom widgets, subscriptions for async work).
 
 ## Scanner access (SANE)
@@ -26,10 +30,8 @@ System requirement either way: `sane` / `sane-backends` installed (provides `lib
 
 ## Imaging
 
-Candidates, none committed yet:
-
-- `image` — pure-Rust decode/encode for common raster formats, likely the base type for in-memory page images.
-- `imageproc` — rotate/threshold/basic filters on top of `image`; check whether it covers deskew or whether that needs a dedicated algorithm/crate.
+- **`image`** (`default-features = false, features = ["png"]`) — **[committed]** pure-Rust decode/encode, the base type (`DynamicImage`) for in-memory page images. PNG-only feature set for now (Phase 1's only export format); enable more codecs as export formats are added.
+- `imageproc` — candidate, not yet added. Rotate/threshold/basic filters on top of `image`; check whether it covers deskew or whether that needs a dedicated algorithm/crate.
 - unpaper-equivalent cleanup: gscan2pdf shells out to the standalone `unpaper` binary. Options: shell out similarly (simplest, matches gscan2pdf exactly), or reimplement the specific operations needed with `image`/`imageproc`. Decide once the feature is scoped — note the call in an ADR.
 
 ## OCR
@@ -47,4 +49,4 @@ Candidates, none committed yet:
 
 ## Concurrency / runtime
 
-Not yet decided — depends on how libcosmic/iced wants async work structured (subscriptions vs. a bundled `tokio` runtime for SANE I/O and OCR calls, which are both blocking C-library calls). Revisit once the SANE and OCR layers exist.
+- **`tokio`** (`features = ["full"]`, pulled in by the `cosmic-app-template` scaffold) — **[committed]**. libcosmic/iced's executor is tokio-backed; blocking SANE calls run via `tokio::task::spawn_blocking` from a `cosmic::task::future(async move { ... })` command, keeping the UI thread free. See `architecture.md`'s "Blocking SANE calls" section. The same pattern is the default plan for OCR calls (also blocking C-library calls) once that lands.

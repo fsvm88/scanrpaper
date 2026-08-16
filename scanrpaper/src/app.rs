@@ -2,18 +2,24 @@
 
 use crate::config::Config;
 use crate::fl;
+use crate::sane::{self, DeviceInfo, ScanRequest};
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
-use cosmic::iced::{Alignment, Length, Subscription, futures};
+use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::prelude::*;
-use cosmic::widget::{self, about::About, icon, menu, nav_bar};
-use futures::SinkExt;
+use cosmic::widget::{self, about::About, menu};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::path::PathBuf;
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_ICON: &[u8] = include_bytes!("../resources/icons/hicolor/scalable/apps/icon.svg");
+
+/// Fixed scan settings for this milestone — device/resolution/mode pickers
+/// come later (roadmap.md Phase 2/3). Matches what the CLI spike validated
+/// against the Brother DCP-L3520CDW over eSCL.
+const SCAN_MODE: &str = "Color";
+const SCAN_RESOLUTION_DPI: i32 = 300;
 
 /// The application model stores app-specific state used to describe its interface and
 /// drive its logic.
@@ -24,16 +30,20 @@ pub struct AppModel {
     context_page: ContextPage,
     /// The about page for this app.
     about: About,
-    /// Contains items assigned to the nav bar panel.
-    nav: nav_bar::Model,
     /// Key bindings for the application's menu bar.
     key_binds: HashMap<menu::KeyBind, MenuAction>,
     /// Configuration data that persists between application runs.
     config: Config,
-    /// Time active
-    time: u32,
-    /// Toggle the watch subscription
-    watch_is_active: bool,
+    /// SANE devices discovered by the last refresh.
+    devices: Vec<DeviceInfo>,
+    /// Index into `devices` of the currently selected scanner.
+    selected_device: Option<usize>,
+    /// Whether a device listing or scan is currently in flight.
+    busy: bool,
+    /// Human-readable status line.
+    status: String,
+    /// Preview of the most recently completed scan.
+    scanned_image: Option<widget::image::Handle>,
 }
 
 /// Messages emitted by the application and its widgets.
@@ -41,9 +51,12 @@ pub struct AppModel {
 pub enum Message {
     LaunchUrl(String),
     ToggleContextPage(ContextPage),
-    ToggleWatch,
     UpdateConfig(Config),
-    WatchTick(u32),
+    RefreshDevices,
+    DevicesLoaded(Result<Vec<DeviceInfo>, String>),
+    SelectDevice(usize),
+    StartScan,
+    ScanFinished(Result<(widget::image::Handle, PathBuf), String>),
 }
 
 /// Create a COSMIC application from the app model
@@ -58,7 +71,7 @@ impl cosmic::Application for AppModel {
     type Message = Message;
 
     /// Unique identifier in RDNN (reverse domain name notation) format.
-    const APP_ID: &'static str = "dev.mmurphy.Test";
+    const APP_ID: &'static str = "io.github.fsvm88.scanrpaper";
 
     fn core(&self) -> &cosmic::Core {
         &self.core
@@ -73,25 +86,6 @@ impl cosmic::Application for AppModel {
         core: cosmic::Core,
         _flags: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
-        // Create a nav bar with three page items.
-        let mut nav = nav_bar::Model::default();
-
-        nav.insert()
-            .text(fl!("page-id", num = 1))
-            .data::<Page>(Page::Page1)
-            .icon(icon::from_name("applications-science-symbolic"))
-            .activate();
-
-        nav.insert()
-            .text(fl!("page-id", num = 2))
-            .data::<Page>(Page::Page2)
-            .icon(icon::from_name("applications-system-symbolic"));
-
-        nav.insert()
-            .text(fl!("page-id", num = 3))
-            .data::<Page>(Page::Page3)
-            .icon(icon::from_name("applications-games-symbolic"));
-
         // Create the about widget
         let about = About::default()
             .name(fl!("app-title"))
@@ -105,29 +99,26 @@ impl cosmic::Application for AppModel {
             core,
             context_page: ContextPage::default(),
             about,
-            nav,
             key_binds: HashMap::new(),
             // Optional configuration file for an application.
             config: cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
                 .map(|context| match Config::get_entry(&context) {
                     Ok(config) => config,
-                    Err((_errors, config)) => {
-                        // for why in errors {
-                        //     tracing::error!(%why, "error loading app config");
-                        // }
-
-                        config
-                    }
+                    Err((_errors, config)) => config,
                 })
                 .unwrap_or_default(),
-            time: 0,
-            watch_is_active: false,
+            devices: Vec::new(),
+            selected_device: None,
+            busy: false,
+            status: fl!("status-idle"),
+            scanned_image: None,
         };
 
         // Create a startup command that sets the window title.
-        let command = app.update_title();
+        let title_command = app.update_title();
+        let refresh_command = app.update(Message::RefreshDevices);
 
-        (app, command)
+        (app, Task::batch([title_command, refresh_command]))
     }
 
     /// Elements to pack at the start of the header bar.
@@ -141,11 +132,6 @@ impl cosmic::Application for AppModel {
         )]);
 
         vec![menu_bar.into()]
-    }
-
-    /// Enables the COSMIC application to create a nav bar with this model.
-    fn nav_model(&self) -> Option<&nav_bar::Model> {
-        Some(&self.nav)
     }
 
     /// Display a context drawer if the context page is requested.
@@ -164,71 +150,51 @@ impl cosmic::Application for AppModel {
     }
 
     /// Describes the interface based on the current state of the application model.
-    ///
-    /// Application events will be processed through the view. Any messages emitted by
-    /// events received by widgets will be passed to the update method.
     fn view(&self) -> Element<'_, Self::Message> {
         let space_s = cosmic::theme::spacing().space_s;
-        let content: Element<_> = match self.nav.active_data::<Page>().unwrap() {
-            Page::Page1 => {
-                let header = widget::row::with_capacity(2)
-                    .push(widget::text::title1(fl!("welcome")))
-                    .push(widget::text::title3(fl!("page-id", num = 1)))
-                    .align_y(Alignment::End)
-                    .spacing(space_s);
 
-                let counter_label = ["Watch: ", self.time.to_string().as_str()].concat();
-                let section = cosmic::widget::settings::section().add(
-                    cosmic::widget::settings::item::builder(counter_label).control(
-                        widget::button::text(if self.watch_is_active {
-                            "Stop"
-                        } else {
-                            "Start"
-                        })
-                        .on_press(Message::ToggleWatch),
-                    ),
-                );
+        let device_names: Vec<String> = self
+            .devices
+            .iter()
+            .map(|d| format!("{} {} ({})", d.vendor, d.model, d.name))
+            .collect();
 
-                widget::column::with_capacity(2)
-                    .push(header)
-                    .push(section)
-                    .spacing(space_s)
-                    .height(Length::Fill)
-                    .into()
-            }
+        let device_row = widget::row::with_capacity(3)
+            .push(widget::dropdown(
+                device_names,
+                self.selected_device,
+                Message::SelectDevice,
+            ))
+            .push(
+                widget::button::standard(fl!("refresh-devices"))
+                    .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
+            )
+            .push(
+                widget::button::suggested(fl!("scan-button")).on_press_maybe(
+                    (!self.busy && self.selected_device.is_some()).then_some(Message::StartScan),
+                ),
+            )
+            .spacing(space_s)
+            .align_y(Alignment::Center);
 
-            Page::Page2 => {
-                let header = widget::row::with_capacity(2)
-                    .push(widget::text::title1(fl!("welcome")))
-                    .push(widget::text::title3(fl!("page-id", num = 2)))
-                    .align_y(Alignment::End)
-                    .spacing(space_s);
+        let status_row =
+            widget::row::with_capacity(1).push(widget::text::body(self.status.clone()));
 
-                widget::column::with_capacity(1)
-                    .push(header)
-                    .spacing(space_s)
-                    .height(Length::Fill)
-                    .into()
-            }
+        let mut content = widget::column::with_capacity(3)
+            .push(device_row)
+            .push(status_row)
+            .spacing(space_s);
 
-            Page::Page3 => {
-                let header = widget::row::with_capacity(2)
-                    .push(widget::text::title1(fl!("welcome")))
-                    .push(widget::text::title3(fl!("page-id", num = 3)))
-                    .align_y(Alignment::End)
-                    .spacing(space_s);
+        if let Some(handle) = &self.scanned_image {
+            content = content.push(
+                widget::image(handle.clone())
+                    .width(Length::Fixed(500.0))
+                    .height(Length::Shrink),
+            );
+        }
 
-                widget::column::with_capacity(1)
-                    .push(header)
-                    .spacing(space_s)
-                    .height(Length::Fill)
-                    .into()
-            }
-        };
-
-        widget::container(content)
-            .width(600)
-            .height(Length::Fill)
+        widget::container(content.height(Length::Fill))
+            .width(700)
             .apply(widget::container)
             .width(Length::Fill)
             .align_x(Horizontal::Center)
@@ -237,65 +203,19 @@ impl cosmic::Application for AppModel {
     }
 
     /// Register subscriptions for this application.
-    ///
-    /// Subscriptions are long-running async tasks running in the background which
-    /// emit messages to the application through a channel. They can be dynamically
-    /// stopped and started conditionally based on application state, or persist
-    /// indefinitely.
     fn subscription(&self) -> Subscription<Self::Message> {
-        // Add subscriptions which are always active.
-        let mut subscriptions = vec![
-            // Watch for application configuration changes.
-            self.core()
-                .watch_config::<Config>(Self::APP_ID)
-                .map(|update| {
-                    // for why in update.errors {
-                    //     tracing::error!(?why, "app config error");
-                    // }
-
-                    Message::UpdateConfig(update.config)
-                }),
-        ];
-
-        // Conditionally enables a timer that emits a message every second.
-        if self.watch_is_active {
-            subscriptions.push(Subscription::run(|| {
-                cosmic::iced::stream::channel(1, |mut emitter: futures::channel::mpsc::Sender<_>| async move {
-                    let mut time = 1;
-                    let mut interval = tokio::time::interval(Duration::from_secs(1));
-
-                    loop {
-                        interval.tick().await;
-                        _ = emitter.send(Message::WatchTick(time)).await;
-                        time += 1;
-                    }
-                })
-            }));
-        }
-
-        Subscription::batch(subscriptions)
+        self.core()
+            .watch_config::<Config>(Self::APP_ID)
+            .map(|update| Message::UpdateConfig(update.config))
     }
 
     /// Handles messages emitted by the application and its widgets.
-    ///
-    /// Tasks may be returned for asynchronous execution of code in the background
-    /// on the application's async runtime.
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
         match message {
-            Message::WatchTick(time) => {
-                self.time = time;
-            }
-
-            Message::ToggleWatch => {
-                self.watch_is_active = !self.watch_is_active;
-            }
-
             Message::ToggleContextPage(context_page) => {
                 if self.context_page == context_page {
-                    // Close the context drawer if the toggled context page is the same.
                     self.core.window.show_context = !self.core.window.show_context;
                 } else {
-                    // Open the context drawer to display the requested context page.
                     self.context_page = context_page;
                     self.core.window.show_context = true;
                 }
@@ -311,42 +231,105 @@ impl cosmic::Application for AppModel {
                     eprintln!("failed to open {url:?}: {err}");
                 }
             },
+
+            Message::RefreshDevices => {
+                self.busy = true;
+                self.status = fl!("status-listing");
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(sane::list_devices)
+                        .await
+                        .unwrap_or_else(|err| Err(err.to_string()));
+                    Message::DevicesLoaded(result)
+                });
+            }
+
+            Message::DevicesLoaded(result) => {
+                self.busy = false;
+                match result {
+                    Ok(devices) => {
+                        self.selected_device = (!devices.is_empty()).then_some(0);
+                        self.status = if devices.is_empty() {
+                            fl!("no-devices")
+                        } else {
+                            fl!("status-idle")
+                        };
+                        self.devices = devices;
+                    }
+                    Err(message) => {
+                        self.status = fl!("status-error", message = message);
+                    }
+                }
+            }
+
+            Message::SelectDevice(index) => {
+                self.selected_device = Some(index);
+            }
+
+            Message::StartScan => {
+                let Some(device) = self
+                    .selected_device
+                    .and_then(|index| self.devices.get(index))
+                else {
+                    return Task::none();
+                };
+
+                self.busy = true;
+                self.status = fl!("status-scanning");
+
+                let request = ScanRequest {
+                    device_name: device.name.clone(),
+                    mode: SCAN_MODE.to_string(),
+                    resolution: SCAN_RESOLUTION_DPI,
+                };
+
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let image = sane::scan(&request)?;
+                        let rgba = image.to_rgba8();
+                        let (width, height) = (rgba.width(), rgba.height());
+                        let handle =
+                            widget::image::Handle::from_rgba(width, height, rgba.into_raw());
+
+                        let path = std::env::current_dir()
+                            .unwrap_or_default()
+                            .join("scanrpaper-scan.png");
+                        image.save(&path).map_err(|err| err.to_string())?;
+
+                        Ok((handle, path))
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string()));
+
+                    Message::ScanFinished(result)
+                });
+            }
+
+            Message::ScanFinished(result) => {
+                self.busy = false;
+                match result {
+                    Ok((handle, path)) => {
+                        self.scanned_image = Some(handle);
+                        self.status = fl!("status-saved", path = path.display().to_string());
+                    }
+                    Err(message) => {
+                        self.status = fl!("status-error", message = message);
+                    }
+                }
+            }
         }
         Task::none()
-    }
-
-    /// Called when a nav item is selected.
-    fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<cosmic::Action<Self::Message>> {
-        // Activate the page in the model.
-        self.nav.activate(id);
-
-        self.update_title()
     }
 }
 
 impl AppModel {
     /// Updates the header and window titles.
     pub fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
-        let mut window_title = fl!("app-title");
-
-        if let Some(page) = self.nav.text(self.nav.active()) {
-            window_title.push_str(" — ");
-            window_title.push_str(page);
-        }
-
         if let Some(id) = self.core.main_window_id() {
-            self.set_window_title(window_title, id)
+            self.set_window_title(fl!("app-title"), id)
         } else {
             Task::none()
         }
     }
-}
-
-/// The page to display in the application.
-pub enum Page {
-    Page1,
-    Page2,
-    Page3,
 }
 
 /// The context page to display in the context drawer.

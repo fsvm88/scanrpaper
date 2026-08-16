@@ -5,20 +5,23 @@
 
 Coarse, not a sprint plan — see `gaps.md` for the fine-grained, living list of parity gaps.
 
-## Phase 0 — project setup (current)
+## Phase 0 — project setup ✅ done (2026-08-16)
 
-- Instructions and `ai-docs/` skeleton (this).
-- Cargo workspace scaffold.
-- Pick and commit the SANE binding, confirm it can enumerate a real or test-mode (`sane-test` backend) device.
+- Instructions and `ai-docs/` skeleton.
+- Cargo workspace scaffold (`cosmic-app-template`-generated `scanrpaper` binary crate).
+- Picked and committed the SANE binding (`libsane-rs`, ADR 0001), confirmed against a real network scanner (Brother DCP-L3520CDW over eSCL) — no `sane-test` needed since real hardware was available from the start.
 
-## Phase 1 — minimal scan-to-file loop
+## Phase 1 — minimal scan-to-file loop ✅ done (2026-08-16), merged with Phase 2's shell
 
-- SANE device discovery, open a session, run a scan at a fixed resolution/mode.
-- Single-page in-memory image, save to a plain image file (PNG). No UI polish, no OCR, no multi-page yet — prove the SANE→image path end to end, ideally headless/CLI before the libcosmic shell exists.
+Per user direction, built directly as a libcosmic app rather than CLI-first:
 
-## Phase 2 — libcosmic shell + page manager
+- SANE device discovery (`escl` network backend included — `local_only=false` is required, see `sane.rs`), a scan at fixed settings (Color/300dpi), single-page in-memory image, displayed in the window and saved to PNG.
+- UI stays responsive during a real scan (`spawn_blocking` + `cosmic::task::future`, see `architecture.md`).
+- Found and fixed a real `libsane-rs` bug along the way: iterating option descriptors blindly segfaults on `SANE_TYPE_GROUP` entries (null `name` pointer) — see `sane.rs`'s `find_option`.
 
-- Minimal libcosmic app: device/settings panel, scan button, single preview.
+## Phase 2 — page manager (next)
+
+- Device/resolution/mode settings UI (currently hardcoded to Color/300dpi).
 - Page/document model with multi-page support: scan multiple pages into one session, thumbnail strip, reorder/delete/rotate.
 - Export multi-page document as PDF (image-only, no text layer yet).
 
