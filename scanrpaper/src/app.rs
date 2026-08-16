@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::config::Config;
+use crate::config::{Config, ScanProfile};
 use crate::djvu;
 use crate::document::{Adjustments, CropRect, Document};
 use crate::fl;
@@ -40,6 +40,20 @@ pub struct AppModel {
     key_binds: HashMap<menu::KeyBind, MenuAction>,
     /// Configuration data that persists between application runs.
     config: Config,
+    /// Handle used to write `config` back to disk (`config` itself is just
+    /// data — `CosmicConfigEntry::write_entry` needs this separately-held
+    /// I/O context). `None` if `cosmic_config::Config::new` failed (e.g. no
+    /// writable config directory); profile save/delete becomes a no-op
+    /// rather than a crash in that case.
+    config_handler: Option<cosmic_config::Config>,
+    /// Name typed into the "save profile" field, not yet saved.
+    profile_name_input: String,
+    /// Index into `config.profiles` of the profile shown in the dropdown.
+    selected_profile: Option<usize>,
+    /// Mode/resolution a profile asked for, applied once `CapabilitiesLoaded`
+    /// for the matching device lands (profile selection triggers a device
+    /// switch, which is async — see `Message::SelectProfile`).
+    pending_profile_settings: Option<(String, i32)>,
     /// Where new session directories are created (see `Document::new`).
     sessions_base_dir: PathBuf,
     /// The process's single SANE session — see ADR 0004 for why this must
@@ -135,6 +149,10 @@ pub enum Message {
     ExportDjvu,
     ExportDjvuPathChosen(Option<PathBuf>),
     ExportDjvuFinished(Result<PathBuf, String>),
+    SetProfileNameInput(String),
+    SaveProfile,
+    SelectProfile(usize),
+    DeleteProfile,
 }
 
 /// Create a COSMIC application from the app model
@@ -185,19 +203,29 @@ impl cosmic::Application for AppModel {
             std::process::exit(1);
         }));
 
+        // Optional configuration file for an application. `config_handler`
+        // is kept around (not just the loaded `config` data) so profile
+        // save/delete can write back to it later.
+        let config_handler = cosmic_config::Config::new(Self::APP_ID, Config::VERSION).ok();
+        let config = config_handler
+            .as_ref()
+            .map(|handler| match Config::get_entry(handler) {
+                Ok(config) => config,
+                Err((_errors, config)) => config,
+            })
+            .unwrap_or_default();
+
         // Construct the app model with the runtime's core.
         let mut app = AppModel {
             core,
             context_page: ContextPage::default(),
             about,
             key_binds: HashMap::new(),
-            // Optional configuration file for an application.
-            config: cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
-                .map(|context| match Config::get_entry(&context) {
-                    Ok(config) => config,
-                    Err((_errors, config)) => config,
-                })
-                .unwrap_or_default(),
+            config,
+            config_handler,
+            profile_name_input: String::new(),
+            selected_profile: None,
+            pending_profile_settings: None,
             sessions_base_dir,
             sane_context,
             devices: Vec::new(),
@@ -314,6 +342,38 @@ impl cosmic::Application for AppModel {
             .spacing(space_s)
             .align_y(Alignment::Center);
 
+        let profile_names: Vec<String> = self
+            .config
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let profile_row = widget::row::with_capacity(4)
+            .push(widget::dropdown(
+                profile_names,
+                self.selected_profile,
+                Message::SelectProfile,
+            ))
+            .push(
+                widget::button::destructive(fl!("delete-profile")).on_press_maybe(
+                    self.selected_profile
+                        .is_some()
+                        .then_some(Message::DeleteProfile),
+                ),
+            )
+            .push(
+                widget::text_input(fl!("profile-name-placeholder"), &self.profile_name_input)
+                    .on_input(Message::SetProfileNameInput),
+            )
+            .push(
+                widget::button::suggested(fl!("save-profile")).on_press_maybe(
+                    (!self.profile_name_input.trim().is_empty() && self.selected_device.is_some())
+                        .then_some(Message::SaveProfile),
+                ),
+            )
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
         let scan_row = widget::row::with_capacity(2)
             .push(
                 widget::button::standard(fl!("refresh-devices"))
@@ -380,7 +440,7 @@ impl cosmic::Application for AppModel {
             );
         }
 
-        let mut content = widget::column::with_capacity(7).spacing(space_s);
+        let mut content = widget::column::with_capacity(8).spacing(space_s);
 
         if !self.missing_dependencies.is_empty() {
             content = content.push(widget::text::body(fl!(
@@ -391,6 +451,7 @@ impl cosmic::Application for AppModel {
 
         content = content
             .push(device_row)
+            .push(profile_row)
             .push(scan_row)
             .push(session_row)
             .push(status_row)
@@ -541,18 +602,28 @@ impl cosmic::Application for AppModel {
                 self.busy = false;
                 match result {
                     Ok(capabilities) => {
-                        self.selected_mode = capabilities.modes.iter().position(|m| m == "Color");
-                        self.selected_resolution = capabilities
-                            .resolutions
-                            .iter()
-                            .position(|dpi| *dpi == 300)
-                            .or(Some(0));
+                        if let Some((mode, resolution)) = self.pending_profile_settings.take() {
+                            self.selected_mode = capabilities.modes.iter().position(|m| *m == mode);
+                            self.selected_resolution = capabilities
+                                .resolutions
+                                .iter()
+                                .position(|dpi| *dpi == resolution);
+                        } else {
+                            self.selected_mode =
+                                capabilities.modes.iter().position(|m| m == "Color");
+                            self.selected_resolution = capabilities
+                                .resolutions
+                                .iter()
+                                .position(|dpi| *dpi == 300)
+                                .or(Some(0));
+                        }
                         if self.selected_mode.is_none() && !capabilities.modes.is_empty() {
                             self.selected_mode = Some(0);
                         }
                         self.capabilities = capabilities;
                     }
                     Err(message) => {
+                        self.pending_profile_settings = None;
                         self.status = fl!("status-error", message = message);
                     }
                 }
@@ -564,6 +635,73 @@ impl cosmic::Application for AppModel {
 
             Message::SelectResolution(index) => {
                 self.selected_resolution = Some(index);
+            }
+
+            Message::SetProfileNameInput(text) => {
+                self.profile_name_input = text;
+            }
+
+            Message::SaveProfile => {
+                let name = self.profile_name_input.trim().to_string();
+                let device = self.selected_device.and_then(|i| self.devices.get(i));
+                let mode = self
+                    .selected_mode
+                    .and_then(|i| self.capabilities.modes.get(i));
+                let resolution = self
+                    .selected_resolution
+                    .and_then(|i| self.capabilities.resolutions.get(i));
+                if !name.is_empty()
+                    && let (Some(device), Some(mode), Some(resolution)) = (device, mode, resolution)
+                {
+                    let profile = ScanProfile {
+                        name,
+                        device_name: device.name.clone(),
+                        mode: mode.clone(),
+                        resolution: *resolution,
+                    };
+                    if let Some(existing) = self
+                        .config
+                        .profiles
+                        .iter_mut()
+                        .find(|p| p.name == profile.name)
+                    {
+                        *existing = profile;
+                    } else {
+                        self.config.profiles.push(profile);
+                    }
+                    if let Some(handler) = &self.config_handler {
+                        let _ = self.config.write_entry(handler);
+                    }
+                    self.profile_name_input.clear();
+                }
+            }
+
+            Message::SelectProfile(index) => {
+                self.selected_profile = Some(index);
+                let Some(profile) = self.config.profiles.get(index) else {
+                    return Task::none();
+                };
+                let Some(device_index) = self
+                    .devices
+                    .iter()
+                    .position(|d| d.name == profile.device_name)
+                else {
+                    self.status = fl!("status-error", message = "profile-device-not-found");
+                    return Task::none();
+                };
+                self.pending_profile_settings = Some((profile.mode.clone(), profile.resolution));
+                return self.update(Message::SelectDevice(device_index));
+            }
+
+            Message::DeleteProfile => {
+                if let Some(index) = self.selected_profile.take()
+                    && index < self.config.profiles.len()
+                {
+                    self.config.profiles.remove(index);
+                    if let Some(handler) = &self.config_handler {
+                        let _ = self.config.write_entry(handler);
+                    }
+                }
             }
 
             Message::StartScan => {

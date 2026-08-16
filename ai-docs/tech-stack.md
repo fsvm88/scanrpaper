@@ -52,6 +52,10 @@ System requirement either way: `sane` / `sane-backends` installed (provides `lib
 
 - **`serde`** + **`serde_json`** — **[committed]**. `document.rs`'s `Manifest` (page order, per-page rotation) serializes to `manifest.json` inside each session directory, written via temp-file-then-atomic-`rename()` for crash safety. Chosen over SQLite (scantpaper's approach) per explicit user direction: less complexity, no binary-format corruption risk, and the atomic-rename pattern gives the same all-or-nothing durability without a DB dependency.
 
+## App configuration
+
+- **`cosmic_config`** (re-exported via `cosmic::cosmic_config`, `cosmic-app-template` scaffold) — **[committed]**. `config.rs`'s `Config` (`#[derive(CosmicConfigEntry)]`) persists `profiles: Vec<ScanProfile>` (Phase 6, named scan profiles) to a per-app RON file. `app.rs` holds the loaded `Config` and the `cosmic_config::Config` I/O handle (`config_handler`) as two separate fields — the derive's `write_entry`/`get_entry` need the handle, not just the deserialized data — and treats a handle-construction failure (`Config::new` returning `Err`, e.g. no writable config dir) as `config_handler: None`, making profile save/delete a silent no-op rather than a crash.
+
 ## Concurrency / runtime
 
 - **`tokio`** (`features = ["full"]`, pulled in by the `cosmic-app-template` scaffold) — **[committed]**. libcosmic/iced's executor is tokio-backed; blocking SANE/OCR/DjVu calls run via `tokio::task::spawn_blocking` from a `cosmic::task::future(async move { ... })` (or `cosmic::task::stream`, for `StartScan`'s progress — see below) command, keeping the UI thread free. See `architecture.md`'s "Blocking SANE calls" section.

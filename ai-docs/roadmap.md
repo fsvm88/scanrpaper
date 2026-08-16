@@ -66,9 +66,9 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   callback, `cosmic::task::stream`-based UI wiring) — see
   `engineering-log.md` #7.
 - ✅ Dependency-detection startup banner — see `engineering-log.md` #8.
+- ✅ Named scan profiles — see `engineering-log.md` #9.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Named scan profiles (save/load current device+mode+resolution settings).
 - Full unpaper option set (border scan/align/margin, gray/blur filters,
   deskew-scan-direction, black/white thresholds) — mostly plumbing more
   `unpaper` CLI flags through `UnpaperOptions`, see `gaps.md` #5.

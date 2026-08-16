@@ -39,3 +39,6 @@ apply = Apply
 ocr-enable = OCR
 export-djvu = Export to DjVu
 missing-dependencies = Missing optional tools: { $tools } — related features are disabled.
+save-profile = Save Profile
+delete-profile = Delete Profile
+profile-name-placeholder = Profile name
