@@ -65,15 +65,9 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - ✅ Live scan progress (`sane::SaneContext::scan`'s `on_progress`
   callback, `cosmic::task::stream`-based UI wiring) — see
   `engineering-log.md` #7.
+- ✅ Dependency-detection startup banner — see `engineering-log.md` #8.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Dependency-detection startup banner: scantpaper probes for every optional
-  external tool (tesseract, unpaper, djvulibre, poppler-utils, etc.) and
-  greys out/warns rather than failing at first use. scanrpaper already
-  does the per-tool `is_available()` checks (`unpaper_available`,
-  `ocr_available`, `djvu_available`) that gate their own UI — this item is
-  surfacing *why* something is greyed out (a startup warning listing what's
-  missing), not new detection logic.
 - Named scan profiles (save/load current device+mode+resolution settings).
 - Full unpaper option set (border scan/align/margin, gray/blur filters,
   deskew-scan-direction, black/white thresholds) — mostly plumbing more

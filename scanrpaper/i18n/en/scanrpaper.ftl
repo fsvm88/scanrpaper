@@ -38,3 +38,4 @@ unpaper-noisefilter = Remove noise
 apply = Apply
 ocr-enable = OCR
 export-djvu = Export to DjVu
+missing-dependencies = Missing optional tools: { $tools } — related features are disabled.

@@ -87,6 +87,14 @@ pub struct AppModel {
     ocr_enabled: bool,
     /// Whether the djvulibre tools were found on `$PATH` at startup.
     djvu_available: bool,
+    /// Human-readable names of optional external tools not found at
+    /// startup (`unpaper`, `ocrmypdf`, `djvulibre`) — drives a small
+    /// warning banner explaining why the corresponding UI is greyed out,
+    /// rather than leaving the user to guess. Mirrors scantpaper's
+    /// dependency-check pattern (`session_mixins.py`'s `_check_dependencies`),
+    /// but doesn't add any new detection: it just surfaces the
+    /// `*_available` checks each feature already gates itself on.
+    missing_dependencies: Vec<String>,
 }
 
 /// Messages emitted by the application and its widgets.
@@ -213,7 +221,18 @@ impl cosmic::Application for AppModel {
             selected_ocr_language: None,
             ocr_enabled: false,
             djvu_available: djvu::is_available(),
+            missing_dependencies: Vec::new(),
         };
+        if !app.unpaper_available {
+            app.missing_dependencies.push("unpaper".to_string());
+        }
+        if !app.ocr_available {
+            app.missing_dependencies
+                .push("tesseract/ocrmypdf".to_string());
+        }
+        if !app.djvu_available {
+            app.missing_dependencies.push("djvulibre".to_string());
+        }
         if app.ocr_available {
             app.ocr_languages = ocr::list_languages().unwrap_or_default();
             app.selected_ocr_language = app.ocr_languages.iter().position(|lang| lang == "eng").or(
@@ -361,13 +380,21 @@ impl cosmic::Application for AppModel {
             );
         }
 
-        let mut content = widget::column::with_capacity(6)
+        let mut content = widget::column::with_capacity(7).spacing(space_s);
+
+        if !self.missing_dependencies.is_empty() {
+            content = content.push(widget::text::body(fl!(
+                "missing-dependencies",
+                tools = self.missing_dependencies.join(", ")
+            )));
+        }
+
+        content = content
             .push(device_row)
             .push(scan_row)
             .push(session_row)
             .push(status_row)
-            .push(thumbnail_strip)
-            .spacing(space_s);
+            .push(thumbnail_strip);
 
         if let Some(handle) = &self.preview {
             let page_count = self.document.pages().len();
