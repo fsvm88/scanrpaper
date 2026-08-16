@@ -3,7 +3,7 @@
 > **Contents:** Candidate and committed crates/libraries for SANE access, imaging, OCR, and PDF/DjVu export, plus the libcosmic UI toolkit.
 > **When to read:** Adding a dependency; checking what's already committed.
 >
-> **Status:** UI, SANE, and basic PNG imaging are committed (as of 2026-08-16, Phase 1); OCR and PDF/DjVu export are still candidates pending implementation. Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
+> **Status:** UI, SANE, PNG imaging, the file-based document model, and image-only PDF export are committed (as of 2026-08-16, Phase 2). OCR and DjVu export remain candidates pending implementation. Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
 
 ## Language
 
@@ -42,10 +42,12 @@ System requirement: `tesseract` + language data (`tesseract-ocr`, `tesseract-dat
 
 ## PDF / DjVu export
 
-Candidates, none committed yet:
-
-- PDF writing: `printpdf` or `lopdf` — need a searchable-text-layer story (embedding positioned OCR text under/over the image), check which crate supports that cleanly before choosing.
+- **`printpdf`** (`features = ["embedded_images"]`) — **[committed]**, see `decisions/0003-pdf-crate.md`. Image-only export (`export.rs`): each page placed on a PDF page sized to its true pixel dimensions/DPI. Not adopted: `lopdf` (lower-level, more manual work for the same result). Pins its own `image = "0.24.3"`, conflicting with our `image = "0.25"` — worked around by round-tripping page images through PNG bytes and decoding with `printpdf::image_crate`'s own decoder (see the ADR). Searchable-text-layer story (positioned OCR text) not yet needed/tested — Phase 4.
 - DjVu writing: no mature pure-Rust crate known yet — likely shells out to `djvulibre` tools (`cjb2`/`c44`/`djvm`, as gscan2pdf itself does) rather than reimplementing DjVu encoding. Confirm and note as an ADR once export is built.
+
+## Session/document persistence
+
+- **`serde`** + **`serde_json`** — **[committed]**. `document.rs`'s `Manifest` (page order, per-page rotation) serializes to `manifest.json` inside each session directory, written via temp-file-then-atomic-`rename()` for crash safety. Chosen over SQLite (scantpaper's approach) per explicit user direction: less complexity, no binary-format corruption risk, and the atomic-rename pattern gives the same all-or-nothing durability without a DB dependency.
 
 ## Concurrency / runtime
 

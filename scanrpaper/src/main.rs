@@ -2,6 +2,8 @@
 
 mod app;
 mod config;
+mod document;
+mod export;
 mod i18n;
 mod sane;
 

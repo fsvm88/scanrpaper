@@ -1,14 +1,106 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Blocking SANE access via `libsane`. Every function here does a blocking
+//! Blocking SANE access via `libsane`. Every method here does a blocking
 //! C-library call and must only be run on a blocking-friendly thread (e.g.
 //! `tokio::task::spawn_blocking`), never on the UI/executor thread directly.
+//!
+//! [`SaneContext`] holds a single `Sane` instance for the whole app
+//! lifetime — see ADR 0004. The escl backend crashes if `sane_init`/
+//! `sane_exit` (which `libsane-rs` ties to `Sane::init`/`Drop`) runs more
+//! than once per process, so we must not create-and-drop a fresh `Sane` per
+//! operation the way a naive per-call design would.
 
 use std::ffi::CString;
+use std::sync::Mutex;
 
 use image::{DynamicImage, GrayImage, RgbImage};
+use libsane::options::DeviceOptionConstraint;
 use libsane::scan::{DecodedImage, DecodedImageFormat, FrameDecoder};
-use libsane::{DeviceHandle, Fixed, Sane, SaneString, Value, WithSane};
+use libsane::{ControlInfo, DeviceHandle, Fixed, NoAuth, Sane, SaneString, Value, WithSane};
+
+/// Owns the process's single SANE session. `Sane<NoAuth>` is `!Sync`, so
+/// the `Mutex` also serializes access, matching the SANE C API's
+/// single-caller-at-a-time contract. All access happens inside one
+/// blocking call per method (never across an `.await`), so there is no
+/// re-entrant locking and no deadlock risk.
+pub struct SaneContext {
+    sane: Mutex<Sane<NoAuth>>,
+}
+
+impl SaneContext {
+    pub fn new() -> Result<Self, String> {
+        let (sane, _version) = Sane::init_no_auth().map_err(|e| e.to_string())?;
+        Ok(SaneContext {
+            sane: Mutex::new(sane),
+        })
+    }
+
+    pub fn list_devices(&self) -> Result<Vec<DeviceInfo>, String> {
+        let sane = self.sane.lock().unwrap();
+        // local_only=false: our Brother scanner is eSCL-over-WiFi only, so a
+        // local-only search would silently never find it (or any other
+        // network scanner).
+        let devices = sane.get_devices_as_vec(false).map_err(|e| e.to_string())?;
+        Ok(devices
+            .iter()
+            .map(|d| DeviceInfo {
+                name: d.name().to_string(),
+                vendor: d.vendor().to_string(),
+                model: d.model().to_string(),
+            })
+            .collect())
+    }
+
+    pub fn describe_options(&self, device_name: &str) -> Result<ScanCapabilities, String> {
+        let sane = self.sane.lock().unwrap();
+        let sane_device_name = to_sane_string(device_name)?;
+        let mut device = sane.connect(&sane_device_name).map_err(|e| e.to_string())?;
+
+        Ok(ScanCapabilities {
+            modes: option_string_values(&mut device, "mode")?,
+            resolutions: option_numeric_values(&mut device, "resolution")?,
+        })
+    }
+
+    pub fn scan(&self, request: &ScanRequest) -> Result<ScanOutcome, String> {
+        let sane = self.sane.lock().unwrap();
+        let device_name = to_sane_string(&request.device_name)?;
+        let mut device = sane.connect(&device_name).map_err(|e| e.to_string())?;
+
+        let mut warnings = Vec::new();
+        if let Some(w) = set_string_option(&mut device, "mode", &request.mode)? {
+            warnings.push(w);
+        }
+        if let Some(w) = set_numeric_option(&mut device, "resolution", request.resolution)? {
+            warnings.push(w);
+        }
+
+        let mut reader = device.scan_blocking();
+        let mut buf = Vec::new();
+        let mut decoder = FrameDecoder::builder()
+            .decode_black_and_white_as_bytes(true)
+            .build();
+
+        while let Some(mut frame_reader) = reader.next_frame().map_err(|e| e.to_string())? {
+            buf.clear();
+            frame_reader
+                .read_full_frame(&mut buf)
+                .map_err(|e| e.to_string())?;
+            decoder
+                .write(&buf, frame_reader.parameters())
+                .map_err(|e| format!("failed to decode scanned frame: {e:?}"))?;
+        }
+
+        let image = decoder
+            .into_image()
+            .map_err(|_| "scan finished without producing a complete frame".to_string())?;
+
+        Ok(ScanOutcome {
+            image: decoded_image_to_dynamic(image)?,
+            warnings,
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -17,20 +109,49 @@ pub struct DeviceInfo {
     pub model: String,
 }
 
-pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
-    let (sane, _version) = Sane::init_no_auth().map_err(|e| e.to_string())?;
-    // local_only=false: our Brother scanner is eSCL-over-WiFi only, so a
-    // local-only search would silently never find it (or any other network
-    // scanner).
-    let devices = sane.get_devices_as_vec(false).map_err(|e| e.to_string())?;
-    Ok(devices
-        .iter()
-        .map(|d| DeviceInfo {
-            name: d.name().to_string(),
-            vendor: d.vendor().to_string(),
-            model: d.model().to_string(),
-        })
-        .collect())
+/// The `mode`/`resolution` values a device actually supports, read from its
+/// SANE option constraints rather than assumed.
+#[derive(Debug, Clone, Default)]
+pub struct ScanCapabilities {
+    pub modes: Vec<String>,
+    pub resolutions: Vec<i32>,
+}
+
+fn option_string_values<S: WithSane>(
+    device: &mut DeviceHandle<S>,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
+    let opt = device
+        .option(index)
+        .ok_or_else(|| format!("`{name}` option disappeared"))?;
+    match opt.constraint() {
+        Some(DeviceOptionConstraint::ListString(values)) => {
+            Ok(values.map(|s| s.to_string()).collect())
+        }
+        _ => Err(format!("`{name}` option has no string-list constraint")),
+    }
+}
+
+fn option_numeric_values<S: WithSane>(
+    device: &mut DeviceHandle<S>,
+    name: &str,
+) -> Result<Vec<i32>, String> {
+    let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
+    let opt = device
+        .option(index)
+        .ok_or_else(|| format!("`{name}` option disappeared"))?;
+    match opt.constraint() {
+        Some(DeviceOptionConstraint::ListInt(values)) => Ok(values.to_vec()),
+        Some(DeviceOptionConstraint::ListFixed(values)) => {
+            Ok(values.iter().map(|f| f64::from(*f) as i32).collect())
+        }
+        Some(DeviceOptionConstraint::RangeInt { min, max, quant }) => {
+            let step = if quant <= 0 { 1 } else { quant } as usize;
+            Ok((min..=max).step_by(step).collect())
+        }
+        _ => Err(format!("`{name}` option has no numeric constraint")),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -42,36 +163,13 @@ pub struct ScanRequest {
     pub resolution: i32,
 }
 
-pub fn scan(request: &ScanRequest) -> Result<DynamicImage, String> {
-    let (sane, _version) = Sane::init_no_auth().map_err(|e| e.to_string())?;
-
-    let device_name = to_sane_string(&request.device_name)?;
-    let mut device = sane.connect(&device_name).map_err(|e| e.to_string())?;
-
-    set_string_option(&mut device, "mode", &request.mode)?;
-    set_numeric_option(&mut device, "resolution", request.resolution)?;
-
-    let mut reader = device.scan_blocking();
-    let mut buf = Vec::new();
-    let mut decoder = FrameDecoder::builder()
-        .decode_black_and_white_as_bytes(true)
-        .build();
-
-    while let Some(mut frame_reader) = reader.next_frame().map_err(|e| e.to_string())? {
-        buf.clear();
-        frame_reader
-            .read_full_frame(&mut buf)
-            .map_err(|e| e.to_string())?;
-        decoder
-            .write(&buf, frame_reader.parameters())
-            .map_err(|e| format!("failed to decode scanned frame: {e:?}"))?;
-    }
-
-    let image = decoder
-        .into_image()
-        .map_err(|_| "scan finished without producing a complete frame".to_string())?;
-
-    decoded_image_to_dynamic(image)
+/// A completed scan plus any warnings about requested settings the device
+/// silently substituted (SANE `ControlInfo::INEXACT`) — e.g. an unsupported
+/// resolution rounded to the nearest one it actually has.
+#[derive(Debug, Clone)]
+pub struct ScanOutcome {
+    pub image: DynamicImage,
+    pub warnings: Vec<String>,
 }
 
 fn to_sane_string(s: &str) -> Result<SaneString, String> {
@@ -98,26 +196,31 @@ fn find_option<S: WithSane>(device: &mut DeviceHandle<S>, name: &str) -> Option<
     })
 }
 
+/// Sets an option, returning a human-readable warning if the device
+/// reported `ControlInfo::INEXACT` — it silently substituted a different
+/// value than requested (e.g. an unsupported resolution rounded to the
+/// nearest one it actually supports).
 fn set_string_option<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
     value: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
     let sane_value = to_sane_string(value)?;
     let mut opt = device
         .option(index)
         .ok_or_else(|| format!("`{name}` option disappeared"))?;
-    opt.set(Value::String(sane_value.as_ref()))
-        .map(|_| ())
-        .map_err(|e| format!("failed to set `{name}` to {value:?}: {e}"))
+    let (info, actual) = opt
+        .set(Value::String(sane_value.as_ref()))
+        .map_err(|e| format!("failed to set `{name}` to {value:?}: {e}"))?;
+    Ok(inexact_warning(info, name, value, &actual))
 }
 
 fn set_numeric_option<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
     value: i32,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
     let value_type = device
         .option(index)
@@ -130,9 +233,22 @@ fn set_numeric_option<S: WithSane>(
         libsane::ValueType::Fixed => Value::Fixed(Fixed::new(value as f64)),
         _ => Value::Int(value),
     };
-    opt.set(sane_value)
-        .map(|_| ())
-        .map_err(|e| format!("failed to set `{name}` to {value}: {e}"))
+    let (info, actual) = opt
+        .set(sane_value)
+        .map_err(|e| format!("failed to set `{name}` to {value}: {e}"))?;
+    Ok(inexact_warning(info, name, &value.to_string(), &actual))
+}
+
+/// Formats a warning if `info` reports the device substituted a different
+/// value than requested.
+fn inexact_warning(
+    info: ControlInfo,
+    name: &str,
+    requested: &str,
+    actual: &libsane::OwnedValue,
+) -> Option<String> {
+    info.contains(ControlInfo::INEXACT)
+        .then(|| format!("`{name}` requested {requested:?}, device set {actual:?} instead"))
 }
 
 fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, String> {

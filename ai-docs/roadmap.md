@@ -19,11 +19,13 @@ Per user direction, built directly as a libcosmic app rather than CLI-first:
 - UI stays responsive during a real scan (`spawn_blocking` + `cosmic::task::future`, see `architecture.md`).
 - Found and fixed a real `libsane-rs` bug along the way: iterating option descriptors blindly segfaults on `SANE_TYPE_GROUP` entries (null `name` pointer) — see `sane.rs`'s `find_option`.
 
-## Phase 2 — page manager (next)
+## Phase 2 — page manager ✅ done (2026-08-16)
 
-- Device/resolution/mode settings UI (currently hardcoded to Color/300dpi).
-- Page/document model with multi-page support: scan multiple pages into one session, thumbnail strip, reorder/delete/rotate.
-- Export multi-page document as PDF (image-only, no text layer yet).
+- Device/resolution/mode settings UI, sourced from the device's real SANE option constraints (`sane::describe_options`) rather than hardcoded.
+- File-based page/document model (`document.rs`): PNG-per-page + JSON manifest, atomic-rename writes, multi-page support (thumbnail strip, reorder/delete/rotate). Chosen over SQLite per explicit user direction — see `tech-stack.md`.
+- Export multi-page document as PDF (`export.rs`, `printpdf`, image-only, no text layer yet).
+- Found and fixed a real crash along the way: repeated `Sane::init_no_auth()`/`Drop` cycles (one per operation) corrupt the escl backend's `libpoppler-glib` GObject type registration, crashing on the 2nd scan in a process. Fixed with a single process-lifetime `SaneContext` — see ADR 0004.
+- Verified against real hardware: 3-page scan session, per-page rotate/reorder/delete reflected in `manifest.json`, `kill -9` crash-recovery via `Document::load`, and PDF export inspected with `pdfinfo`/`pdftoppm`.
 
 ## Phase 3 — image operations
 

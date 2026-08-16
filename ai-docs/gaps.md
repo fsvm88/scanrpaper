@@ -15,32 +15,20 @@ scanrpaper status: ...
 
 Closed items move verbatim to `engineering-log.md` so this file stays open-only.
 
-## 1. Scan settings are hardcoded
-
-**Status:** open
-scantpaper/gscan2pdf behavior: full settings panel — device, resolution, color mode, source (flatbed/ADF), paper size, all user-selectable before scanning.
-scanrpaper status: `SCAN_MODE`/`SCAN_RESOLUTION_DPI` constants in `src/app.rs` (Color, 300dpi). Device is selectable (dropdown), nothing else is. Planned for Phase 2.
-
-## 2. Single page only, no document model
-
-**Status:** open
-scantpaper/gscan2pdf behavior: scan many pages across one or more passes into a single multi-page document; thumbnail strip to reorder/delete/rotate before export.
-scanrpaper status: one scan replaces the previous preview entirely; nothing is retained as a "document." Planned for Phase 2 (`architecture.md`'s page/document model).
-
-## 3. Scan output silently overwrites the previous file
-
-**Status:** open — correctness gap, not just missing polish
-scantpaper/gscan2pdf behavior: explicit save/export step, always to a user-chosen or session-tracked path.
-scanrpaper status: every scan saves to a fixed path (`<cwd>/scanrpaper-scan.png`) with no confirmation — two scans in a row silently discard the first with no warning. Violates `principles.md`'s "never lose, silently corrupt, or silently drop a page." Acceptable only because this is a throwaway Phase 1 spike path; must not survive into Phase 2's real save/export flow.
-
-## 4. No scan progress reporting
+## 1. No scan progress reporting
 
 **Status:** open
 scantpaper/gscan2pdf behavior: progress indication during a scan/OCR pass.
-scanrpaper status: a static "Scanning…" status line with no progress fraction; see `architecture.md`'s open questions for the `Subscription`-based shape this would need. Not a correctness issue at ~6s per scan on this device, but ADF batches will make it one.
+scanrpaper status: a static "Scanning…" status line with no progress fraction; see `architecture.md`'s open questions for the `Subscription`-based shape this would need. Not a correctness issue at ~6-20s per scan on this device, but ADF batches will make it one.
 
-## 5. No OCR, no PDF/DjVu export
+## 2. No OCR, no DjVu export
 
 **Status:** open
 scantpaper/gscan2pdf behavior: core value proposition — searchable PDF/DjVu output.
-scanrpaper status: PNG only. Planned Phase 4 (`roadmap.md`).
+scanrpaper status: image-only PDF export works (`export.rs`, see `engineering-log.md` #4); no OCR text layer, no DjVu writer. Planned Phase 4 (`roadmap.md`).
+
+## 3. No ADF/duplex, no "resume last session" UI
+
+**Status:** open
+scantpaper/gscan2pdf behavior: scan source selectable (flatbed vs. ADF, simplex vs. duplex); reopening the app resumes the last in-progress session.
+scanrpaper status: only flatbed tested (no ADF hardware on hand); `Document::load` exists and is exercised by the crash-recovery verification in `engineering-log.md` #3, but no UI wires it up as a "resume" button — every launch starts a fresh session.

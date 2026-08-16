@@ -1,0 +1,26 @@
+# 0003 — PDF export crate: `printpdf` over `lopdf`
+
+**Status:** accepted, 2026-08-16.
+
+## Context
+
+Phase 2 needs image-only PDF export: place each scanned page on a PDF page sized to match its true pixel dimensions and DPI (matching scantpaper's `img2pdf`-based approach — see the scantpaper research summarized in the Phase 2 plan). Candidates from `tech-stack.md`: `printpdf` (higher-level) and `lopdf` (lower-level, more control).
+
+## What was tried
+
+Spiked `printpdf = "0.7"` with `features = ["embedded_images"]`: generated a synthetic 900×600px test image (a checkerboard, standing in for a scanned page) tagged at 300 DPI, built a one-page PDF via `PdfDocument::new(title, Mm(page_w), Mm(page_h), layer_name)` sized from the image's pixel dimensions and DPI, and placed the image with `Image::add_to_layer(layer, ImageTransform { dpi: Some(300.0), ..Default::default() })` — `printpdf` computes point-per-pixel scaling from the given DPI itself (`src/image.rs`'s `add_to_layer`), so no manual pixel→point math was needed beyond computing the page size the same way.
+
+Verified with real PDF tooling (not just "it didn't error"): `pdfinfo` reported the output page size as 216×144pt, which is exactly 900px/300dpi × 600px/300dpi in inches × 72 — confirming the DPI-aware placement is correct, not just "some PDF got written." `pdftoppm -r 150` re-rendered the PDF back to a PNG and the checkerboard pattern came back undistorted and filling the page, confirming visual correctness too.
+
+**Real integration snag, worked around:** `printpdf` 0.7 pins `image = "0.24.3"` internally, which conflicts with our own `image = "0.25"` (`Cargo.toml`, used by `sane.rs`/`document.rs`) — `image`'s `DynamicImage` is a different, incompatible type across that major-version boundary, so `Image::from_dynamic_image(&DynamicImage)` can't take our `DynamicImage` directly. Worked around by **not** using `from_dynamic_image`: encode our page to PNG bytes with our own `image` 0.25 (`DynamicImage::write_to(..., ImageFormat::Png)`), then hand those bytes to `printpdf::image_crate::codecs::png::PngDecoder` (printpdf's own vendored `image` 0.24, reached via its `image_crate` re-export) and `Image::try_from(decoder)`. This is exactly the pattern printpdf's own `examples/image.rs` uses (decoder → `Image::try_from`), so it's not a workaround-of-a-workaround — it's the crate's intended API shape; only the "which decoder" choice (PNG bytes we already have, vs. loading a fresh file) is specific to our case. Also needed `use ::image::...` (not `use image::...`) in files that also `use printpdf::*`, since printpdf re-exports its vendored `image` crate as a `image` module under that glob, shadowing the top-level `image` crate name.
+
+## Decision
+
+Use `printpdf = { version = "0.7", features = ["embedded_images"] }`. Not adopted: `lopdf` directly — `printpdf` already gets us correct DPI-aware image placement with a handful of lines and is itself built on `lopdf` under the hood (confirmed via `cargo build`'s dependency graph), so hand-rolling the same placement math against `lopdf`'s lower-level API would just re-derive what `printpdf` already provides.
+
+Page-encode path for `document.rs`/`export.rs`: always go through PNG-bytes → `printpdf`'s own PNG decoder, never `from_dynamic_image`, to avoid the version-mismatch trap above. Worth revisiting if `printpdf` ever bumps its `image` dependency to 0.25+.
+
+## What would invalidate this
+
+- OCR text-layer export (Phase 4) needs invisible positioned text, not just images — confirm `printpdf`'s text/font API covers PDF render-mode-3 (invisible) text runs at arbitrary positions before assuming this crate carries through unchanged into Phase 4; if it can't, that's a Phase 4 ADR, not a reason to revisit this one.
+- If `printpdf` synced its `image` dependency to 0.25+, the PNG-bytes-roundtrip workaround becomes unnecessary (simplify then, not required now).
