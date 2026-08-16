@@ -26,3 +26,9 @@ scanrpaper status: every scan is appended as a new page (`NNNN.png`) inside a ti
 **Status:** closed (Phase 2, 2026-08-16)
 scantpaper/gscan2pdf behavior: core value proposition — searchable PDF/DjVu output.
 scanrpaper status: `export.rs`'s `write_pdf` (via `printpdf`, ADR 0003) places each page image on a PDF page sized to its true pixel dimensions/DPI, applying stored rotation. Verified against real hardware: scanned page exported and inspected with `pdfinfo`/`pdftoppm` — correct page count, size, and legible content. No OCR text layer yet (Phase 4) and no DjVu writer — see `gaps.md` #5, narrowed.
+
+## 5. No OCR / searchable PDF export
+
+**Status:** closed (Phase 4, 2026-08-16)
+scantpaper/gscan2pdf behavior: core value proposition — searchable PDF/DjVu output. scantpaper gets there via `tesserocr` (direct libtesseract binding) producing hOCR, then `ocrmypdf`'s (experimental) Python API embedding that hOCR into the final PDF.
+scanrpaper status: `ocr.rs` shells out to the `ocrmypdf` CLI directly — it runs tesseract internally and embeds the text layer in one step, so no direct tesseract/hOCR handling exists in our own code at all. Language selection via `tesseract --list-langs` (`ocr::list_languages`), matching scantpaper's own enumeration approach. Wired into `app.rs`'s existing export flow (`export_with_optional_ocr`) with the same temp-file-then-atomic-rename crash-safety pattern used elsewhere in the project — a failed OCR pass can never corrupt or partially-write the user's chosen export path. Verified: a permanent, hardware-independent CI test (`ocr.rs`'s `ocr_pipeline_probe`) runs the full write→OCR→embed pipeline against a synthetic text fixture and confirms the resulting text is extractable via `pdftotext`; a second permanent test (`app.rs`'s `export_ocr`) confirms the atomic-rename behavior on both the success and OCR-failure paths, with no partial/leftover files either way.

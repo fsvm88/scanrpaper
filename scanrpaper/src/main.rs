@@ -5,6 +5,7 @@ mod config;
 mod document;
 mod export;
 mod i18n;
+mod ocr;
 mod sane;
 mod unpaper;
 

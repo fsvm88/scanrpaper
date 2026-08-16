@@ -22,6 +22,11 @@ jobs:
       #   - libxkbcommon-dev, libwayland-dev: libcosmic's own build
       #     requirement (see its own CI at pop-os/libcosmic).
       #   - pkg-config: general build-dep discovery.
+      #   - tesseract-ocr, tesseract-ocr-eng, ocrmypdf: ocr.rs shells out to
+      #     both (see ai-docs/tech-stack.md); tesseract-ocr-eng is needed by
+      #     the CI test's fixture, which contains English text.
+      #   - poppler-utils: provides `pdftotext`, used by ocr.rs's test to
+      #     verify the OCR text layer actually landed in the output PDF.
       # If a fresh runner still fails to build, it's almost certainly a
       # missing package here — add it and update this comment.
       - name: Install system dependencies
@@ -30,7 +35,8 @@ jobs:
           sudo apt-get install -y \
             libsane-dev sane-utils \
             clang libclang-dev pkg-config \
-            libxkbcommon-dev libwayland-dev
+            libxkbcommon-dev libwayland-dev \
+            tesseract-ocr tesseract-ocr-eng ocrmypdf poppler-utils
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable

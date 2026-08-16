@@ -35,14 +35,17 @@ Per user direction, built directly as a libcosmic app rather than CLI-first:
 - Found and fixed a real bug along the way (pre-existing since Phase 1, unrelated to Phase 3's own changes): the escl backend reports `ControlInfo::INEXACT` on `mode`/`resolution` even when the value it echoes back is identical to what was requested, producing a misleading "device set X instead" warning on every scan. Fixed by comparing normalized values, not just the flag, in `sane::inexact_warning`.
 - Verified against real hardware: crop/threshold/reset round-tripped losslessly (resetting parameters restores a pixel-identical image to the original scan), `unpaper` cleanup ran against a real page (original file confirmed still on disk afterward), and the crop overlay's on-screen position was confirmed via `cosmic-screenshot` against known crop coordinates.
 
-## Phase 4 — OCR + searchable export
+## Phase 4 — OCR + searchable export ✅ done (2026-08-16)
 
-- tesseract integration, language selection.
-- Searchable-text-layer PDF export.
-- DjVu export.
+- OCR + searchable-text-layer PDF export via `ocr.rs`, shelling out to `ocrmypdf` (which runs tesseract internally and embeds the text layer in one step) rather than binding libtesseract ourselves — see `tech-stack.md` for the rationale, grounded in how scantpaper itself relies on `ocrmypdf` for the embedding half even though it does its own tesseract binding for OCR.
+- Language selection: a dropdown populated from `tesseract --list-langs` (`ocr::list_languages`), matching scantpaper's own enumeration approach.
+- Export wired atomically (`app.rs`'s `export_with_optional_ocr`): the image-only PDF and the OCR pass both write to same-directory temp files first, only the final rename touches the user's chosen path — a failed OCR pass never corrupts or partially-writes the destination.
+- DjVu export (image and text-layer) explicitly deferred — no foundation exists yet (no DjVu image export at all), and its mechanism (`djvused` hidden-text) is unrelated to the PDF/`ocrmypdf` path built here. Moved to Phase 5.
+- Verified: a permanent, hardware-independent CI test (`ocr.rs`'s `ocr_pipeline_probe`) exercises the full write→OCR→embed pipeline against a synthetic text fixture and confirms the text is extractable via `pdftotext`; a second permanent test (`app.rs`'s `export_ocr`) confirms the atomic-rename behavior on both success and OCR-failure paths.
 
-## Phase 5 — polish toward parity
+## Phase 5 — DjVu export + polish toward parity
 
+- DjVu image export (`cjb2`/`c44`/`djvm` shell-outs, matching scantpaper) and its own text-layer mechanism (`djvused`'s `set-txt`), deferred from Phase 4.
 - Batch/ADF workflows (duplex, multi-pass sessions), scan presets/profiles, remaining gscan2pdf conveniences tracked in `gaps.md`.
 - Packaging (Flatpak and/or distro packages) — revisit once the app is usable end to end.
 

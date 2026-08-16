@@ -15,17 +15,17 @@ scanrpaper status: ...
 
 Closed items move verbatim to `engineering-log.md` so this file stays open-only.
 
-## 1. No scan progress reporting
+## 1. No scan/OCR progress reporting
 
 **Status:** open
 scantpaper/gscan2pdf behavior: progress indication during a scan/OCR pass.
-scanrpaper status: a static "Scanning…" status line with no progress fraction; see `architecture.md`'s open questions for the `Subscription`-based shape this would need. Not a correctness issue at ~6-20s per scan on this device, but ADF batches will make it one.
+scanrpaper status: a static "Scanning…"/"Exporting…" status line with no progress fraction; see `architecture.md`'s open questions for the `Subscription`-based shape this would need. Not a correctness issue at ~6-20s per scan or a few seconds per OCR export on this device, but ADF batches or multi-page OCR exports will make it one.
 
-## 2. No OCR, no DjVu export
+## 2. No DjVu export
 
 **Status:** open
-scantpaper/gscan2pdf behavior: core value proposition — searchable PDF/DjVu output.
-scanrpaper status: image-only PDF export works (`export.rs`, see `engineering-log.md` #4); no OCR text layer, no DjVu writer. Planned Phase 4 (`roadmap.md`).
+scantpaper/gscan2pdf behavior: core value proposition — searchable PDF/DjVu output, DjVu via `cjb2`/`c44`/`djvm` + `djvused`'s hidden-text mechanism.
+scanrpaper status: PDF export (image-only and searchable, via `ocrmypdf`) works — see `engineering-log.md` #4 and #6. No DjVu writer at all yet (image or text layer). Explicitly deferred out of Phase 4 (`roadmap.md`'s Phase 5 entry) since none of its foundation exists.
 
 ## 3. No ADF/duplex, no "resume last session" UI
 

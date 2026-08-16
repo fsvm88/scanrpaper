@@ -3,7 +3,7 @@
 > **Contents:** Candidate and committed crates/libraries for SANE access, imaging, OCR, and PDF/DjVu export, plus the libcosmic UI toolkit.
 > **When to read:** Adding a dependency; checking what's already committed.
 >
-> **Status:** UI, SANE, PNG/PNM imaging, the file-based document model, image-only PDF export, crop/pixel adjustments, and `unpaper`-based cleanup are committed (as of 2026-08-16, Phase 3). OCR and DjVu export remain candidates pending implementation. Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
+> **Status:** UI, SANE, PNG/PNM imaging, the file-based document model, PDF export (image-only and searchable), crop/pixel adjustments, `unpaper`-based cleanup, and OCR are committed (as of 2026-08-16, Phase 4). DjVu export remains a candidate pending implementation. Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
 
 ## Language
 
@@ -36,14 +36,14 @@ System requirement either way: `sane` / `sane-backends` installed (provides `lib
 
 ## OCR
 
-- **tesseract** — gscan2pdf's default engine; matching it is the default plan. Binding candidates: `leptess` (wraps `libtesseract` + `libleptonica`), or direct FFI. Check maintenance status before committing.
-
-System requirement: `tesseract` + language data (`tesseract-ocr`, `tesseract-data-<lang>`) if a binding wraps the system library rather than vendoring.
+- **`ocrmypdf`** (external CLI, not a Rust dependency) — **[committed]**, Phase 4, `ocr.rs`. Runs tesseract internally and embeds the searchable text layer directly into a PDF in one step (`ocrmypdf --language <lang> --output-type pdf <in> <out>`) — no direct tesseract/libtesseract binding in our own code at all. Not adopted: `leptess` (direct libtesseract binding) + hand-rolled hOCR-driven invisible-text embedding via `printpdf` — more native (no extra runtime dependency beyond tesseract itself), but real engineering risk getting text positioning to align with the image, and scantpaper itself doesn't hand-roll this either (see below). System requirement: `ocrmypdf` and `tesseract` + language data (`tesseract-ocr`, `tesseract-ocr-<lang>`) on `$PATH`. Confirmed locally: `ocrmypdf` 17.10.0, `tesseract` 5.5.3.
+  - Language enumeration shells out separately to `tesseract --list-langs` (`ocr::list_languages`) — matches scantpaper's own approach, which shells out for this even though it uses a direct libtesseract binding (`tesserocr`) for the OCR itself.
+  - scantpaper's actual embedding mechanism (researched before choosing this path): tesseract is invoked via `tesserocr` to produce hOCR, which is then run through `ocrmypdf`'s Python API (`_hocr_to_ocr_pdf`, explicitly marked *experimental* in ocrmypdf's own docs) — i.e. scantpaper itself relies on `ocrmypdf` for the actual invisible-text embedding, it just supplies the hOCR itself rather than letting `ocrmypdf` run tesseract. We let `ocrmypdf` do both, which is simpler and avoids depending on an experimental API surface.
 
 ## PDF / DjVu export
 
-- **`printpdf`** (`features = ["embedded_images"]`) — **[committed]**, see `decisions/0003-pdf-crate.md`. Image-only export (`export.rs`): each page placed on a PDF page sized to its true pixel dimensions/DPI. Not adopted: `lopdf` (lower-level, more manual work for the same result). Pins its own `image = "0.24.3"`, conflicting with our `image = "0.25"` — worked around by round-tripping page images through PNG bytes and decoding with `printpdf::image_crate`'s own decoder (see the ADR). Searchable-text-layer story (positioned OCR text) not yet needed/tested — Phase 4.
-- DjVu writing: no mature pure-Rust crate known yet — likely shells out to `djvulibre` tools (`cjb2`/`c44`/`djvm`, as gscan2pdf itself does) rather than reimplementing DjVu encoding. Confirm and note as an ADR once export is built.
+- **`printpdf`** (`features = ["embedded_images"]`) — **[committed]**, see `decisions/0003-pdf-crate.md`. Image-only export (`export.rs`): each page placed on a PDF page sized to its true pixel dimensions/DPI. Not adopted: `lopdf` (lower-level, more manual work for the same result). Pins its own `image = "0.24.3"`, conflicting with our `image = "0.25"` — worked around by round-tripping page images through PNG bytes and decoding with `printpdf::image_crate`'s own decoder (see the ADR). Searchable-text-layer story is handled by `ocrmypdf` post-processing the image-only PDF (see "OCR" above), not by `printpdf` itself.
+- DjVu writing: no mature pure-Rust crate known yet — likely shells out to `djvulibre` tools (`cjb2`/`c44`/`djvm`, as gscan2pdf/scantpaper themselves do) rather than reimplementing DjVu encoding; DjVu's hidden-text layer is a separate mechanism from PDF's (`djvused`'s `set-txt`, not `ocrmypdf`). Confirm and note as an ADR once export is built — deferred out of Phase 4 since no DjVu image export exists yet either.
 
 ## Session/document persistence
 

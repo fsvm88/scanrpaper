@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::document::{Adjustments, CropRect, Document};
 use crate::fl;
+use crate::ocr;
 use crate::sane::{DeviceInfo, SaneContext, ScanCapabilities, ScanOutcome, ScanRequest};
 use crate::unpaper::{self, UnpaperOptions};
 use cosmic::app::context_drawer;
@@ -14,7 +15,7 @@ use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, menu};
 use image::DynamicImage;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Width the page preview/crop-overlay is rendered at; the display height
@@ -74,6 +75,12 @@ pub struct AppModel {
     /// Pending options for the next "Clean up" run, persists across pages.
     unpaper_options: UnpaperOptions,
     show_unpaper_panel: bool,
+    /// Whether `ocrmypdf` was found on `$PATH` at startup.
+    ocr_available: bool,
+    /// Installed tesseract language codes (`ocr::list_languages`).
+    ocr_languages: Vec<String>,
+    selected_ocr_language: Option<usize>,
+    ocr_enabled: bool,
 }
 
 /// Messages emitted by the application and its widgets.
@@ -108,6 +115,8 @@ pub enum Message {
     SetUnpaperNoisefilter(bool),
     RunUnpaper,
     UnpaperFinished(Result<DynamicImage, String>),
+    SetOcrEnabled(bool),
+    SelectOcrLanguage(usize),
 }
 
 /// Create a COSMIC application from the app model
@@ -188,7 +197,21 @@ impl cosmic::Application for AppModel {
             unpaper_available: unpaper::is_available(),
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
+            ocr_available: ocr::is_available(),
+            ocr_languages: Vec::new(),
+            selected_ocr_language: None,
+            ocr_enabled: false,
         };
+        if app.ocr_available {
+            app.ocr_languages = ocr::list_languages().unwrap_or_default();
+            app.selected_ocr_language = app.ocr_languages.iter().position(|lang| lang == "eng").or(
+                if app.ocr_languages.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                },
+            );
+        }
 
         // Create a startup command that sets the window title.
         let title_command = app.update_title();
@@ -272,7 +295,7 @@ impl cosmic::Application for AppModel {
             .spacing(space_s)
             .align_y(Alignment::Center);
 
-        let session_row = widget::row::with_capacity(2)
+        let mut session_row = widget::row::with_capacity(4)
             .push(
                 widget::button::standard(fl!("new-session"))
                     .on_press_maybe((!self.busy).then_some(Message::NewSession)),
@@ -282,6 +305,20 @@ impl cosmic::Application for AppModel {
             ))
             .spacing(space_s)
             .align_y(Alignment::Center);
+
+        if self.ocr_available {
+            session_row = session_row
+                .push(
+                    widget::checkbox(self.ocr_enabled)
+                        .label(fl!("ocr-enable"))
+                        .on_toggle(Message::SetOcrEnabled),
+                )
+                .push(widget::dropdown(
+                    &self.ocr_languages,
+                    self.selected_ocr_language,
+                    Message::SelectOcrLanguage,
+                ));
+        }
 
         let status_row =
             widget::row::with_capacity(1).push(widget::text::body(self.status.clone()));
@@ -605,11 +642,16 @@ impl cosmic::Application for AppModel {
                     .and_then(|index| self.capabilities.resolutions.get(index))
                     .copied()
                     .unwrap_or(300) as f32;
+                let ocr_language = (self.ocr_available && self.ocr_enabled)
+                    .then(|| {
+                        self.selected_ocr_language
+                            .and_then(|index| self.ocr_languages.get(index).cloned())
+                    })
+                    .flatten();
 
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        crate::export::write_pdf(&pages, dpi, &path)?;
-                        Ok(path)
+                        export_with_optional_ocr(&pages, dpi, &path, ocr_language.as_deref())
                     })
                     .await
                     .unwrap_or_else(|err| Err(err.to_string()));
@@ -710,6 +752,14 @@ impl cosmic::Application for AppModel {
                     }
                 }
             }
+
+            Message::SetOcrEnabled(enabled) => {
+                self.ocr_enabled = enabled;
+            }
+
+            Message::SelectOcrLanguage(index) => {
+                self.selected_ocr_language = Some(index);
+            }
         }
         Task::none()
     }
@@ -792,6 +842,100 @@ impl AppModel {
         } else {
             Task::none()
         }
+    }
+}
+
+/// Writes the image-only PDF, then optionally runs it through
+/// `ocr::add_text_layer`. Either way `path` (the user's chosen export
+/// target) is only ever written once, atomically, via a same-directory
+/// temp-file-then-rename (matching `document.rs`'s manifest-write
+/// pattern) — a failed OCR pass never leaves a partial file at `path` or
+/// destroys a pre-existing file there.
+fn export_with_optional_ocr(
+    pages: &[DynamicImage],
+    dpi: f32,
+    path: &Path,
+    ocr_language: Option<&str>,
+) -> Result<PathBuf, String> {
+    let image_only = temp_sibling_path(path, "image");
+    crate::export::write_pdf(pages, dpi, &image_only)?;
+
+    let Some(language) = ocr_language else {
+        std::fs::rename(&image_only, path).map_err(|err| err.to_string())?;
+        return Ok(path.to_path_buf());
+    };
+
+    let searchable = temp_sibling_path(path, "searchable");
+    let ocr_result = ocr::add_text_layer(&image_only, &searchable, language);
+    let _ = std::fs::remove_file(&image_only);
+    ocr_result?;
+    std::fs::rename(&searchable, path).map_err(|err| err.to_string())?;
+    Ok(path.to_path_buf())
+}
+
+/// A hidden, PID-unique temp path next to `path` (same directory, so the
+/// later `rename` is atomic on the same filesystem).
+fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("scan.pdf");
+    path.with_file_name(format!(".{file_name}.{suffix}-{}.tmp", std::process::id()))
+}
+
+#[cfg(test)]
+mod export_ocr {
+    use super::export_with_optional_ocr;
+
+    /// Confirms `export_with_optional_ocr` never leaves a partial file at
+    /// the destination when OCR fails, and that the happy path produces a
+    /// searchable PDF at exactly the target path with no leftover temp
+    /// files — the crash-safety property the temp-then-rename design
+    /// exists for. No real scanner needed.
+    #[test]
+    fn atomic_export_leaves_no_partial_or_leftover_files() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("scanrpaper-export-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Happy path with OCR.
+        let target = dir.join("out.pdf");
+        let result =
+            export_with_optional_ocr(std::slice::from_ref(&image), 200.0, &target, Some("eng"));
+        assert!(result.is_ok(), "{result:?}");
+        assert!(target.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("out.pdf")]);
+        println!("happy path: only out.pdf remains: {leftovers:?}");
+
+        // Failure path: bogus language code should make ocrmypdf fail, and
+        // the target must not exist (never written) or be corrupted.
+        let target2 = dir.join("fail.pdf");
+        let result = export_with_optional_ocr(&[image], 200.0, &target2, Some("not-a-real-lang"));
+        assert!(result.is_err());
+        assert!(
+            !target2.exists(),
+            "target must not exist after a failed OCR pass"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![std::ffi::OsString::from("out.pdf")],
+            "failed OCR pass must not leave temp files behind"
+        );
+        println!("failure path: no partial/leftover files, target untouched");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

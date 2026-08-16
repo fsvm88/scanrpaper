@@ -44,6 +44,7 @@ Everything durable belongs in `ai-docs/`. Treat docs as the project's long-term 
 - **Run it locally without CI**: `./scripts/ci.sh` runs the exact same checks CI does — no Docker needed, fastest iteration loop.
 - **Run the actual workflow locally**: `act` (nektos/act) replays the real YAML in Docker. `.actrc` pins the runner image to `catthehacker/ubuntu:act-latest` (has apt/build tooling the default minimal act image lacks), so a bare `act` just works.
 - **No real scanner in CI.** `sane.rs`'s `sane_test_backend` test module exercises `SaneContext` (device list, option-constraint discovery, a full scan) against SANE's built-in `test` backend (`man sane-test`) via a fixture `SANE_CONFIG_DIR` (`scanrpaper/tests/fixtures/sane-test-config/dll.conf`) instead of real hardware — the `sane-test`-backend integration testing this file's "Code conventions" section called for, now implemented.
+- **No real OCR fixture data needed either.** `ocr.rs`'s `ocr_pipeline_probe` and `app.rs`'s `export_ocr` test modules exercise the full write-PDF → `ocrmypdf` → verify-with-`pdftotext` pipeline against a small synthetic text image (`scanrpaper/tests/fixtures/ocr-sample.png`) committed to the repo — same "permanent, hardware/data-independent test" pattern as the SANE one above.
 
 ## Codebase memory (MCP)
 
