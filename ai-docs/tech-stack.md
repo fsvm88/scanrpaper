@@ -3,7 +3,7 @@
 > **Contents:** Candidate and committed crates/libraries for SANE access, imaging, OCR, and PDF/DjVu export, plus the libcosmic UI toolkit.
 > **When to read:** Adding a dependency; checking what's already committed.
 >
-> **Status:** UI, SANE, PNG imaging, the file-based document model, and image-only PDF export are committed (as of 2026-08-16, Phase 2). OCR and DjVu export remain candidates pending implementation. Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
+> **Status:** UI, SANE, PNG/PNM imaging, the file-based document model, image-only PDF export, crop/pixel adjustments, and `unpaper`-based cleanup are committed (as of 2026-08-16, Phase 3). OCR and DjVu export remain candidates pending implementation. Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
 
 ## Language
 
@@ -30,9 +30,9 @@ System requirement either way: `sane` / `sane-backends` installed (provides `lib
 
 ## Imaging
 
-- **`image`** (`default-features = false, features = ["png"]`) — **[committed]** pure-Rust decode/encode, the base type (`DynamicImage`) for in-memory page images. PNG-only feature set for now (Phase 1's only export format); enable more codecs as export formats are added.
-- `imageproc` — candidate, not yet added. Rotate/threshold/basic filters on top of `image`; check whether it covers deskew or whether that needs a dedicated algorithm/crate.
-- unpaper-equivalent cleanup: gscan2pdf shells out to the standalone `unpaper` binary. Options: shell out similarly (simplest, matches gscan2pdf exactly), or reimplement the specific operations needed with `image`/`imageproc`. Decide once the feature is scoped — note the call in an ADR.
+- **`image`** (`default-features = false, features = ["png", "pnm"]`) — **[committed]** pure-Rust decode/encode, the base type (`DynamicImage`) for in-memory page images. `pnm` added in Phase 3 solely so `unpaper.rs` can round-trip through the PNM format `unpaper` itself reads/writes (it doesn't support PNG).
+- **Crop/brightness/contrast/negate/unsharpen/threshold** — **[committed]**, Phase 3, `document.rs`'s `Adjustments`/`CropRect` + `image`'s own `DynamicImage::{crop_imm, brighten, adjust_contrast, unsharpen, invert}` methods. Threshold (binarization) is hand-rolled (`image` has no built-in threshold op) as a per-pixel `min(r,g,b) < cutoff` comparison, matching scantpaper's `do_threshold` semantics. `imageproc` was not needed — `image`'s own API covered every v1 operation.
+- **`unpaper`** (external binary, not a Rust dependency) — **[committed]**, Phase 3, `unpaper.rs`. Shells out to the system `unpaper` CLI (matching scantpaper's own `subprocess.run` approach — `unpaper` has no library API to bind against) for deskew/blackfilter/noisefilter; PNM temp files round-trip each call. System requirement: `unpaper` on `$PATH` (confirmed locally: 7.0.0). UI greys out cleanup when absent (`unpaper::is_available()`, checked at startup) rather than failing a scan attempt.
 
 ## OCR
 

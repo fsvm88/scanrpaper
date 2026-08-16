@@ -27,10 +27,13 @@ Per user direction, built directly as a libcosmic app rather than CLI-first:
 - Found and fixed a real crash along the way: repeated `Sane::init_no_auth()`/`Drop` cycles (one per operation) corrupt the escl backend's `libpoppler-glib` GObject type registration, crashing on the 2nd scan in a process. Fixed with a single process-lifetime `SaneContext` — see ADR 0004.
 - Verified against real hardware: 3-page scan session, per-page rotate/reorder/delete reflected in `manifest.json`, `kill -9` crash-recovery via `Document::load`, and PDF export inspected with `pdfinfo`/`pdftoppm`.
 
-## Phase 3 — image operations
+## Phase 3 — image operations ✅ done (2026-08-16)
 
-- Deskew, crop, threshold/brightness/contrast, rotate — as both automatic (on-scan) and manual (user-triggered) operations.
-- unpaper-equivalent cleanup (scope per `tech-stack.md`'s open question).
+- Crop, brightness, contrast, negate, unsharpen, and threshold (binarization) as non-destructive per-page parameters (`document.rs`'s `CropRect`/`Adjustments`), extending the existing `Rotation` pattern — always re-applied fresh to the untouched scanned PNG in a fixed pipeline order, no undo/redo history, per explicit user direction.
+- Crop UI: numeric x/y/width/height inputs (`widget::spin_button`) plus a live, non-interactive rectangle drawn over the pre-crop preview (`iced::widget::Stack` + a bordered `container`), so the user can visually verify the crop region — no draggable/pointer-based selection.
+- `unpaper`-based cleanup (`unpaper.rs`): deskew, blackfilter, noisefilter (v1 subset of unpaper's ~16 options) via subprocess shell-out, matching scantpaper's own approach. Output is written as a new page file, never overwriting the original scan — the pristine scan stays recoverable on disk even after cleanup.
+- Found and fixed a real bug along the way (pre-existing since Phase 1, unrelated to Phase 3's own changes): the escl backend reports `ControlInfo::INEXACT` on `mode`/`resolution` even when the value it echoes back is identical to what was requested, producing a misleading "device set X instead" warning on every scan. Fixed by comparing normalized values, not just the flag, in `sane::inexact_warning`.
+- Verified against real hardware: crop/threshold/reset round-tripped losslessly (resetting parameters restores a pixel-identical image to the original scan), `unpaper` cleanup ran against a real page (original file confirmed still on disk afterward), and the crop overlay's on-screen position was confirmed via `cosmic-screenshot` against known crop coordinates.
 
 ## Phase 4 — OCR + searchable export
 

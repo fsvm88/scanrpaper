@@ -240,15 +240,27 @@ fn set_numeric_option<S: WithSane>(
 }
 
 /// Formats a warning if `info` reports the device substituted a different
-/// value than requested.
+/// value than requested. Devices (this escl backend included) sometimes set
+/// `ControlInfo::INEXACT` even when the value it reports back is textually
+/// identical to what was requested — comparing the normalized values (not
+/// just checking the flag) avoids a misleading warning in that case.
 fn inexact_warning(
     info: ControlInfo,
     name: &str,
     requested: &str,
     actual: &libsane::OwnedValue,
 ) -> Option<String> {
-    info.contains(ControlInfo::INEXACT)
-        .then(|| format!("`{name}` requested {requested:?}, device set {actual:?} instead"))
+    if !info.contains(ControlInfo::INEXACT) {
+        return None;
+    }
+    let actual_str = match actual {
+        libsane::OwnedValue::String(s) => s.to_string(),
+        libsane::OwnedValue::Int(i) => i.to_string(),
+        libsane::OwnedValue::Fixed(f) => f64::from(*f).to_string(),
+        libsane::OwnedValue::Bool(b) => b.to_string(),
+    };
+    (actual_str != requested)
+        .then(|| format!("`{name}` requested {requested:?}, device set {actual_str:?} instead"))
 }
 
 fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, String> {

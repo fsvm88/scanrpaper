@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::config::Config;
-use crate::document::Document;
+use crate::document::{Adjustments, CropRect, Document};
 use crate::fl;
 use crate::sane::{DeviceInfo, SaneContext, ScanCapabilities, ScanOutcome, ScanRequest};
+use crate::unpaper::{self, UnpaperOptions};
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
-use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::iced::widget::Stack;
+use cosmic::iced::{Alignment, Border, Color, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, menu};
 use image::DynamicImage;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Width the page preview/crop-overlay is rendered at; the display height
+/// follows from the page's aspect ratio (`Length::Shrink`).
+const PREVIEW_WIDTH: f32 = 500.0;
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_ICON: &[u8] = include_bytes!("../resources/icons/hicolor/scalable/apps/icon.svg");
@@ -54,9 +60,20 @@ pub struct AppModel {
     /// Index into `document.pages()` of the page shown in the main preview.
     selected_page: Option<usize>,
     /// Cached small previews, one per page, kept in sync with `document`.
+    /// Reflects the full pipeline (rotation + crop + adjustments).
     thumbnails: Vec<widget::image::Handle>,
-    /// Cached full-size preview of `selected_page`.
+    /// Cached preview of `selected_page` with only rotation applied — the
+    /// crop/adjustment editing view shows the whole page (with a crop
+    /// overlay rectangle), not the already-cropped result.
     preview: Option<widget::image::Handle>,
+    /// Pixel dimensions of `preview`, for scaling the crop overlay and
+    /// clamping crop inputs.
+    preview_size: Option<(u32, u32)>,
+    /// Whether the `unpaper` binary was found on `$PATH` at startup.
+    unpaper_available: bool,
+    /// Pending options for the next "Clean up" run, persists across pages.
+    unpaper_options: UnpaperOptions,
+    show_unpaper_panel: bool,
 }
 
 /// Messages emitted by the application and its widgets.
@@ -82,6 +99,15 @@ pub enum Message {
     ExportPdf,
     ExportPathChosen(Option<PathBuf>),
     ExportFinished(Result<PathBuf, String>),
+    SetCrop(CropRect),
+    ClearCrop,
+    SetAdjustments(Adjustments),
+    ToggleUnpaperPanel,
+    SetUnpaperDeskew(bool),
+    SetUnpaperBlackfilter(bool),
+    SetUnpaperNoisefilter(bool),
+    RunUnpaper,
+    UnpaperFinished(Result<DynamicImage, String>),
 }
 
 /// Create a COSMIC application from the app model
@@ -158,6 +184,10 @@ impl cosmic::Application for AppModel {
             selected_page: None,
             thumbnails: Vec::new(),
             preview: None,
+            preview_size: None,
+            unpaper_available: unpaper::is_available(),
+            unpaper_options: UnpaperOptions::default(),
+            show_unpaper_panel: false,
         };
 
         // Create a startup command that sets the window title.
@@ -306,11 +336,29 @@ impl cosmic::Application for AppModel {
                 .push(widget::button::destructive(fl!("delete-page")).on_press(Message::DeletePage))
                 .spacing(space_s);
 
-            content = content.push(page_controls).push(
-                widget::image(handle.clone())
-                    .width(Length::Fixed(500.0))
-                    .height(Length::Shrink),
-            );
+            content = content.push(page_controls);
+
+            let page = &self.document.pages()[index];
+            let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
+            let crop = page.crop.unwrap_or(CropRect {
+                x: 0,
+                y: 0,
+                width: base_w,
+                height: base_h,
+            });
+            content = content.push(crop_overlay(handle, base_w, base_h, crop));
+            content = content
+                .push(crop_controls_row(space_s, base_w, base_h, crop))
+                .push(adjustments_panel(space_s, page.adjustments));
+
+            if self.unpaper_available {
+                content = content.push(unpaper_panel(
+                    space_s,
+                    self.show_unpaper_panel,
+                    self.busy,
+                    self.unpaper_options,
+                ));
+            }
         }
 
         widget::container(content.height(Length::Fill))
@@ -520,6 +568,7 @@ impl cosmic::Application for AppModel {
                     self.selected_page = None;
                     self.thumbnails.clear();
                     self.preview = None;
+                    self.preview_size = None;
                     self.status = fl!("status-idle");
                 }
                 Err(err) => {
@@ -573,6 +622,88 @@ impl cosmic::Application for AppModel {
                 match result {
                     Ok(path) => {
                         self.status = fl!("status-exported", path = path.display().to_string());
+                    }
+                    Err(message) => {
+                        self.status = fl!("status-error", message = message);
+                    }
+                }
+            }
+
+            Message::SetCrop(crop) => {
+                if let Some(index) = self.selected_page {
+                    if let Err(err) = self.document.set_crop(index, Some(crop)) {
+                        self.status = fl!("status-error", message = err.to_string());
+                    }
+                    self.refresh_thumbnails();
+                }
+            }
+
+            Message::ClearCrop => {
+                if let Some(index) = self.selected_page {
+                    if let Err(err) = self.document.set_crop(index, None) {
+                        self.status = fl!("status-error", message = err.to_string());
+                    }
+                    self.refresh_thumbnails();
+                }
+            }
+
+            Message::SetAdjustments(adjustments) => {
+                if let Some(index) = self.selected_page {
+                    if let Err(err) = self.document.set_adjustments(index, adjustments) {
+                        self.status = fl!("status-error", message = err.to_string());
+                    }
+                    self.refresh_thumbnails();
+                }
+            }
+
+            Message::ToggleUnpaperPanel => {
+                self.show_unpaper_panel = !self.show_unpaper_panel;
+            }
+
+            Message::SetUnpaperDeskew(value) => {
+                self.unpaper_options.deskew = value;
+            }
+
+            Message::SetUnpaperBlackfilter(value) => {
+                self.unpaper_options.blackfilter = value;
+            }
+
+            Message::SetUnpaperNoisefilter(value) => {
+                self.unpaper_options.noisefilter = value;
+            }
+
+            Message::RunUnpaper => {
+                let Some(index) = self.selected_page else {
+                    return Task::none();
+                };
+                let Ok(image) = self.document.load_page_base_image(index) else {
+                    return Task::none();
+                };
+                let options = self.unpaper_options;
+                self.busy = true;
+                self.status = fl!("status-cleaning");
+                return cosmic::task::future(async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || unpaper::clean(&image, &options))
+                            .await
+                            .unwrap_or_else(|err| Err(err.to_string()));
+                    Message::UnpaperFinished(result)
+                });
+            }
+
+            Message::UnpaperFinished(result) => {
+                self.busy = false;
+                match result {
+                    Ok(image) => {
+                        if let Some(index) = self.selected_page {
+                            if let Err(err) = self.document.apply_unpaper(index, &image) {
+                                self.status = fl!("status-error", message = err.to_string());
+                            } else {
+                                self.status = fl!("status-idle");
+                            }
+                            self.refresh_thumbnails();
+                            self.refresh_preview();
+                        }
                     }
                     Err(message) => {
                         self.status = fl!("status-error", message = message);
@@ -647,10 +778,11 @@ impl AppModel {
     }
 
     fn refresh_preview(&mut self) {
-        self.preview = self
+        let base = self
             .selected_page
-            .and_then(|index| self.document.load_page_image(index).ok())
-            .map(|image| to_handle(&image));
+            .and_then(|index| self.document.load_page_base_image(index).ok());
+        self.preview_size = base.as_ref().map(|image| (image.width(), image.height()));
+        self.preview = base.as_ref().map(to_handle);
     }
 
     /// Updates the header and window titles.
@@ -671,6 +803,287 @@ fn to_handle(image: &DynamicImage) -> widget::image::Handle {
 fn to_thumbnail_handle(image: &DynamicImage) -> widget::image::Handle {
     let rgba = image::imageops::thumbnail(&image.to_rgba8(), THUMBNAIL_SIZE, THUMBNAIL_SIZE);
     widget::image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
+}
+
+/// The page preview at a fixed display width, with the current crop
+/// rectangle drawn on top (scaled from image-pixel space to display
+/// space) — a live, non-interactive visual check for the numeric crop
+/// inputs below it. No drag/pointer handling.
+fn crop_overlay(
+    handle: &widget::image::Handle,
+    base_w: u32,
+    base_h: u32,
+    crop: CropRect,
+) -> Element<'static, Message> {
+    let scale = PREVIEW_WIDTH / (base_w.max(1) as f32);
+    let display_h = base_h as f32 * scale;
+
+    let image_widget = widget::image(handle.clone())
+        .width(Length::Fixed(PREVIEW_WIDTH))
+        .height(Length::Fixed(display_h));
+
+    let rect = cosmic::iced::widget::container(
+        widget::Space::new()
+            .width(Length::Fixed((crop.width as f32 * scale).max(1.0)))
+            .height(Length::Fixed((crop.height as f32 * scale).max(1.0))),
+    )
+    .style(|_theme| cosmic::iced::widget::container::Style {
+        border: Border {
+            color: Color::from_rgb(1.0, 0.2, 0.2),
+            width: 2.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    });
+
+    let positioned = cosmic::iced::widget::container(rect)
+        .width(Length::Fixed(PREVIEW_WIDTH))
+        .height(Length::Fixed(display_h))
+        .padding(cosmic::iced::Padding {
+            top: crop.y as f32 * scale,
+            left: crop.x as f32 * scale,
+            right: 0.0,
+            bottom: 0.0,
+        });
+
+    Stack::new().push(image_widget).push(positioned).into()
+}
+
+/// Numeric x/y/width/height crop controls, clamped to the page's rotated
+/// (pre-crop) dimensions.
+fn crop_controls_row(
+    space_s: u16,
+    base_w: u32,
+    base_h: u32,
+    crop: CropRect,
+) -> Element<'static, Message> {
+    const STEP: u32 = 10;
+    let max_w = base_w.max(1);
+    let max_h = base_h.max(1);
+
+    widget::row::with_capacity(5)
+        .push(widget::text::body("X"))
+        .push(widget::spin_button(
+            crop.x.to_string(),
+            "crop x",
+            crop.x,
+            STEP,
+            0,
+            max_w.saturating_sub(1),
+            move |x| Message::SetCrop(CropRect { x, ..crop }),
+        ))
+        .push(widget::text::body("Y"))
+        .push(widget::spin_button(
+            crop.y.to_string(),
+            "crop y",
+            crop.y,
+            STEP,
+            0,
+            max_h.saturating_sub(1),
+            move |y| Message::SetCrop(CropRect { y, ..crop }),
+        ))
+        .push(widget::text::body("W"))
+        .push(widget::spin_button(
+            crop.width.to_string(),
+            "crop width",
+            crop.width,
+            STEP,
+            1,
+            max_w,
+            move |width| Message::SetCrop(CropRect { width, ..crop }),
+        ))
+        .push(widget::text::body("H"))
+        .push(widget::spin_button(
+            crop.height.to_string(),
+            "crop height",
+            crop.height,
+            STEP,
+            1,
+            max_h,
+            move |height| Message::SetCrop(CropRect { height, ..crop }),
+        ))
+        .push(widget::button::standard(fl!("clear-crop")).on_press(Message::ClearCrop))
+        .spacing(space_s)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Brightness/contrast/negate/unsharpen/threshold controls. Each control
+/// sends the whole updated `Adjustments`, matching `Message::SetAdjustments`.
+fn adjustments_panel(space_s: u16, adjustments: Adjustments) -> Element<'static, Message> {
+    let (unsharpen_sigma, unsharpen_threshold) = adjustments.unsharpen.unwrap_or((1.0, 5));
+    let threshold_cutoff = adjustments.threshold.unwrap_or(128);
+
+    let brightness_row = widget::row::with_capacity(2)
+        .push(widget::text::body(fl!("brightness")))
+        .push(widget::spin_button(
+            adjustments.brightness.to_string(),
+            "brightness",
+            adjustments.brightness,
+            5,
+            -255,
+            255,
+            move |brightness| {
+                Message::SetAdjustments(Adjustments {
+                    brightness,
+                    ..adjustments
+                })
+            },
+        ))
+        .spacing(space_s)
+        .align_y(Alignment::Center);
+
+    let contrast_row = widget::row::with_capacity(2)
+        .push(widget::text::body(fl!("contrast")))
+        .push(widget::spin_button(
+            format!("{:.0}", adjustments.contrast),
+            "contrast",
+            adjustments.contrast,
+            5.0,
+            -100.0,
+            100.0,
+            move |contrast| {
+                Message::SetAdjustments(Adjustments {
+                    contrast,
+                    ..adjustments
+                })
+            },
+        ))
+        .spacing(space_s)
+        .align_y(Alignment::Center);
+
+    let negate_row = widget::row::with_capacity(1).push(
+        widget::checkbox(adjustments.negate)
+            .label(fl!("negate"))
+            .on_toggle(move |negate| {
+                Message::SetAdjustments(Adjustments {
+                    negate,
+                    ..adjustments
+                })
+            }),
+    );
+
+    let unsharpen_row = widget::row::with_capacity(3)
+        .push(
+            widget::checkbox(adjustments.unsharpen.is_some())
+                .label(fl!("unsharpen"))
+                .on_toggle(move |enabled| {
+                    Message::SetAdjustments(Adjustments {
+                        unsharpen: enabled.then_some((unsharpen_sigma, unsharpen_threshold)),
+                        ..adjustments
+                    })
+                }),
+        )
+        .push(widget::spin_button(
+            format!("{unsharpen_sigma:.1}"),
+            "unsharpen sigma",
+            unsharpen_sigma,
+            0.5,
+            0.0,
+            10.0,
+            move |sigma| {
+                Message::SetAdjustments(Adjustments {
+                    unsharpen: Some((sigma, unsharpen_threshold)),
+                    ..adjustments
+                })
+            },
+        ))
+        .push(widget::spin_button(
+            unsharpen_threshold.to_string(),
+            "unsharpen threshold",
+            unsharpen_threshold,
+            5,
+            0,
+            255,
+            move |threshold| {
+                Message::SetAdjustments(Adjustments {
+                    unsharpen: Some((unsharpen_sigma, threshold)),
+                    ..adjustments
+                })
+            },
+        ))
+        .spacing(space_s)
+        .align_y(Alignment::Center);
+
+    let threshold_row = widget::row::with_capacity(2)
+        .push(
+            widget::checkbox(adjustments.threshold.is_some())
+                .label(fl!("threshold"))
+                .on_toggle(move |enabled| {
+                    Message::SetAdjustments(Adjustments {
+                        threshold: enabled.then_some(threshold_cutoff),
+                        ..adjustments
+                    })
+                }),
+        )
+        .push(widget::spin_button(
+            threshold_cutoff.to_string(),
+            "threshold cutoff",
+            threshold_cutoff,
+            5,
+            0,
+            255,
+            move |cutoff| {
+                Message::SetAdjustments(Adjustments {
+                    threshold: Some(cutoff),
+                    ..adjustments
+                })
+            },
+        ))
+        .spacing(space_s)
+        .align_y(Alignment::Center);
+
+    widget::column::with_capacity(5)
+        .push(brightness_row)
+        .push(contrast_row)
+        .push(negate_row)
+        .push(unsharpen_row)
+        .push(threshold_row)
+        .spacing(space_s)
+        .into()
+}
+
+/// The "Clean up" (unpaper) panel: a toggle button and, when expanded, the
+/// v1 filter checkboxes plus an Apply button.
+fn unpaper_panel(
+    space_s: u16,
+    expanded: bool,
+    busy: bool,
+    options: UnpaperOptions,
+) -> Element<'static, Message> {
+    let toggle = widget::button::standard(fl!("clean-up")).on_press(Message::ToggleUnpaperPanel);
+
+    let mut column = widget::column::with_capacity(2)
+        .push(toggle)
+        .spacing(space_s);
+
+    if expanded {
+        let checkboxes = widget::row::with_capacity(4)
+            .push(
+                widget::checkbox(options.deskew)
+                    .label(fl!("unpaper-deskew"))
+                    .on_toggle(Message::SetUnpaperDeskew),
+            )
+            .push(
+                widget::checkbox(options.blackfilter)
+                    .label(fl!("unpaper-blackfilter"))
+                    .on_toggle(Message::SetUnpaperBlackfilter),
+            )
+            .push(
+                widget::checkbox(options.noisefilter)
+                    .label(fl!("unpaper-noisefilter"))
+                    .on_toggle(Message::SetUnpaperNoisefilter),
+            )
+            .push(
+                widget::button::suggested(fl!("apply"))
+                    .on_press_maybe((!busy).then_some(Message::RunUnpaper)),
+            )
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+        column = column.push(checkboxes);
+    }
+
+    column.into()
 }
 
 /// The context page to display in the context drawer.

@@ -32,3 +32,15 @@ scanrpaper status: image-only PDF export works (`export.rs`, see `engineering-lo
 **Status:** open
 scantpaper/gscan2pdf behavior: scan source selectable (flatbed vs. ADF, simplex vs. duplex); reopening the app resumes the last in-progress session.
 scanrpaper status: only flatbed tested (no ADF hardware on hand); `Document::load` exists and is exercised by the crash-recovery verification in `engineering-log.md` #3, but no UI wires it up as a "resume" button — every launch starts a fresh session.
+
+## 4. No undo/redo history
+
+**Status:** out-of-scope (explicit decision, Phase 3)
+scantpaper/gscan2pdf behavior: every edit (crop, threshold, rotate, unpaper, ...) is versioned in a linear undo/redo history (SQLite-backed `action_id`), so any prior state can be revisited.
+scanrpaper status: crop/rotation/brightness/contrast/negate/unsharpen/threshold are non-destructive parameters always re-applied fresh to the untouched scanned PNG (`document.rs`) — "undo" is changing a parameter back, not stepping through history. `unpaper` cleanup is the one destructive exception (it repoints the page at a new file, per `document.rs`'s `apply_unpaper`) but never destroys the original scanned file. Chosen over an undo/redo log per explicit user direction, mirroring the SQLite-vs-files call from Phase 2 (see `roadmap.md`'s Phase 3 entry) — revisit only if a real workflow need for arbitrary history surfaces.
+
+## 5. unpaper: only 3 of ~16 options exposed, no drag-to-crop
+
+**Status:** open
+scantpaper/gscan2pdf behavior: unpaper dialog exposes ~16 options across 3 tabs (deskew direction, border scan/align/margin, black/gray/noise/blur filters, thresholds); crop is an interactive draggable rectangle on the page canvas.
+scanrpaper status: `unpaper.rs`'s `UnpaperOptions` covers deskew/blackfilter/noisefilter only (v1 subset, sane defaults for the rest) — border scan/align/margin, grayfilter, blurfilter, and threshold tuning are not yet exposed. Crop is numeric-fields-only with a live visual overlay, not a draggable rectangle — both were explicit scope calls for the first Phase 3 pass to avoid unproven libcosmic/iced canvas-drag territory; expand once there's a concrete need.

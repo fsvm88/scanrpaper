@@ -6,6 +6,7 @@ mod document;
 mod export;
 mod i18n;
 mod sane;
+mod unpaper;
 
 fn main() -> cosmic::iced::Result {
     // Get the system's preferred languages.
