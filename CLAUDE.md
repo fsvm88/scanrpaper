@@ -1,13 +1,18 @@
 # scanrpaper — instructions
 
-**scanrpaper** is a Rust rewrite of [gscan2pdf](https://github.com/jeffbig/gscan2pdf) (a.k.a. `scantpaper`, its Debian package name) — a document-scanning frontend for SANE that turns a stack of paper into a searchable PDF or DjVu. This is a **clone-and-modernize** project: match gscan2pdf's feature set and day-to-day workflow, implemented in idiomatic Rust with [libcosmic](https://github.com/pop-os/libcosmic) for the UI instead of Perl/Gtk3.
+**scanrpaper** is a Rust rewrite of the gscan2pdf lineage — a document-scanning frontend for SANE that turns a stack of paper into a searchable PDF or DjVu. Two upstreams exist, same author, same lineage, different implementations:
+
+- **[scantpaper v3](https://github.com/carygravel/scantpaper)** (Python/GTK3) — the actively maintained rewrite, and this project's **primary** behavioral/architectural reference.
+- **[gscan2pdf v2](https://sourceforge.net/projects/gscan2pdf/)** (Perl/Gtk3, `git://git.code.sf.net/p/gscan2pdf/code`) — the original, now a transitional package upstream. **Secondary** reference, for historical rationale or where v3 is silent.
+
+This is a **clone-and-modernize** project: match the gscan2pdf/scantpaper feature set and day-to-day workflow, implemented in idiomatic Rust with [libcosmic](https://github.com/pop-os/libcosmic) for the UI.
 
 This file describes **how to behave** on this project. Project content — vision, architecture, terminology, decisions — lives in `ai-docs/`. Read `ai-docs/README.md` first to navigate.
 
 ## Mindset
 
 - **Product clone, not research.** The destination is known: gscan2pdf's feature set, refined. Optimize for correctness and a workflow that feels at least as fast as the original, not for exploring novel designs. When gscan2pdf and "the idiomatic Rust/libcosmic way" conflict on *behavior*, behavior parity wins by default for anything a user would notice; implementation is free to diverge.
-- **Reference, don't transliterate.** gscan2pdf is the *behavioral spec* (what scanning options exist, what OCR/deskew/threshold operations do, how the page-manager workflow behaves), not a porting template. Its Perl/Gtk3 codebase is 15+ years of organic growth — read it to understand intent, then design the Rust/libcosmic equivalent on its own terms.
+- **Reference, don't transliterate.** scantpaper/gscan2pdf are the *behavioral spec* (what scanning options exist, what OCR/deskew/threshold operations do, how the page-manager workflow behaves), not a porting template. Read scantpaper's Python/GTK3 codebase (primary) and gscan2pdf v2's Perl/Gtk3 codebase (secondary, historical — check it when v3 is silent or when a v3 design choice needs older context) to understand intent, then design the Rust/libcosmic equivalent on its own terms.
 - **Real hardware, real files.** This is a tool people scan tax documents with. Robustness, correctness, and not corrupting/losing a scan matter from day one — unlike a research prototype, "small ugly demo" is not an acceptable end state for anything that touches user data. It's fine to grow features incrementally, but each landed feature should work reliably, not just on the happy path.
 - **libcosmic is a live target.** It's younger and less documented than Gtk. Where the ecosystem has a gap, prefer in this order: (1) use libcosmic/iced's built-in widget, (2) compose from existing widgets, (3) FFI/wrap a mature C/Rust lib (SANE, tesseract, poppler/leptonica), (4) write from scratch only when the surface is small and well-understood.
 

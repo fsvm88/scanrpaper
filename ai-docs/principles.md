@@ -7,9 +7,10 @@ How we approach the work. These are heuristics, not laws — but a violation sho
 
 ## Reference, not template
 
-- Read gscan2pdf's source to understand *what* a feature does and *why* (edge cases it handles, format quirks it works around) — cite file/line in `research/` notes.
-- Do not mirror its Perl module structure, its Gtk3 widget tree, or its threading model in Rust. Design the Rust/libcosmic equivalent from the requirement, not from the implementation.
-- When gscan2pdf's behavior is itself an accident of history (a workaround for a SANE backend bug from 2009, an artifact of Gtk2→Gtk3 migration) rather than a deliberate feature, we're free to drop it — note the call in `gaps.md` or an ADR rather than silently diverging.
+- Two upstreams, same lineage: **scantpaper v3** (Python/GTK3, primary — actively maintained, already solved v2's architectural problems like PDF/A and many-page documents) and **gscan2pdf v2** (Perl/Gtk3, secondary — historical rationale, or where v3 is silent). See `vision.md` for the split.
+- Read their source to understand *what* a feature does and *why* (edge cases it handles, format quirks it works around) — cite file/line in `research/` notes, against the local clones under `reference/` (see `research/README.md`).
+- Do not mirror scantpaper's Python module structure, gscan2pdf's Perl module structure, either one's Gtk3 widget tree, or either one's threading model in Rust. Design the Rust/libcosmic equivalent from the requirement, not from the implementation.
+- When a behavior is itself an accident of history (a workaround for a SANE backend bug from years ago, an artifact of a Gtk2→Gtk3 or v2→v3 migration) rather than a deliberate feature, we're free to drop it — note the call in `gaps.md` or an ADR rather than silently diverging. Where the two upstreams disagree, prefer scantpaper's (more recent, more deliberate) behavior unless there's a specific reason not to.
 
 ## Parity is about behavior, not menus
 

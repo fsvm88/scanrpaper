@@ -11,17 +11,18 @@
 
 ## UI
 
-- **`libcosmic`** — **[chosen, per user direction]** the application UI toolkit, built on `iced`. Elm-architecture (Message/update/view). Younger and less documented than Gtk3 (gscan2pdf's toolkit) or mature `iced` apps — expect to read libcosmic's own source/examples more than usual.
+- **`libcosmic`** — **[chosen, per user direction]** the application UI toolkit, built on `iced`. Elm-architecture (Message/update/view). Younger and less documented than Gtk3/GTK3 (gscan2pdf's and scantpaper's toolkit) or mature `iced` apps — expect to read libcosmic's own source/examples more than usual. **Exception to the "pin versions" convention:** consumed as a git dependency (no crates.io releases) — pin by git `rev`, not a version string; record the pinned rev here once Step 5 (workspace scaffold) lands.
 - `iced` — the underlying toolkit libcosmic wraps; relevant directly for anything libcosmic doesn't yet expose (custom widgets, subscriptions for async work).
 
 ## Scanner access (SANE)
 
-Candidates, none committed yet:
+- **`libsane-rs`** — **[committed]**, see `decisions/0001-sane-binding.md`. Rust bindings to libsane. Consumed as a git dependency (no crates.io release) — same "pin versions" exception as libcosmic above:
+  ```toml
+  libsane = { git = "https://github.com/ColinTimBarndt/libsane-rs", rev = "0df1248078da394ae0c4f40f4a34806e1a44cd31" }
+  ```
+  Not adopted: `sane-scan` (crates.io) — its bindgen (0.59.2, unmaintained since 2023) fails to build against SANE 1.4.0's headers (anonymous-union bindgen panic). Fallback if `libsane-rs` proves insufficient: hand-rolled FFI over `libsane` via `bindgen` directly (SANE's C API is small and stable, so this is a reasonable fallback, not a last resort).
 
-- `sane-scan` — Rust bindings to libsane. Check maintenance status/API coverage before committing.
-- Hand-rolled FFI over `libsane` via `bindgen` — fallback if no maintained binding crate covers what's needed (SANE's C API is small and stable, so this is a reasonable fallback, not a last resort).
-
-System requirement either way: `sane` / `sane-backends` installed (provides `libsane` and the actual scanner drivers).
+System requirement either way: `sane` / `sane-backends` installed (provides `libsane` and the actual scanner drivers). Confirmed locally: `sane-backends` 1.4.0.
 
 ## Imaging
 

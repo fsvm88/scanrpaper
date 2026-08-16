@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Scanrpaper
+Comment=A Rust/libcosmic clone of gscan2pdf/scantpaper: scan documents to searchable PDF/DjVu via SANE.
+Type=Application
+Icon=io.github.fsvm88.scanrpaper
+Exec=scanrpaper %F
+Terminal=false
+StartupNotify=true
+Categories=COSMIC
+Keywords=COSMIC
+MimeType=

@@ -3,17 +3,26 @@
 > **Contents:** What scanrpaper is, why it exists as a rewrite, what "feature parity" means here, and what we are not building.
 > **When to read:** Evaluating whether a proposed feature fits the project; deciding how closely to follow gscan2pdf's behavior.
 
-**scanrpaper** is a Rust application that lets a user drive a SANE-supported scanner (flatbed or ADF) to produce a multi-page, optionally OCR'd, searchable PDF or DjVu — the same job [gscan2pdf](https://gitlab.gnome.org/World/gscan2pdf) (Debian package `scantpaper`) has done since 2006. The UI is built on [libcosmic](https://github.com/pop-os/libcosmic), the toolkit behind the COSMIC desktop, rather than Gtk3.
+**scanrpaper** is a Rust application that lets a user drive a SANE-supported scanner (flatbed or ADF) to produce a multi-page, optionally OCR'd, searchable PDF or DjVu — the same job this app's lineage has done since 2006. The UI is built on [libcosmic](https://github.com/pop-os/libcosmic), the toolkit behind the COSMIC desktop, rather than Gtk3.
+
+## Two upstreams, one lineage
+
+Same author, two implementations, not two names for the same thing:
+
+- **[scantpaper v3](https://github.com/carygravel/scantpaper)** (Python/GTK3) — a ground-up rewrite of the original, and this project's **primary** reference. Its README states it exists to fix v2's architectural limits: no PDF/A support, poor handling of many-page documents, tedious crash recovery. It addresses these with SQLite-backed document storage — directly relevant prior art for scanrpaper's own document model (`architecture.md`).
+- **[gscan2pdf v2](https://sourceforge.net/projects/gscan2pdf/)** (Perl/Gtk3, source at `git://git.code.sf.net/p/gscan2pdf/code`) — the original 2006-era app. Now a transitional package upstream (Debian/Ubuntu ship `gscan2pdf` as a dummy pointing at `scantpaper`). **Secondary** reference: historical rationale, or where v3 is silent.
+
+Both trees are cloned locally under `reference/` (gitignored) — see `research/README.md` for paths and the citation convention.
 
 ## Why a rewrite
 
-- gscan2pdf's Perl/Gtk3 stack is showing its age: Gtk3 is legacy, Perl-Gtk bindings are a thin and increasingly unmaintained layer, and the codebase predates modern async/threading idioms.
+- The Perl/Gtk3 stack (v2) and even the newer Python/GTK3 stack (v3) run on an interpreter with a thin native-toolkit binding layer; Gtk3 itself is legacy.
 - A memory-safe, single-binary, no-runtime-interpreter implementation is easier to package, sandbox, and maintain long-term.
 - libcosmic gives a modern, native-feeling UI on Linux (especially COSMIC/Pop!_OS) with an actively developed toolkit, without giving up cross-desktop portability (it runs anywhere iced runs).
 
 ## What "feature parity" means
 
-gscan2pdf is the *behavioral reference*, not a porting template (see `principles.md`). Concretely, scanrpaper aims to eventually support what a working gscan2pdf user actually relies on:
+scantpaper/gscan2pdf are the *behavioral reference*, not a porting template (see `principles.md`). Concretely, scanrpaper aims to eventually support what a working user of either actually relies on:
 
 - Scanner discovery and configuration via SANE (device list, resolution, scan mode, source/ADF, paper size).
 - Preview scan, then full-resolution scan, with a page-thumbnail manager (reorder, delete, rotate, renumber pages).
