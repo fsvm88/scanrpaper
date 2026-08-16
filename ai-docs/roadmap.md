@@ -43,9 +43,16 @@ Per user direction, built directly as a libcosmic app rather than CLI-first:
 - DjVu export (image and text-layer) explicitly deferred — no foundation exists yet (no DjVu image export at all), and its mechanism (`djvused` hidden-text) is unrelated to the PDF/`ocrmypdf` path built here. Moved to Phase 5.
 - Verified: a permanent, hardware-independent CI test (`ocr.rs`'s `ocr_pipeline_probe`) exercises the full write→OCR→embed pipeline against a synthetic text fixture and confirms the text is extractable via `pdftotext`; a second permanent test (`app.rs`'s `export_ocr`) confirms the atomic-rename behavior on both success and OCR-failure paths.
 
-## Phase 5 — DjVu export + polish toward parity
+## Phase 5 — DjVu export ✅ done (2026-08-16)
 
-- DjVu image export (`cjb2`/`c44`/`djvm` shell-outs, matching scantpaper) and its own text-layer mechanism (`djvused`'s `set-txt`), deferred from Phase 4.
+- DjVu image export (`djvu.rs`): `c44` (IW44) compresses each page, `djvm -c` merges into one document, matching scantpaper/gscan2pdf's own shell-out approach — no mature Rust DjVu crate exists. `cjb2` (bitonal JB2) not adopted even for thresholded pages, see `gaps.md`.
+- DjVu text layer: rather than a second tesseract binding, reuses the existing OCR-PDF pipeline (`export::write_pdf` + `ocr::add_text_layer`) and recovers word boxes from it via `pdftotext -bbox`, converts to DjVu's sexp hidden-text format, embeds via `djvused`'s `set-txt` — spike-validated before committing to the approach (see the Phase 5 plan/ADR-adjacent design note).
+- Export wired atomically (`app.rs`'s `export_djvu_with_optional_ocr`), same crash-safety guarantee as the PDF path (a failed OCR pass never corrupts or partially-writes the destination), though the shape differs slightly: `djvused` mutates the DjVu file in place rather than producing a separate output file, so there's one temp file, not two.
+- Found and fixed two real bugs along the way: (1) `image`'s default PNM "Dynamic" header strategy writes PAM (`P7`) for 8-bit grayscale images, which neither `c44` nor `unpaper` accept (classic PGM/`P5` only) — fixed in both `djvu.rs` and `unpaper.rs` (the latter had the same latent bug, just never exercised until a grayscale/thresholded-page test hit it); (2) `djvm` has no invocation that exits 0 (always prints usage and exits 1 without a real command), so `djvu::is_available()` checks that the process could be *spawned* rather than its exit status.
+- Verified: permanent, hardware-independent CI tests (`djvu.rs`'s `djvu_pipeline_probe`, `app.rs`'s `export_djvu`) exercise the full write→compress→merge→OCR→embed pipeline and the atomic-rename crash-safety property; a real DjVu was also rendered to PNG (`ddjvu`) and its text extracted (`djvutxt`) for visual/manual confirmation.
+
+## Phase 6 — polish toward parity
+
 - Batch/ADF workflows (duplex, multi-pass sessions), scan presets/profiles, remaining gscan2pdf conveniences tracked in `gaps.md`.
 - Packaging (Flatpak and/or distro packages) — revisit once the app is usable end to end.
 

@@ -37,3 +37,4 @@ unpaper-blackfilter = Remove black areas
 unpaper-noisefilter = Remove noise
 apply = Apply
 ocr-enable = OCR
+export-djvu = Export to DjVu

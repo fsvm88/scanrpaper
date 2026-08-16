@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use image::DynamicImage;
+use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
+use image::{DynamicImage, ImageEncoder};
 
 /// True if `unpaper` is on `$PATH` and runs. Callers should grey out
 /// cleanup UI rather than let a scan attempt fail — mirrors scantpaper's
@@ -71,9 +72,7 @@ fn clean_inner(
     out_path: &Path,
 ) -> Result<DynamicImage, String> {
     let mut in_file = std::fs::File::create(in_path).map_err(|err| err.to_string())?;
-    image
-        .write_to(&mut in_file, image::ImageFormat::Pnm)
-        .map_err(|err| err.to_string())?;
+    write_classic_pnm(image, &mut in_file)?;
     drop(in_file);
 
     let mut command = Command::new("unpaper");
@@ -97,6 +96,40 @@ fn clean_inner(
     }
 
     image::open(out_path).map_err(|err| err.to_string())
+}
+
+/// Writes `image` as a classic binary PGM/PPM (`P5`/`P6`), the only PNM
+/// variants `unpaper` accepts (per its `man` page: `.pbm`/`.pgm`/`.ppm`).
+/// `image`'s own `DynamicImage::write_to(..., ImageFormat::Pnm)` picks its
+/// "Dynamic" header strategy by default, which for an 8-bit grayscale
+/// image (e.g. a page with `Adjustments::threshold` applied) writes the
+/// newer arbitrary-map `P7`/PAM format instead — `unpaper` doesn't accept
+/// that, so the subtype must be chosen explicitly (same fix as `djvu.rs`'s
+/// `write_classic_pnm`, discovered there first).
+fn write_classic_pnm(image: &DynamicImage, writer: &mut impl std::io::Write) -> Result<(), String> {
+    let encoder = PnmEncoder::new(writer);
+    let result = match image {
+        DynamicImage::ImageLuma8(gray) => encoder
+            .with_subtype(PnmSubtype::Graymap(SampleEncoding::Binary))
+            .write_image(
+                gray.as_raw(),
+                gray.width(),
+                gray.height(),
+                image::ExtendedColorType::L8,
+            ),
+        _ => {
+            let rgb = image.to_rgb8();
+            encoder
+                .with_subtype(PnmSubtype::Pixmap(SampleEncoding::Binary))
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+        }
+    };
+    result.map_err(|err| err.to_string())
 }
 
 fn temp_paths() -> (PathBuf, PathBuf) {

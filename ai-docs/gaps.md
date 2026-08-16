@@ -21,11 +21,11 @@ Closed items move verbatim to `engineering-log.md` so this file stays open-only.
 scantpaper/gscan2pdf behavior: progress indication during a scan/OCR pass.
 scanrpaper status: a static "Scanning…"/"Exporting…" status line with no progress fraction; see `architecture.md`'s open questions for the `Subscription`-based shape this would need. Not a correctness issue at ~6-20s per scan or a few seconds per OCR export on this device, but ADF batches or multi-page OCR exports will make it one.
 
-## 2. No DjVu export
+## 2. DjVu: no bitonal (`cjb2`) compression, no real line-grouping in the text layer
 
 **Status:** open
-scantpaper/gscan2pdf behavior: core value proposition — searchable PDF/DjVu output, DjVu via `cjb2`/`c44`/`djvm` + `djvused`'s hidden-text mechanism.
-scanrpaper status: PDF export (image-only and searchable, via `ocrmypdf`) works — see `engineering-log.md` #4 and #6. No DjVu writer at all yet (image or text layer). Explicitly deferred out of Phase 4 (`roadmap.md`'s Phase 5 entry) since none of its foundation exists.
+scantpaper/gscan2pdf behavior: picks `cjb2` (bitonal JB2 encoder, better compression ratio) for already-thresholded/black-and-white pages and `c44` (IW44) otherwise; the hidden-text layer preserves real line/paragraph structure (from hOCR's own hierarchy).
+scanrpaper status: `djvu.rs` always uses `c44`, even for `Adjustments::threshold`-produced pages — `cjb2` needs true 1-bit PBM input and `image` has no native 1-bit `DynamicImage` variant to produce one from a `Luma8` page (see `tech-stack.md`). Pages still compress and render correctly via `c44`, just not at JB2's specialized bitonal ratio. Separately, the text layer wraps all of a page's words in one `line` zone rather than real visual line breaks, since `pdftotext -bbox` (the word-box source, see `engineering-log.md` #6) gives a flat word list, not line/paragraph structure — DjVu text search/selection still works correctly off the word-level tree regardless.
 
 ## 3. No ADF/duplex, no "resume last session" UI
 

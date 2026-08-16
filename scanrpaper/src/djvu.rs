@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! DjVu export via the external `djvulibre` tools (`c44`, `djvm`,
+//! `djvused`) — matching scantpaper's own shell-out approach; DjVu has no
+//! meaningful Rust library to bind against. See `ai-docs/tech-stack.md`.
+//!
+//! The searchable text layer reuses the existing OCR-PDF pipeline
+//! (`export::write_pdf` + `ocr::add_text_layer`) rather than binding
+//! tesseract a second time: word boxes are recovered from the OCR'd PDF
+//! via `pdftotext -bbox` (poppler-utils), converted to DjVu's text sexp
+//! format, and embedded with `djvused`'s `set-txt`.
+//!
+//! This does blocking subprocess calls and blocking file I/O — like
+//! `unpaper.rs`/`ocr.rs`, must only run on a blocking-friendly thread.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
+use image::{DynamicImage, ImageEncoder};
+
+/// True if the djvulibre tools are on `$PATH`. `djvm` stands in for the
+/// whole set — they're installed together as one package everywhere that
+/// matters, same single-binary-check precedent as `unpaper::is_available`.
+/// Checks that the process could be *spawned*, not its exit status:
+/// unlike `unpaper`/`ocrmypdf`, `djvm` has no invocation (`--version`,
+/// `--help`, or no args at all) that exits 0 — it always prints its usage
+/// text and exits 1 unless given a real command. `Command::output()`
+/// itself only fails (`Err`) when the binary can't be found/executed, so
+/// that's the actual signal to check here.
+pub fn is_available() -> bool {
+    Command::new("djvm").output().is_ok()
+}
+
+/// Compresses each page (always via `c44`'s IW44 encoder — see
+/// `ai-docs/gaps.md` for why `cjb2`'s bitonal encoder isn't used even for
+/// already-thresholded pages) and merges them into one DjVu document.
+pub fn write_djvu(pages: &[DynamicImage], dpi: f32, path: &Path) -> Result<(), String> {
+    if pages.is_empty() {
+        return Err("no pages to export".to_string());
+    }
+
+    let mut page_files = Vec::with_capacity(pages.len());
+    let result = (|| {
+        for image in pages {
+            page_files.push(compress_page(image, dpi)?);
+        }
+        merge_pages(&page_files, path)
+    })();
+
+    for file in &page_files {
+        let _ = std::fs::remove_file(file);
+    }
+    result
+}
+
+/// Writes `image` as a classic binary PGM/PPM (`P5`/`P6`), the only PNM
+/// variants `c44` (and `unpaper`) accept. `image`'s own
+/// `DynamicImage::write_to(..., ImageFormat::Pnm)` picks its "Dynamic"
+/// header strategy by default, which for an 8-bit grayscale image (e.g. a
+/// page with `Adjustments::threshold` applied) writes the newer
+/// arbitrary-map `P7`/PAM format instead — `c44` rejects that outright
+/// ("Not a JPEG file: starts with 0x50 0x37"), so the subtype must be
+/// chosen explicitly.
+fn write_classic_pnm(image: &DynamicImage, writer: &mut impl std::io::Write) -> Result<(), String> {
+    let encoder = PnmEncoder::new(writer);
+    let result = match image {
+        DynamicImage::ImageLuma8(gray) => encoder
+            .with_subtype(PnmSubtype::Graymap(SampleEncoding::Binary))
+            .write_image(
+                gray.as_raw(),
+                gray.width(),
+                gray.height(),
+                image::ExtendedColorType::L8,
+            ),
+        _ => {
+            let rgb = image.to_rgb8();
+            encoder
+                .with_subtype(PnmSubtype::Pixmap(SampleEncoding::Binary))
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+        }
+    };
+    result.map_err(|err| err.to_string())
+}
+
+fn compress_page(image: &DynamicImage, dpi: f32) -> Result<PathBuf, String> {
+    let (pnm_path, djvu_path) = temp_pair("page", "pnm", "djvu");
+
+    let mut file = std::fs::File::create(&pnm_path).map_err(|err| err.to_string())?;
+    write_classic_pnm(image, &mut file)?;
+    drop(file);
+
+    let output = Command::new("c44")
+        .arg("-dpi")
+        .arg((dpi.round() as i32).to_string())
+        .arg(&pnm_path)
+        .arg(&djvu_path)
+        .output()
+        .map_err(|err| format!("failed to run c44: {err}"))?;
+    let _ = std::fs::remove_file(&pnm_path);
+    if !output.status.success() {
+        return Err(format!(
+            "c44 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(djvu_path)
+}
+
+fn merge_pages(page_files: &[PathBuf], path: &Path) -> Result<(), String> {
+    let output = Command::new("djvm")
+        .arg("-c")
+        .arg(path)
+        .args(page_files)
+        .output()
+        .map_err(|err| format!("failed to run djvm: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "djvm failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Embeds a searchable text layer into an already-written DjVu document,
+/// by running `pages` through the existing OCR-PDF pipeline and converting
+/// the resulting word boxes to DjVu's text sexp format. `pages`/`dpi` must
+/// be the same page images `djvu_path` was built from.
+pub fn add_text_layer(
+    djvu_path: &Path,
+    pages: &[DynamicImage],
+    dpi: f32,
+    language: &str,
+) -> Result<(), String> {
+    let (image_pdf, ocr_pdf) = temp_pair("djvu-ocr", "pdf", "ocr.pdf");
+    let result = add_text_layer_inner(djvu_path, pages, dpi, language, &image_pdf, &ocr_pdf);
+    let _ = std::fs::remove_file(&image_pdf);
+    let _ = std::fs::remove_file(&ocr_pdf);
+    result
+}
+
+fn add_text_layer_inner(
+    djvu_path: &Path,
+    pages: &[DynamicImage],
+    dpi: f32,
+    language: &str,
+    image_pdf: &Path,
+    ocr_pdf: &Path,
+) -> Result<(), String> {
+    crate::export::write_pdf(pages, dpi, image_pdf)?;
+    crate::ocr::add_text_layer(image_pdf, ocr_pdf, language)?;
+
+    let output = Command::new("pdftotext")
+        .arg("-bbox")
+        .arg(ocr_pdf)
+        .arg("-")
+        .output()
+        .map_err(|err| format!("failed to run pdftotext: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "pdftotext failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let bbox_xml = String::from_utf8_lossy(&output.stdout);
+    let text_pages = parse_bbox_pages(&bbox_xml);
+
+    // Per-call unique counter, not just pid+page-index: two concurrent
+    // `add_text_layer` calls (e.g. two tests running in parallel) on their
+    // first page would otherwise both compute the exact same txt_path and
+    // race each other's write/remove.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for (index, text_page) in text_pages.iter().enumerate() {
+        let sexp = text_page.to_djvu_sexp(dpi);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let txt_path = std::env::temp_dir().join(format!(
+            "scanrpaper-djvu-txt-{}-{unique}-{index}.djvused",
+            std::process::id(),
+        ));
+        std::fs::write(&txt_path, sexp).map_err(|err| err.to_string())?;
+
+        let page_number = index + 1;
+        let script = format!("select {page_number}; set-txt {}", txt_path.display());
+        let output = Command::new("djvused")
+            .arg(djvu_path)
+            .arg("-e")
+            .arg(&script)
+            .arg("-s")
+            .output();
+        let _ = std::fs::remove_file(&txt_path);
+        let output = output.map_err(|err| format!("failed to run djvused: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "djvused failed on page {page_number}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct TextWord {
+    x_min: f32,
+    y_min: f32,
+    x_max: f32,
+    y_max: f32,
+    text: String,
+}
+
+struct TextPage {
+    width_pt: f32,
+    height_pt: f32,
+    words: Vec<TextWord>,
+}
+
+impl TextPage {
+    /// Converts to DjVu's hidden-text sexp format, points -> pixels (via
+    /// `dpi`, expected to already be baked into the *same* `dpi` this
+    /// page's DjVu image was compressed at) and top-left -> DjVu's
+    /// bottom-left origin. All words on the page are wrapped in a single
+    /// `line` zone rather than grouped by actual visual line breaks —
+    /// `pdftotext -bbox` gives a flat word list, not line/paragraph
+    /// structure; DjVu text search/selection works off the word-level
+    /// tree regardless of the zones above it.
+    fn to_djvu_sexp(&self, dpi: f32) -> String {
+        let scale = dpi / 72.0;
+        let width_px = (self.width_pt * scale).round() as i32;
+        let height_px = (self.height_pt * scale).round() as i32;
+
+        let mut sexp =
+            format!("(page 0 0 {width_px} {height_px}\n (line 0 0 {width_px} {height_px}\n");
+        for word in &self.words {
+            let x1 = (word.x_min * scale).round() as i32;
+            let x2 = (word.x_max * scale).round() as i32;
+            let y1 = height_px - (word.y_max * scale).round() as i32;
+            let y2 = height_px - (word.y_min * scale).round() as i32;
+            let escaped = word.text.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(sexp, "  (word {x1} {y1} {x2} {y2} \"{escaped}\")");
+        }
+        sexp.push_str(" )\n)\n");
+        sexp
+    }
+}
+
+/// Parses `pdftotext -bbox`'s fixed, self-produced output format. No XML
+/// crate — this is a small, entirely-controlled format (we generate the
+/// input via our own `pdftotext` call above), not arbitrary untrusted XML.
+fn parse_bbox_pages(xml: &str) -> Vec<TextPage> {
+    let mut pages = Vec::new();
+    let mut rest = xml;
+    while let Some(page_start) = rest.find("<page ") {
+        let Some(tag_end) = rest[page_start..].find('>') else {
+            break;
+        };
+        let tag = &rest[page_start..page_start + tag_end];
+        let width_pt = attr_f32(tag, "width").unwrap_or(0.0);
+        let height_pt = attr_f32(tag, "height").unwrap_or(0.0);
+
+        let body_start = page_start + tag_end + 1;
+        let Some(page_end) = rest[body_start..].find("</page>") else {
+            break;
+        };
+        let body = &rest[body_start..body_start + page_end];
+
+        let mut words = Vec::new();
+        let mut word_rest = body;
+        while let Some(word_start) = word_rest.find("<word ") {
+            let Some(word_tag_end) = word_rest[word_start..].find('>') else {
+                break;
+            };
+            let word_tag = &word_rest[word_start..word_start + word_tag_end];
+            let text_start = word_start + word_tag_end + 1;
+            let Some(close) = word_rest[text_start..].find("</word>") else {
+                break;
+            };
+            let text = unescape_xml(&word_rest[text_start..text_start + close]);
+            words.push(TextWord {
+                x_min: attr_f32(word_tag, "xMin").unwrap_or(0.0),
+                y_min: attr_f32(word_tag, "yMin").unwrap_or(0.0),
+                x_max: attr_f32(word_tag, "xMax").unwrap_or(0.0),
+                y_max: attr_f32(word_tag, "yMax").unwrap_or(0.0),
+                text,
+            });
+            word_rest = &word_rest[text_start + close + "</word>".len()..];
+        }
+
+        pages.push(TextPage {
+            width_pt,
+            height_pt,
+            words,
+        });
+        rest = &rest[body_start + page_end + "</page>".len()..];
+    }
+    pages
+}
+
+fn attr_f32(tag: &str, name: &str) -> Option<f32> {
+    let needle = format!("{name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = start + tag[start..].find('"')?;
+    tag[start..end].parse().ok()
+}
+
+fn unescape_xml(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn temp_pair(prefix: &str, ext_a: &str, ext_b: &str) -> (PathBuf, PathBuf) {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let temp_dir = std::env::temp_dir();
+    (
+        temp_dir.join(format!("scanrpaper-{prefix}-{pid}-{unique}-a.{ext_a}")),
+        temp_dir.join(format!("scanrpaper-{prefix}-{pid}-{unique}-b.{ext_b}")),
+    )
+}
+
+#[cfg(test)]
+mod djvu_pipeline_probe {
+    use super::{add_text_layer, write_djvu};
+    use std::process::Command;
+
+    /// CI/local smoke test — no real scanner needed. Exercises the full
+    /// write-compress-merge -> OCR -> pdftotext-bbox -> embed pipeline
+    /// against a fixture image with clean synthetic text, then confirms
+    /// the text is actually extractable from the resulting DjVu via
+    /// `djvutxt`.
+    #[test]
+    fn writes_and_ocrs_sample_djvu() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture).expect("open fixture");
+
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let djvu_path = temp_dir.join(format!("scanrpaper-djvu-test-{pid}.djvu"));
+
+        write_djvu(std::slice::from_ref(&image), 200.0, &djvu_path).expect("write_djvu");
+        add_text_layer(&djvu_path, &[image], 200.0, "eng").expect("add_text_layer");
+
+        let output = Command::new("djvutxt")
+            .arg(&djvu_path)
+            .output()
+            .expect("run djvutxt");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.to_uppercase().contains("HELLO"),
+            "expected extractable OCR text containing HELLO, got {text:?}"
+        );
+
+        let _ = std::fs::remove_file(&djvu_path);
+    }
+}

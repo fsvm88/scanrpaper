@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::config::Config;
+use crate::djvu;
 use crate::document::{Adjustments, CropRect, Document};
 use crate::fl;
 use crate::ocr;
@@ -81,6 +82,8 @@ pub struct AppModel {
     ocr_languages: Vec<String>,
     selected_ocr_language: Option<usize>,
     ocr_enabled: bool,
+    /// Whether the djvulibre tools were found on `$PATH` at startup.
+    djvu_available: bool,
 }
 
 /// Messages emitted by the application and its widgets.
@@ -117,6 +120,9 @@ pub enum Message {
     UnpaperFinished(Result<DynamicImage, String>),
     SetOcrEnabled(bool),
     SelectOcrLanguage(usize),
+    ExportDjvu,
+    ExportDjvuPathChosen(Option<PathBuf>),
+    ExportDjvuFinished(Result<PathBuf, String>),
 }
 
 /// Create a COSMIC application from the app model
@@ -201,6 +207,7 @@ impl cosmic::Application for AppModel {
             ocr_languages: Vec::new(),
             selected_ocr_language: None,
             ocr_enabled: false,
+            djvu_available: djvu::is_available(),
         };
         if app.ocr_available {
             app.ocr_languages = ocr::list_languages().unwrap_or_default();
@@ -305,6 +312,13 @@ impl cosmic::Application for AppModel {
             ))
             .spacing(space_s)
             .align_y(Alignment::Center);
+
+        if self.djvu_available {
+            session_row =
+                session_row.push(widget::button::standard(fl!("export-djvu")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty()).then_some(Message::ExportDjvu),
+                ));
+        }
 
         if self.ocr_available {
             session_row = session_row
@@ -760,6 +774,64 @@ impl cosmic::Application for AppModel {
             Message::SelectOcrLanguage(index) => {
                 self.selected_ocr_language = Some(index);
             }
+
+            Message::ExportDjvu => {
+                self.busy = true;
+                self.status = fl!("status-exporting");
+                return cosmic::task::future(async move {
+                    let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
+                        .title(fl!("export-dialog-title"))
+                        .file_name("scan.djvu".to_string());
+                    let path = match dialog.save_file().await {
+                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Err(_) => None,
+                    };
+                    Message::ExportDjvuPathChosen(path)
+                });
+            }
+
+            Message::ExportDjvuPathChosen(path) => {
+                let Some(path) = path else {
+                    self.busy = false;
+                    self.status = fl!("status-idle");
+                    return Task::none();
+                };
+                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
+                    .filter_map(|index| self.document.load_page_image(index).ok())
+                    .collect();
+                let dpi = self
+                    .selected_resolution
+                    .and_then(|index| self.capabilities.resolutions.get(index))
+                    .copied()
+                    .unwrap_or(300) as f32;
+                let ocr_language = (self.ocr_available && self.ocr_enabled)
+                    .then(|| {
+                        self.selected_ocr_language
+                            .and_then(|index| self.ocr_languages.get(index).cloned())
+                    })
+                    .flatten();
+
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        export_djvu_with_optional_ocr(&pages, dpi, &path, ocr_language.as_deref())
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string()));
+                    Message::ExportDjvuFinished(result)
+                });
+            }
+
+            Message::ExportDjvuFinished(result) => {
+                self.busy = false;
+                match result {
+                    Ok(path) => {
+                        self.status = fl!("status-exported", path = path.display().to_string());
+                    }
+                    Err(message) => {
+                        self.status = fl!("status-error", message = message);
+                    }
+                }
+            }
         }
         Task::none()
     }
@@ -873,6 +945,31 @@ fn export_with_optional_ocr(
     Ok(path.to_path_buf())
 }
 
+/// Writes the DjVu document, then optionally embeds a text layer via
+/// `djvu::add_text_layer` (an in-place mutation of the temp file, unlike
+/// the PDF path's separate-output-file OCR step). Either way `path` is
+/// only ever written once, atomically — a failed OCR pass never leaves a
+/// partial file at `path` or destroys a pre-existing file there.
+fn export_djvu_with_optional_ocr(
+    pages: &[DynamicImage],
+    dpi: f32,
+    path: &Path,
+    ocr_language: Option<&str>,
+) -> Result<PathBuf, String> {
+    let temp = temp_sibling_path(path, "djvu");
+    djvu::write_djvu(pages, dpi, &temp)?;
+
+    if let Some(language) = ocr_language
+        && let Err(err) = djvu::add_text_layer(&temp, pages, dpi, language)
+    {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+
+    std::fs::rename(&temp, path).map_err(|err| err.to_string())?;
+    Ok(path.to_path_buf())
+}
+
 /// A hidden, PID-unique temp path next to `path` (same directory, so the
 /// later `rename` is atomic on the same filesystem).
 fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
@@ -931,6 +1028,69 @@ mod export_ocr {
         assert_eq!(
             leftovers,
             vec![std::ffi::OsString::from("out.pdf")],
+            "failed OCR pass must not leave temp files behind"
+        );
+        println!("failure path: no partial/leftover files, target untouched");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod export_djvu {
+    use super::export_djvu_with_optional_ocr;
+
+    /// Same crash-safety property as `export_ocr`'s test, for the DjVu
+    /// path: `export_djvu_with_optional_ocr` never leaves a partial file
+    /// at the destination when the text-layer pass fails, and the happy
+    /// path produces a searchable DjVu at exactly the target path with no
+    /// leftover temp files. No real scanner needed.
+    #[test]
+    fn atomic_export_leaves_no_partial_or_leftover_files() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "scanrpaper-djvu-export-probe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Happy path with OCR.
+        let target = dir.join("out.djvu");
+        let result = export_djvu_with_optional_ocr(
+            std::slice::from_ref(&image),
+            200.0,
+            &target,
+            Some("eng"),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(target.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("out.djvu")]);
+        println!("happy path: only out.djvu remains: {leftovers:?}");
+
+        // Failure path: bogus language code should make the OCR step
+        // fail, and the target must not exist (never written).
+        let target2 = dir.join("fail.djvu");
+        let result =
+            export_djvu_with_optional_ocr(&[image], 200.0, &target2, Some("not-a-real-lang"));
+        assert!(result.is_err());
+        assert!(
+            !target2.exists(),
+            "target must not exist after a failed OCR pass"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![std::ffi::OsString::from("out.djvu")],
             "failed OCR pass must not leave temp files behind"
         );
         println!("failure path: no partial/leftover files, target untouched");

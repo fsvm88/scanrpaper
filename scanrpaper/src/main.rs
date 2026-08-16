@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod djvu;
 mod document;
 mod export;
 mod i18n;

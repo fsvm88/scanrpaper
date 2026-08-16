@@ -25,8 +25,12 @@ jobs:
       #   - tesseract-ocr, tesseract-ocr-eng, ocrmypdf: ocr.rs shells out to
       #     both (see ai-docs/tech-stack.md); tesseract-ocr-eng is needed by
       #     the CI test's fixture, which contains English text.
-      #   - poppler-utils: provides `pdftotext`, used by ocr.rs's test to
-      #     verify the OCR text layer actually landed in the output PDF.
+      #   - poppler-utils: provides `pdftotext`, used by ocr.rs's and
+      #     djvu.rs's tests to verify the OCR text layer actually landed in
+      #     the output PDF/DjVu (djvu.rs's text layer is built by running
+      #     `pdftotext -bbox` over the OCR'd PDF, see ai-docs/tech-stack.md).
+      #   - djvulibre-bin: provides cjb2/c44/djvm/djvused, djvu.rs shells
+      #     out to all four.
       # If a fresh runner still fails to build, it's almost certainly a
       # missing package here — add it and update this comment.
       - name: Install system dependencies
@@ -36,7 +40,8 @@ jobs:
             libsane-dev sane-utils \
             clang libclang-dev pkg-config \
             libxkbcommon-dev libwayland-dev \
-            tesseract-ocr tesseract-ocr-eng ocrmypdf poppler-utils
+            tesseract-ocr tesseract-ocr-eng ocrmypdf poppler-utils \
+            djvulibre-bin
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
