@@ -97,7 +97,7 @@ fn extract_text_inner(
     image_only: &Path,
     searchable: &Path,
 ) -> Result<String, String> {
-    crate::export::write_pdf(std::slice::from_ref(image), dpi, image_only)?;
+    crate::export::write_pdf(std::slice::from_ref(image), dpi, None, image_only)?;
     add_text_layer(image_only, searchable, language)?;
 
     let output = Command::new("pdftotext")
@@ -132,7 +132,7 @@ mod ocr_pipeline_probe {
         let image_only = temp_dir.join(format!("scanrpaper-ocr-test-{pid}-image.pdf"));
         let searchable = temp_dir.join(format!("scanrpaper-ocr-test-{pid}-searchable.pdf"));
 
-        write_pdf(&[image], 200.0, &image_only).expect("write_pdf");
+        write_pdf(&[image], 200.0, None, &image_only).expect("write_pdf");
         add_text_layer(&image_only, &searchable, "eng").expect("add_text_layer");
 
         let output = Command::new("pdftotext")

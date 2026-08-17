@@ -16,29 +16,63 @@ use printpdf::{Image, ImageTransform, Mm, PdfDocument, PdfLayerIndex, PdfPageInd
 use tiff::encoder::compression::{Deflate, Lzw, Uncompressed};
 use tiff::encoder::{TiffEncoder, colortype};
 
-pub fn write_pdf(pages: &[DynamicImage], dpi: f32, path: &Path) -> Result<(), String> {
+/// `downsample_dpi`, if lower than `dpi` (the scan's native resolution),
+/// shrinks each page's pixel data to that target resolution before
+/// embedding — trading image quality for file size, same as scantpaper's
+/// own downsample option (`page.py`'s `write_image_for_pdf`, which only
+/// ever shrinks, never upsamples, and keeps the *physical* page size
+/// unchanged by scaling pixels and DPI together). `None`, or a value that
+/// isn't lower than `dpi`, embeds pages at native resolution unchanged.
+pub fn write_pdf(
+    pages: &[DynamicImage],
+    dpi: f32,
+    downsample_dpi: Option<f32>,
+    path: &Path,
+) -> Result<(), String> {
     let mut pages = pages.iter();
     let first = pages
         .next()
         .ok_or_else(|| "no pages to export".to_string())?;
 
-    let (page_w_mm, page_h_mm) = page_size_mm(first, dpi);
+    let (first_image, first_dpi) = effective_image_and_dpi(first, dpi, downsample_dpi);
+    let (page_w_mm, page_h_mm) = page_size_mm(&first_image, first_dpi);
     let (doc, page_id, layer_id) = PdfDocument::new(
         "scanrpaper document",
         Mm(page_w_mm),
         Mm(page_h_mm),
         "Layer 1",
     );
-    place_image(&doc, page_id, layer_id, first, dpi)?;
+    place_image(&doc, page_id, layer_id, &first_image, first_dpi)?;
 
     for image in pages {
-        let (page_w_mm, page_h_mm) = page_size_mm(image, dpi);
+        let (image, effective_dpi) = effective_image_and_dpi(image, dpi, downsample_dpi);
+        let (page_w_mm, page_h_mm) = page_size_mm(&image, effective_dpi);
         let (page_id, layer_id) = doc.add_page(Mm(page_w_mm), Mm(page_h_mm), "Layer 1");
-        place_image(&doc, page_id, layer_id, image, dpi)?;
+        place_image(&doc, page_id, layer_id, &image, effective_dpi)?;
     }
 
     let mut writer = BufWriter::new(File::create(path).map_err(|err| err.to_string())?);
     doc.save(&mut writer).map_err(|err| err.to_string())
+}
+
+/// Resizes `image` down to `downsample_dpi` (returning the new effective
+/// DPI alongside it) when that's set and lower than `dpi`; otherwise
+/// returns `image` unchanged (borrowed, no copy) at its native `dpi`.
+fn effective_image_and_dpi<'a>(
+    image: &'a DynamicImage,
+    dpi: f32,
+    downsample_dpi: Option<f32>,
+) -> (std::borrow::Cow<'a, DynamicImage>, f32) {
+    match downsample_dpi {
+        Some(target) if target > 0.0 && target < dpi => {
+            let scale = target / dpi;
+            let width = ((image.width() as f32 * scale).round() as u32).max(1);
+            let height = ((image.height() as f32 * scale).round() as u32).max(1);
+            let resized = image.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
+            (std::borrow::Cow::Owned(resized), target)
+        }
+        _ => (std::borrow::Cow::Borrowed(image), dpi),
+    }
 }
 
 fn page_size_mm(image: &DynamicImage, dpi: f32) -> (f32, f32) {
@@ -74,6 +108,102 @@ fn place_image(
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod pdf_downsample_probe {
+    use super::write_pdf;
+    use std::process::Command;
+
+    fn fixture() -> image::DynamicImage {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        image::open(path).expect("open fixture")
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-pdf-downsample-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    /// Reads the width/height of the first embedded image via `pdfimages
+    /// -list` (poppler-utils, already a test-time dependency elsewhere in
+    /// this codebase — see `ocr.rs`'s use of `pdftotext`).
+    fn embedded_image_dimensions(path: &std::path::Path) -> (u32, u32) {
+        let output = Command::new("pdfimages")
+            .arg("-list")
+            .arg(path)
+            .output()
+            .expect("run pdfimages");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let data_row = stdout
+            .lines()
+            .nth(2) // header, separator, then the first image row
+            .unwrap_or_else(|| panic!("no image row in pdfimages -list output: {stdout:?}"));
+        let columns: Vec<&str> = data_row.split_whitespace().collect();
+        // columns: page num type width height color comp bpc enc interp object ID ...
+        let width: u32 = columns[3].parse().expect("parse width");
+        let height: u32 = columns[4].parse().expect("parse height");
+        (width, height)
+    }
+
+    #[test]
+    fn downsampling_shrinks_the_embedded_image_but_keeps_the_page_size() {
+        let native_path = temp_path("native.pdf");
+        let downsampled_path = temp_path("downsampled.pdf");
+
+        write_pdf(&[fixture()], 300.0, None, &native_path).expect("write_pdf native");
+        write_pdf(&[fixture()], 300.0, Some(150.0), &downsampled_path)
+            .expect("write_pdf downsampled");
+
+        let (native_w, native_h) = embedded_image_dimensions(&native_path);
+        let (downsampled_w, downsampled_h) = embedded_image_dimensions(&downsampled_path);
+        assert_eq!(
+            (native_w, native_h),
+            (fixture().width(), fixture().height())
+        );
+        assert_eq!(
+            (downsampled_w, downsampled_h),
+            (fixture().width() / 2, fixture().height() / 2),
+            "300dpi -> 150dpi should exactly halve pixel dimensions"
+        );
+
+        let native_info = Command::new("pdfinfo")
+            .arg(&native_path)
+            .output()
+            .expect("run pdfinfo");
+        let downsampled_info = Command::new("pdfinfo")
+            .arg(&downsampled_path)
+            .output()
+            .expect("run pdfinfo");
+        let page_size_line = |output: &std::process::Output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find(|line| line.starts_with("Page size"))
+                .map(str::to_string)
+                .expect("Page size line in pdfinfo output")
+        };
+        assert_eq!(
+            page_size_line(&native_info),
+            page_size_line(&downsampled_info),
+            "downsampling must not change the physical page size"
+        );
+
+        let _ = std::fs::remove_file(&native_path);
+        let _ = std::fs::remove_file(&downsampled_path);
+    }
+
+    #[test]
+    fn downsample_dpi_higher_than_native_is_a_no_op() {
+        let path = temp_path("no-op.pdf");
+        write_pdf(&[fixture()], 150.0, Some(300.0), &path).expect("write_pdf");
+
+        let (width, height) = embedded_image_dimensions(&path);
+        assert_eq!((width, height), (fixture().width(), fixture().height()));
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// Which raster format to export pages as (`ImageFormat::Jpeg` never

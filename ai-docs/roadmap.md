@@ -90,9 +90,14 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   button appear at startup whenever prior non-empty session directories
   exist under `sessions_base_dir` — see `engineering-log.md` #18. Narrows
   `gaps.md` #3 (folded into a new entry there).
+- ✅ PDF downsample DPI (pure Rust, `image`'s own resize, no new
+  dependency) — see `engineering-log.md` #19. `qpdf`-based encryption
+  deliberately deferred (user chose downsample-only over adding a new
+  external tool dependency this round) — narrowed in `gaps.md` #6.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- PDF-specific export extras (encryption via `qpdf`, downsample DPI).
+- PDF encryption via `qpdf` (new external tool dependency — check before
+  starting, per `CLAUDE.md`).
 - Unsaved-work guard on "New Session" / quit when the current session has
   pages.
 - Paper-size selector integrated into the scan dialog.

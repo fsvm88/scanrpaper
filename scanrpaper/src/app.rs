@@ -108,6 +108,12 @@ pub struct AppModel {
     /// `%` codes round-trips unchanged, so the default ("scan") reproduces
     /// the prior hardcoded `scan.<ext>` behavior.
     filename_template: String,
+    /// Whether PDF export should downsample pages to `pdf_downsample_dpi`
+    /// (only when that's lower than the scan's native resolution — see
+    /// `export::write_pdf`).
+    pdf_downsample_enabled: bool,
+    /// Target DPI for PDF downsampling, when enabled.
+    pdf_downsample_dpi: u32,
     /// Non-empty session directories found under `sessions_base_dir` at
     /// startup, other than the fresh one just created for this launch —
     /// see `document::find_resumable_sessions`. Most-recent first.
@@ -160,7 +166,7 @@ pub enum Message {
     MovePageDown,
     NewSession,
     ExportPdf,
-    ExportPathChosen(Option<PathBuf>),
+    ExportPathChosen(Option<f32>, Option<PathBuf>),
     ExportFinished(Result<PathBuf, String>),
     SetCrop(CropRect),
     ClearCrop,
@@ -197,6 +203,8 @@ pub enum Message {
     SetFilenameTemplate(String),
     SelectResumableSession(usize),
     ResumeSession,
+    SetPdfDownsampleEnabled(bool),
+    SetPdfDownsampleDpi(u32),
 }
 
 /// Create a COSMIC application from the app model
@@ -292,6 +300,8 @@ impl cosmic::Application for AppModel {
             tiff_compression: export::TiffCompression::default(),
             view_after_export: false,
             filename_template: "scan".to_string(),
+            pdf_downsample_enabled: false,
+            pdf_downsample_dpi: 150,
             resumable_sessions,
             selected_resumable_session: None,
             unpaper_available: unpaper::is_available(),
@@ -502,6 +512,20 @@ impl cosmic::Application for AppModel {
             )
             .push(widget::button::standard(fl!("export-pdf")).on_press_maybe(
                 (!self.busy && !self.document.is_empty()).then_some(Message::ExportPdf),
+            ))
+            .push(
+                widget::checkbox(self.pdf_downsample_enabled)
+                    .label(fl!("pdf-downsample"))
+                    .on_toggle(Message::SetPdfDownsampleEnabled),
+            )
+            .push(widget::spin_button(
+                self.pdf_downsample_dpi.to_string(),
+                "pdf downsample dpi",
+                self.pdf_downsample_dpi,
+                25,
+                1,
+                1200,
+                Message::SetPdfDownsampleDpi,
             ))
             .spacing(space_s);
 
@@ -974,6 +998,12 @@ impl cosmic::Application for AppModel {
             Message::SetFilenameTemplate(template) => {
                 self.filename_template = template;
             }
+            Message::SetPdfDownsampleEnabled(enabled) => {
+                self.pdf_downsample_enabled = enabled;
+            }
+            Message::SetPdfDownsampleDpi(dpi) => {
+                self.pdf_downsample_dpi = dpi.max(1);
+            }
 
             Message::StartScan => {
                 let Some(request) = self.build_scan_request() else {
@@ -1124,6 +1154,9 @@ impl cosmic::Application for AppModel {
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let file_name = self.default_file_name("pdf");
+                let downsample_dpi = self
+                    .pdf_downsample_enabled
+                    .then_some(self.pdf_downsample_dpi as f32);
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
@@ -1132,11 +1165,11 @@ impl cosmic::Application for AppModel {
                         Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
                         Err(_) => None,
                     };
-                    Message::ExportPathChosen(path)
+                    Message::ExportPathChosen(downsample_dpi, path)
                 });
             }
 
-            Message::ExportPathChosen(path) => {
+            Message::ExportPathChosen(downsample_dpi, path) => {
                 let Some(path) = path else {
                     self.busy = false;
                     self.status = fl!("status-idle");
@@ -1159,7 +1192,13 @@ impl cosmic::Application for AppModel {
 
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
-                        export_with_optional_ocr(&pages, dpi, &path, ocr_language.as_deref())
+                        export_with_optional_ocr(
+                            &pages,
+                            dpi,
+                            downsample_dpi,
+                            &path,
+                            ocr_language.as_deref(),
+                        )
                     })
                     .await
                     .unwrap_or_else(|err| Err(err.to_string()));
@@ -1615,11 +1654,12 @@ impl AppModel {
 fn export_with_optional_ocr(
     pages: &[DynamicImage],
     dpi: f32,
+    downsample_dpi: Option<f32>,
     path: &Path,
     ocr_language: Option<&str>,
 ) -> Result<PathBuf, String> {
     let image_only = temp_sibling_path(path, "image");
-    crate::export::write_pdf(pages, dpi, &image_only)?;
+    crate::export::write_pdf(pages, dpi, downsample_dpi, &image_only)?;
 
     let Some(language) = ocr_language else {
         std::fs::rename(&image_only, path).map_err(|err| err.to_string())?;
@@ -1786,8 +1826,13 @@ mod export_ocr {
 
         // Happy path with OCR.
         let target = dir.join("out.pdf");
-        let result =
-            export_with_optional_ocr(std::slice::from_ref(&image), 200.0, &target, Some("eng"));
+        let result = export_with_optional_ocr(
+            std::slice::from_ref(&image),
+            200.0,
+            None,
+            &target,
+            Some("eng"),
+        );
         assert!(result.is_ok(), "{result:?}");
         assert!(target.exists());
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -1801,7 +1846,8 @@ mod export_ocr {
         // Failure path: bogus language code should make ocrmypdf fail, and
         // the target must not exist (never written) or be corrupted.
         let target2 = dir.join("fail.pdf");
-        let result = export_with_optional_ocr(&[image], 200.0, &target2, Some("not-a-real-lang"));
+        let result =
+            export_with_optional_ocr(&[image], 200.0, None, &target2, Some("not-a-real-lang"));
         assert!(result.is_err());
         assert!(
             !target2.exists(),

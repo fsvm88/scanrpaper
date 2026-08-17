@@ -155,7 +155,7 @@ fn add_text_layer_inner(
     image_pdf: &Path,
     ocr_pdf: &Path,
 ) -> Result<(), String> {
-    crate::export::write_pdf(pages, dpi, image_pdf)?;
+    crate::export::write_pdf(pages, dpi, None, image_pdf)?;
     crate::ocr::add_text_layer(image_pdf, ocr_pdf, language)?;
 
     let output = Command::new("pdftotext")
