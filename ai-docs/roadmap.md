@@ -100,9 +100,15 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - ✅ Unsaved-work guard on "New Session" (a confirmation dialog when the
   current session has pages) — see `engineering-log.md` #21. The quit-guard
   half remains out of reach with this libcosmic version (see that entry).
+- ✅ Paper-size selector integrated into the scan dialog (A3/A4/US
+  Letter/US Legal + Manual, mm-based `tl-x`/`tl-y`/`br-x`/`br-y`) — see
+  `engineering-log.md` #22. Verified against the `sane-test` fixture
+  backend (including a real silent-crop bug the tests caught and a fix
+  landed for); no real-hardware verification yet. Narrowed scope (no
+  paper-size editor, no `page-height`/`page-width` reading) tracked as
+  `gaps.md` #8.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Paper-size selector integrated into the scan dialog.
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/
   dark pages, cut/copy/paste), and the OCR text-layer/annotation editor are
   the highest-risk items (new interactive-canvas or multi-select UI

@@ -6,7 +6,10 @@ use crate::document::{Adjustments, CropRect, Document, find_resumable_sessions};
 use crate::export::{self, ImageExportFormat};
 use crate::fl;
 use crate::ocr;
-use crate::sane::{DeviceInfo, SaneContext, ScanCapabilities, ScanOutcome, ScanRequest};
+use crate::sane::{
+    DeviceInfo, GeometryBoundsMm, PaperGeometry, SaneContext, ScanCapabilities, ScanOutcome,
+    ScanRequest,
+};
 use crate::unpaper::{self, Edges, UnpaperOptions};
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
@@ -28,6 +31,98 @@ const PREVIEW_WIDTH: f32 = 500.0;
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_ICON: &[u8] = include_bytes!("../resources/icons/hicolor/scalable/apps/icon.svg");
 const THUMBNAIL_SIZE: u32 = 120;
+
+/// A selectable paper size for the scan-area geometry (`sane::PaperGeometry`).
+/// Always a top-left-anchored rectangle (no left/top offset) — matching
+/// scantpaper's own default `Paper` config (`config.py`), which is the
+/// behavioral spec this list is taken from; scanrpaper has no paper-size
+/// editor to customize offsets, unlike scantpaper's `dialog/paperlist.py`.
+struct PaperFormat {
+    name_key: &'static str,
+    width_mm: f64,
+    height_mm: f64,
+}
+
+const PAPER_FORMATS: &[PaperFormat] = &[
+    PaperFormat {
+        name_key: "paper-a3",
+        width_mm: 297.0,
+        height_mm: 420.0,
+    },
+    PaperFormat {
+        name_key: "paper-a4",
+        width_mm: 210.0,
+        height_mm: 297.0,
+    },
+    PaperFormat {
+        name_key: "paper-us-letter",
+        width_mm: 216.0,
+        height_mm: 279.0,
+    },
+    PaperFormat {
+        name_key: "paper-us-legal",
+        width_mm: 216.0,
+        height_mm: 356.0,
+    },
+];
+
+/// Matches scantpaper's `PAPER_TOLERANCE` (`dialog/scan.py`) — millimeters
+/// of slack allowed when checking whether a device's scan-area bounds can
+/// fit a given paper size, absorbing rounding in the device's reported
+/// range.
+const PAPER_TOLERANCE_MM: f64 = 1.0;
+
+/// The `PAPER_FORMATS` entries that fit within `bounds` — matching
+/// scantpaper's `scanner/options.py`'s `supports_paper` (the
+/// no-`page-height`/`page-width` branch — see `sane::geometry_bounds_mm`'s
+/// doc comment for why scanrpaper only reads the four primitive geometry
+/// options, not those two redundant convenience ones). Returns empty if
+/// `bounds` is `None` (device doesn't expose millimeter geometry at all).
+fn supported_paper_formats_for(bounds: Option<GeometryBoundsMm>) -> Vec<&'static PaperFormat> {
+    let Some(bounds) = bounds else {
+        return Vec::new();
+    };
+    PAPER_FORMATS
+        .iter()
+        .filter(|format| {
+            bounds.min_tl_x <= PAPER_TOLERANCE_MM
+                && bounds.min_tl_y <= PAPER_TOLERANCE_MM
+                && bounds.max_br_x + PAPER_TOLERANCE_MM >= format.width_mm
+                && bounds.max_br_y + PAPER_TOLERANCE_MM >= format.height_mm
+        })
+        .collect()
+}
+
+/// Resolves the paper-size dropdown's selected index (`0` = "Manual",
+/// `i > 0` = the `i`-th entry of `supported_paper_formats_for(bounds)`)
+/// into the `PaperGeometry` a scan should request — `None` for "Manual"
+/// or an out-of-range index (e.g. stale after a device switch shrank the
+/// supported list). Always `l = t = 0`, matching `PAPER_FORMATS`'/
+/// scantpaper's own default paper definitions (`config.py`'s `Paper`) —
+/// scanrpaper has no paper-size editor to customize offsets.
+fn paper_geometry_for(selected: usize, bounds: Option<GeometryBoundsMm>) -> Option<PaperGeometry> {
+    let format = selected
+        .checked_sub(1)
+        .and_then(|i| supported_paper_formats_for(bounds).get(i).copied())?;
+    Some(PaperGeometry {
+        left_mm: 0.0,
+        top_mm: 0.0,
+        width_mm: format.width_mm,
+        height_mm: format.height_mm,
+    })
+}
+
+/// `fl!()` requires a string literal, not `format.name_key`, so this maps
+/// each `PaperFormat`'s key to its literal `fl!()` call by hand.
+fn paper_format_label(format: &PaperFormat) -> String {
+    match format.name_key {
+        "paper-a3" => fl!("paper-a3"),
+        "paper-a4" => fl!("paper-a4"),
+        "paper-us-letter" => fl!("paper-us-letter"),
+        "paper-us-legal" => fl!("paper-us-legal"),
+        other => other.to_string(),
+    }
+}
 
 /// The application model stores app-specific state used to describe its interface and
 /// drive its logic.
@@ -69,6 +164,15 @@ pub struct AppModel {
     capabilities: ScanCapabilities,
     selected_mode: Option<usize>,
     selected_resolution: Option<usize>,
+    /// Index into the paper-size dropdown (`0` = "Manual", the default —
+    /// resets the device's scan area to its full bounds; `i > 0` picks
+    /// `PAPER_FORMATS`' `i`-th entry that fits `capabilities.geometry_bounds_mm`,
+    /// see `paper_geometry_for`/`supported_paper_formats`). The dropdown
+    /// itself is only shown when at least one `PAPER_FORMATS` entry fits
+    /// the selected device's bounds — a device exposing millimeter
+    /// geometry too small for any of them (or none at all) never shows a
+    /// dropdown with only "Manual" in it.
+    selected_paper_size: usize,
     /// Whether a device listing, capability query, scan, or export is in flight.
     busy: bool,
     /// Running `0.0..=1.0` fraction of the in-flight scan, if any — drives
@@ -166,6 +270,7 @@ pub enum Message {
     CapabilitiesLoaded(Result<ScanCapabilities, String>),
     SelectMode(usize),
     SelectResolution(usize),
+    SelectPaperSize(usize),
     StartScan,
     ScanProgress(f32),
     ScanFinished(Result<ScanOutcome, String>),
@@ -301,6 +406,7 @@ impl cosmic::Application for AppModel {
             capabilities: ScanCapabilities::default(),
             selected_mode: None,
             selected_resolution: None,
+            selected_paper_size: 0,
             busy: false,
             scan_progress: None,
             status: fl!("status-idle"),
@@ -428,10 +534,18 @@ impl cosmic::Application for AppModel {
             .iter()
             .map(|dpi| format!("{dpi} dpi"))
             .collect();
+        let paper_formats = self.supported_paper_formats();
+        let paper_size_names: Vec<String> = std::iter::once(fl!("paper-manual"))
+            .chain(
+                paper_formats
+                    .iter()
+                    .map(|format| paper_format_label(format)),
+            )
+            .collect();
 
         // Scan-device settings: one dropdown per line — three dropdowns
         // sharing a row doesn't fit the settings sidebar's fixed width.
-        let device_column = widget::column::with_capacity(3)
+        let device_column = widget::column::with_capacity(4)
             .push(widget::dropdown(
                 device_names,
                 self.selected_device,
@@ -447,6 +561,13 @@ impl cosmic::Application for AppModel {
                 self.selected_resolution,
                 Message::SelectResolution,
             ))
+            .push_maybe((!paper_formats.is_empty()).then(|| {
+                widget::dropdown(
+                    paper_size_names,
+                    Some(self.selected_paper_size),
+                    Message::SelectPaperSize,
+                )
+            }))
             .spacing(space_s);
 
         let scan_row = widget::row::with_capacity(2)
@@ -912,6 +1033,7 @@ impl cosmic::Application for AppModel {
                 self.capabilities = ScanCapabilities::default();
                 self.selected_mode = None;
                 self.selected_resolution = None;
+                self.selected_paper_size = 0;
                 let Some(device) = self.devices.get(index) else {
                     return Task::none();
                 };
@@ -965,6 +1087,10 @@ impl cosmic::Application for AppModel {
 
             Message::SelectResolution(index) => {
                 self.selected_resolution = Some(index);
+            }
+
+            Message::SelectPaperSize(index) => {
+                self.selected_paper_size = index;
             }
 
             Message::SetProfileNameInput(text) => {
@@ -1668,11 +1794,23 @@ impl AppModel {
             .capabilities
             .resolutions
             .get(self.selected_resolution?)?;
+        let geometry = paper_geometry_for(
+            self.selected_paper_size,
+            self.capabilities.geometry_bounds_mm,
+        );
         Some(ScanRequest {
             device_name: device.name.clone(),
             mode: mode.clone(),
             resolution,
+            geometry,
         })
+    }
+
+    /// The `PAPER_FORMATS` entries that fit within the selected device's
+    /// scan-area bounds. See `supported_paper_formats_for` (the free
+    /// function this wraps) for the actual logic and its unit tests.
+    fn supported_paper_formats(&self) -> Vec<&'static PaperFormat> {
+        supported_paper_formats_for(self.capabilities.geometry_bounds_mm)
     }
 
     /// Persists a completed scan as the document's next page. Runs on the
@@ -1815,6 +1953,122 @@ fn expand_filename_template(template: &str, now: chrono::DateTime<chrono::Local>
         return template.to_string();
     }
     now.format(template).to_string()
+}
+
+#[cfg(test)]
+mod paper_size_probe {
+    use super::{GeometryBoundsMm, PAPER_FORMATS, paper_geometry_for, supported_paper_formats_for};
+
+    #[test]
+    fn no_bounds_supports_no_paper_sizes() {
+        assert!(supported_paper_formats_for(None).is_empty());
+    }
+
+    #[test]
+    fn a4_scanner_supports_a4_and_letter_but_not_a3_or_legal() {
+        // A4-sized flatbed: 210x297mm scan area, no left/top offset —
+        // realistic for a common consumer scanner.
+        let bounds = GeometryBoundsMm {
+            min_tl_x: 0.0,
+            min_tl_y: 0.0,
+            max_br_x: 210.0,
+            max_br_y: 297.0,
+        };
+        let names: Vec<&str> = supported_paper_formats_for(Some(bounds))
+            .iter()
+            .map(|format| format.name_key)
+            .collect();
+        assert_eq!(names, vec!["paper-a4"]);
+    }
+
+    #[test]
+    fn tolerance_absorbs_rounding_just_under_the_exact_size() {
+        // 0.5mm under A4's exact 210x297 should still count as "fits" —
+        // matches scantpaper's PAPER_TOLERANCE (1mm) absorbing device
+        // rounding, not a real physical constraint.
+        let bounds = GeometryBoundsMm {
+            min_tl_x: 0.0,
+            min_tl_y: 0.0,
+            max_br_x: 209.5,
+            max_br_y: 296.5,
+        };
+        let names: Vec<&str> = supported_paper_formats_for(Some(bounds))
+            .iter()
+            .map(|format| format.name_key)
+            .collect();
+        assert_eq!(names, vec!["paper-a4"]);
+    }
+
+    #[test]
+    fn a3_scanner_supports_every_default_format() {
+        let bounds = GeometryBoundsMm {
+            min_tl_x: 0.0,
+            min_tl_y: 0.0,
+            max_br_x: 297.0,
+            max_br_y: 420.0,
+        };
+        assert_eq!(
+            supported_paper_formats_for(Some(bounds)).len(),
+            PAPER_FORMATS.len()
+        );
+    }
+
+    #[test]
+    fn nonzero_minimum_top_left_offset_excludes_every_format() {
+        // A device that can't scan flush to the top-left corner (min tl-x/y
+        // > 0) can't honor scanrpaper's fixed l=0,t=0 paper formats at all,
+        // even with a generous bottom-right bound.
+        let bounds = GeometryBoundsMm {
+            min_tl_x: 5.0,
+            min_tl_y: 5.0,
+            max_br_x: 500.0,
+            max_br_y: 500.0,
+        };
+        assert!(supported_paper_formats_for(Some(bounds)).is_empty());
+    }
+
+    #[test]
+    fn index_zero_is_manual_and_requests_no_geometry() {
+        let bounds = GeometryBoundsMm {
+            min_tl_x: 0.0,
+            min_tl_y: 0.0,
+            max_br_x: 297.0,
+            max_br_y: 420.0,
+        };
+        assert!(paper_geometry_for(0, Some(bounds)).is_none());
+        assert!(paper_geometry_for(0, None).is_none());
+    }
+
+    #[test]
+    fn nonzero_index_maps_to_the_matching_supported_format_in_list_order() {
+        // A4-sized bounds support only A4 (see
+        // `a4_scanner_supports_a4_and_letter_but_not_a3_or_legal`) — index
+        // 1 is that single supported entry.
+        let bounds = GeometryBoundsMm {
+            min_tl_x: 0.0,
+            min_tl_y: 0.0,
+            max_br_x: 210.0,
+            max_br_y: 297.0,
+        };
+        let geometry = paper_geometry_for(1, Some(bounds)).expect("index 1 should resolve");
+        assert_eq!(geometry.left_mm, 0.0);
+        assert_eq!(geometry.top_mm, 0.0);
+        assert_eq!(geometry.width_mm, 210.0);
+        assert_eq!(geometry.height_mm, 297.0);
+    }
+
+    #[test]
+    fn out_of_range_index_requests_no_geometry_instead_of_panicking() {
+        // Can happen if a device switch shrinks the supported-format list
+        // while a higher index was still selected from the previous device.
+        let bounds = GeometryBoundsMm {
+            min_tl_x: 0.0,
+            min_tl_y: 0.0,
+            max_br_x: 210.0,
+            max_br_y: 297.0,
+        };
+        assert!(paper_geometry_for(99, Some(bounds)).is_none());
+    }
 }
 
 #[cfg(test)]

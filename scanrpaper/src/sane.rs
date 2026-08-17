@@ -59,6 +59,7 @@ impl SaneContext {
         Ok(ScanCapabilities {
             modes: option_string_values(&mut device, "mode")?,
             resolutions: option_numeric_values(&mut device, "resolution")?,
+            geometry_bounds_mm: geometry_bounds_mm(&mut device),
         })
     }
 
@@ -88,6 +89,34 @@ impl SaneContext {
         }
         if let Some(w) = set_numeric_option(&mut device, "resolution", request.resolution)? {
             warnings.push(w);
+        }
+        // SANE geometry options are stateful on the device/backend side —
+        // confirmed empirically against the `sane-test` backend below —
+        // they are NOT reset to their full range just because this scan's
+        // request doesn't mention them. So `request.geometry: None` must
+        // still explicitly (re)set `tl-x`/`tl-y`/`br-x`/`br-y` to the
+        // device's full bounds, not skip touching them, or a scan
+        // following a paper-size-constrained one would silently stay
+        // cropped even after the user switches back to "Manual".
+        let geometry = request.geometry.or_else(|| {
+            geometry_bounds_mm(&mut device).map(|bounds| PaperGeometry {
+                left_mm: bounds.min_tl_x,
+                top_mm: bounds.min_tl_y,
+                width_mm: bounds.max_br_x - bounds.min_tl_x,
+                height_mm: bounds.max_br_y - bounds.min_tl_y,
+            })
+        });
+        if let Some(geometry) = geometry {
+            for (name, value) in [
+                ("tl-x", geometry.left_mm),
+                ("tl-y", geometry.top_mm),
+                ("br-x", geometry.left_mm + geometry.width_mm),
+                ("br-y", geometry.top_mm + geometry.height_mm),
+            ] {
+                if let Some(w) = set_fixed_option(&mut device, name, value)? {
+                    warnings.push(w);
+                }
+            }
         }
 
         let mut reader = device.scan_blocking();
@@ -147,6 +176,33 @@ pub struct DeviceInfo {
 pub struct ScanCapabilities {
     pub modes: Vec<String>,
     pub resolutions: Vec<i32>,
+    /// The device's scannable area, if it exposes `tl-x`/`tl-y`/`br-x`/`br-y`
+    /// as active millimeter-unit options — `None` disables the paper-size
+    /// selector rather than guessing (e.g. a device exposing those options
+    /// in pixels instead of mm, which this doesn't attempt to convert).
+    pub geometry_bounds_mm: Option<GeometryBoundsMm>,
+}
+
+/// A device's scannable area, read from its `tl-x`/`tl-y`/`br-x`/`br-y`
+/// SANE option ranges — the minimum top-left offset and maximum
+/// bottom-right extent it will accept, in millimeters.
+#[derive(Debug, Clone, Copy)]
+pub struct GeometryBoundsMm {
+    pub min_tl_x: f64,
+    pub min_tl_y: f64,
+    pub max_br_x: f64,
+    pub max_br_y: f64,
+}
+
+/// A scan-area request in millimeters, matching scantpaper's paper-format
+/// convention (`{x: width, y: height, l: left offset, t: top offset}`) —
+/// see `dialog/scan.py`'s `_set_paper`.
+#[derive(Debug, Clone, Copy)]
+pub struct PaperGeometry {
+    pub left_mm: f64,
+    pub top_mm: f64,
+    pub width_mm: f64,
+    pub height_mm: f64,
 }
 
 fn option_string_values<S: WithSane>(
@@ -195,6 +251,51 @@ fn option_numeric_values<S: WithSane>(
     }
 }
 
+/// Reads a device's scannable-area bounds from its `tl-x`/`tl-y`/`br-x`/
+/// `br-y` options, mirroring scantpaper's `scanner/options.py`'s
+/// `parse_geometry` (the no-`page-height`/`page-width` branch — scanrpaper
+/// doesn't read those redundant convenience options, just the four
+/// primitives every geometry-capable backend has). Returns `None` if any of
+/// the four options is missing, inactive, not a `RangeInt`/`RangeFixed`
+/// constraint, or not in millimeters — a device using e.g. pixel-unit
+/// geometry simply doesn't get the paper-size selector, rather than this
+/// guessing a DPI-based conversion that could be wrong.
+fn geometry_bounds_mm<S: WithSane>(device: &mut DeviceHandle<S>) -> Option<GeometryBoundsMm> {
+    let (min_tl_x, _) = range_mm(device, "tl-x")?;
+    let (min_tl_y, _) = range_mm(device, "tl-y")?;
+    let (_, max_br_x) = range_mm(device, "br-x")?;
+    let (_, max_br_y) = range_mm(device, "br-y")?;
+    Some(GeometryBoundsMm {
+        min_tl_x,
+        min_tl_y,
+        max_br_x,
+        max_br_y,
+    })
+}
+
+/// The `(min, max)` of a numeric option's range constraint, only if the
+/// option is active and its unit is millimeters.
+fn range_mm<S: WithSane>(device: &mut DeviceHandle<S>, name: &str) -> Option<(f64, f64)> {
+    let index = find_option(device, name)?;
+    let opt = device.option(index)?;
+    if opt.unit() != libsane::sys::Unit::Mm {
+        return None;
+    }
+    if opt
+        .capabilities()
+        .contains(libsane::options::DeviceOptionCapabilities::CAP_INACTIVE)
+    {
+        return None;
+    }
+    match opt.constraint()? {
+        DeviceOptionConstraint::RangeFixed { min, max, .. } => {
+            Some((f64::from(min), f64::from(max)))
+        }
+        DeviceOptionConstraint::RangeInt { min, max, .. } => Some((min as f64, max as f64)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanRequest {
     pub device_name: String,
@@ -202,6 +303,10 @@ pub struct ScanRequest {
     pub mode: String,
     /// DPI, must be one of the device's `resolution` option values.
     pub resolution: i32,
+    /// Requested scan area, if the user picked a paper size — `None` leaves
+    /// the device's `tl-x`/`tl-y`/`br-x`/`br-y` options untouched (its
+    /// existing/default scan area, same as before this field existed).
+    pub geometry: Option<PaperGeometry>,
 }
 
 /// A completed scan plus any warnings about requested settings the device
@@ -280,6 +385,32 @@ fn set_numeric_option<S: WithSane>(
     Ok(inexact_warning(info, name, &value.to_string(), &actual))
 }
 
+/// Like `set_numeric_option`, but for millimeter geometry values that may
+/// be fractional (`tl-x`/`tl-y`/`br-x`/`br-y`) rather than always-integer
+/// mode/resolution values.
+fn set_fixed_option<S: WithSane>(
+    device: &mut DeviceHandle<S>,
+    name: &str,
+    value: f64,
+) -> Result<Option<String>, String> {
+    let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
+    let value_type = device
+        .option(index)
+        .ok_or_else(|| format!("`{name}` option disappeared"))?
+        .type_();
+    let mut opt = device
+        .option(index)
+        .ok_or_else(|| format!("`{name}` option disappeared"))?;
+    let sane_value = match value_type {
+        libsane::ValueType::Fixed => Value::Fixed(Fixed::new(value)),
+        _ => Value::Int(value.round() as i32),
+    };
+    let (info, actual) = opt
+        .set(sane_value)
+        .map_err(|e| format!("failed to set `{name}` to {value}: {e}"))?;
+    Ok(inexact_warning(info, name, &value.to_string(), &actual))
+}
+
 /// Formats a warning if `info` reports the device substituted a different
 /// value than requested. Devices (this escl backend included) sometimes set
 /// `ControlInfo::INEXACT` even when the value it reports back is textually
@@ -334,7 +465,7 @@ fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, String>
 /// missing that branch entirely, now fixed above), and a full scan.
 #[cfg(test)]
 mod sane_test_backend {
-    use super::{SaneContext, ScanRequest};
+    use super::{PaperGeometry, SaneContext, ScanRequest};
     use std::sync::Once;
 
     /// Points `SANE_CONFIG_DIR` at a fixture `dll.conf` containing only
@@ -378,14 +509,39 @@ mod sane_test_backend {
             !capabilities.resolutions.is_empty(),
             "test backend's resolution range should yield at least one value"
         );
+        let bounds = capabilities
+            .geometry_bounds_mm
+            .expect("test backend should expose mm-unit tl-x/tl-y/br-x/br-y geometry options");
+        // `resolutions[0]` is the range's minimum, which the test backend's
+        // default 200x200mm area rounds down to a handful of pixels either
+        // way — too coarse to tell a full-area scan apart from a
+        // quarter-area one below. Pick the highest resolution instead so
+        // the pixel-count comparison actually has resolution to show a
+        // difference.
+        let resolution = *capabilities
+            .resolutions
+            .iter()
+            .max()
+            .expect("test backend's resolution range should yield at least one value");
 
         let mut progress_updates = Vec::new();
+        // Explicitly request the device's full bounds (rather than relying
+        // on whatever its un-set default happens to be) so the comparison
+        // below against a half-size request is apples to apples — both
+        // scans go through the same `geometry`-setting code path.
+        let full_geometry = PaperGeometry {
+            left_mm: bounds.min_tl_x,
+            top_mm: bounds.min_tl_y,
+            width_mm: bounds.max_br_x - bounds.min_tl_x,
+            height_mm: bounds.max_br_y - bounds.min_tl_y,
+        };
         let outcome = context
             .scan(
                 &ScanRequest {
                     device_name: device.name.clone(),
                     mode: "Gray".to_string(),
-                    resolution: capabilities.resolutions[0],
+                    resolution,
+                    geometry: Some(full_geometry),
                 },
                 |fraction| progress_updates.push(fraction),
             )
@@ -398,6 +554,76 @@ mod sane_test_backend {
         assert!(
             (progress_updates.last().copied().unwrap_or(0.0) - 1.0).abs() < f32::EPSILON,
             "expected the final progress update to reach 1.0, got {progress_updates:?}"
+        );
+
+        // Requesting a half-width/half-height scan area via `geometry`
+        // should produce a proportionally smaller image than the full-area
+        // scan above — the actual behavioral proof that
+        // `ScanRequest::geometry` reaches the device's
+        // tl-x/tl-y/br-x/br-y options and constrains the physical scan,
+        // not just that setting them didn't error.
+        let half_geometry = PaperGeometry {
+            width_mm: full_geometry.width_mm / 2.0,
+            height_mm: full_geometry.height_mm / 2.0,
+            ..full_geometry
+        };
+        let half_outcome = context
+            .scan(
+                &ScanRequest {
+                    device_name: device.name.clone(),
+                    mode: "Gray".to_string(),
+                    resolution,
+                    geometry: Some(half_geometry),
+                },
+                |_| {},
+            )
+            .expect("scan with a constrained geometry against the test backend");
+        assert!(
+            half_outcome.image.width() < outcome.image.width()
+                && half_outcome.image.height() < outcome.image.height(),
+            "a half-width/half-height geometry request should scan a smaller image \
+             (full: {}x{}, constrained: {}x{})",
+            outcome.image.width(),
+            outcome.image.height(),
+            half_outcome.image.width(),
+            half_outcome.image.height()
+        );
+
+        // The real risk this feature could get wrong: does switching back
+        // to "Manual" (`geometry: None`) actually restore a larger scan
+        // area, or does the device (behind the process-lifetime
+        // `SaneContext`/`connect()` — see ADR 0004) silently keep the
+        // previous scan's tl-x/tl-y/br-x/br-y around? If it did, a user
+        // picking A4 then switching back to Manual would get a silently
+        // cropped scan even though the UI shows "Manual" selected. This
+        // doesn't assert the restored size exactly matches the explicit
+        // `full_geometry` scan above — the test backend's un-set
+        // `tl-x`/`br-x` defaults aren't necessarily its option-range
+        // maximum, confirmed empirically — only that `None` doesn't stay
+        // stuck at the smaller `half_geometry` size just scanned.
+        let restored_outcome = context
+            .scan(
+                &ScanRequest {
+                    device_name: device.name.clone(),
+                    mode: "Gray".to_string(),
+                    resolution,
+                    geometry: None,
+                },
+                |_| {},
+            )
+            .expect(
+                "scan after a constrained geometry, with geometry: None, against the test backend",
+            );
+        assert!(
+            restored_outcome.image.width() > half_outcome.image.width()
+                && restored_outcome.image.height() > half_outcome.image.height(),
+            "a `geometry: None` scan following a constrained one should scan a larger area, \
+             not silently stay cropped at the previous request's size \
+             (constrained: {}x{}, after reverting to Manual: {}x{})",
+            half_outcome.image.width(),
+            half_outcome.image.height(),
+            restored_outcome.image.width(),
+            restored_outcome.image.height()
         );
     }
 }
