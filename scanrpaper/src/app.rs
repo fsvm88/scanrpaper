@@ -511,7 +511,14 @@ impl cosmic::Application for AppModel {
                 .on_toggle(Message::SetViewAfterExport),
         );
 
-        let mut right_sidebar = widget::column::with_capacity(8).spacing(space_s);
+        // Bottom padding matters here specifically: this column sits
+        // inside a scrollable, so without it the last row (the unpaper
+        // "Clean up…" toggle) sits flush against the scroll viewport's
+        // bottom edge once scrolled all the way down — confirmed via an
+        // interactive screenshot.
+        let mut right_sidebar = widget::column::with_capacity(8)
+            .spacing(space_s)
+            .padding(space_s);
 
         if !self.missing_dependencies.is_empty() {
             right_sidebar = right_sidebar.push(widget::text::body(fl!(
@@ -543,8 +550,9 @@ impl cosmic::Application for AppModel {
         right_sidebar = right_sidebar.push(widget::text::body(self.status.clone()));
 
         // --- Left sidebar: page thumbnails ---
-        let mut thumbnail_list =
-            widget::column::with_capacity(self.thumbnails.len()).spacing(space_s);
+        let mut thumbnail_list = widget::column::with_capacity(self.thumbnails.len())
+            .spacing(space_s)
+            .padding(space_s);
         for (index, handle) in self.thumbnails.iter().enumerate() {
             let is_selected = self.selected_page == Some(index);
             thumbnail_list = thumbnail_list.push(
@@ -575,7 +583,9 @@ impl cosmic::Application for AppModel {
             .height(Length::Fill);
 
         // --- Center: current page preview ---
-        let mut center = widget::column::with_capacity(3).spacing(space_s);
+        let mut center = widget::column::with_capacity(3)
+            .spacing(space_s)
+            .padding(space_s);
 
         if let Some(handle) = &self.preview {
             let page_count = self.document.pages().len();
@@ -1891,7 +1901,11 @@ fn adjustments_panel(space_s: u16, adjustments: Adjustments) -> Element<'static,
             }),
     );
 
-    let unsharpen_row = widget::row::with_capacity(3)
+    // Checkbox on its own line, the two spin_buttons on a second line below
+    // — checkbox+label+2 spin_buttons on one row doesn't fit a fixed-width
+    // sidebar (confirmed by an interactive screenshot: the second
+    // spin_button's "+" was clipped at the sidebar edge).
+    let unsharpen_row = widget::column::with_capacity(2)
         .push(
             widget::checkbox(adjustments.unsharpen.is_some())
                 .label(fl!("unsharpen"))
@@ -1902,36 +1916,40 @@ fn adjustments_panel(space_s: u16, adjustments: Adjustments) -> Element<'static,
                     })
                 }),
         )
-        .push(widget::spin_button(
-            format!("{unsharpen_sigma:.1}"),
-            "unsharpen sigma",
-            unsharpen_sigma,
-            0.5,
-            0.0,
-            10.0,
-            move |sigma| {
-                Message::SetAdjustments(Adjustments {
-                    unsharpen: Some((sigma, unsharpen_threshold)),
-                    ..adjustments
-                })
-            },
-        ))
-        .push(widget::spin_button(
-            unsharpen_threshold.to_string(),
-            "unsharpen threshold",
-            unsharpen_threshold,
-            5,
-            0,
-            255,
-            move |threshold| {
-                Message::SetAdjustments(Adjustments {
-                    unsharpen: Some((unsharpen_sigma, threshold)),
-                    ..adjustments
-                })
-            },
-        ))
-        .spacing(space_s)
-        .align_y(Alignment::Center);
+        .push(
+            widget::row::with_capacity(2)
+                .push(widget::spin_button(
+                    format!("{unsharpen_sigma:.1}"),
+                    "unsharpen sigma",
+                    unsharpen_sigma,
+                    0.5,
+                    0.0,
+                    10.0,
+                    move |sigma| {
+                        Message::SetAdjustments(Adjustments {
+                            unsharpen: Some((sigma, unsharpen_threshold)),
+                            ..adjustments
+                        })
+                    },
+                ))
+                .push(widget::spin_button(
+                    unsharpen_threshold.to_string(),
+                    "unsharpen threshold",
+                    unsharpen_threshold,
+                    5,
+                    0,
+                    255,
+                    move |threshold| {
+                        Message::SetAdjustments(Adjustments {
+                            unsharpen: Some((unsharpen_sigma, threshold)),
+                            ..adjustments
+                        })
+                    },
+                ))
+                .spacing(space_s)
+                .align_y(Alignment::Center),
+        )
+        .spacing(space_s);
 
     let threshold_row = widget::row::with_capacity(2)
         .push(
@@ -2001,13 +2019,25 @@ fn edges_row<'a>(
         .label(fl!("edge-bottom"))
         .on_toggle(move |bottom| on_change(Edges { bottom, ..edges }));
 
-    widget::row::with_capacity(4)
-        .push(with_left)
-        .push(with_top)
-        .push(with_right)
-        .push(with_bottom)
+    // A 2x2 grid, not one row of 4 — four checkboxes on one line don't fit
+    // a fixed-width sidebar (confirmed by an interactive screenshot of a
+    // sibling row overflowing at the same width).
+    widget::column::with_capacity(2)
+        .push(
+            widget::row::with_capacity(2)
+                .push(with_left)
+                .push(with_top)
+                .spacing(space_s)
+                .align_y(Alignment::Center),
+        )
+        .push(
+            widget::row::with_capacity(2)
+                .push(with_right)
+                .push(with_bottom)
+                .spacing(space_s)
+                .align_y(Alignment::Center),
+        )
         .spacing(space_s)
-        .align_y(Alignment::Center)
         .into()
 }
 
@@ -2028,7 +2058,9 @@ fn unpaper_panel(
         .spacing(space_s);
 
     if expanded {
-        let filters_row = widget::row::with_capacity(4)
+        // Stacked vertically, not one row of 5 checkboxes — doesn't fit a
+        // fixed-width sidebar (same overflow class as the rows below).
+        let filters_row = widget::column::with_capacity(5)
             .push(
                 widget::checkbox(options.deskew)
                     .label(fl!("unpaper-deskew"))
@@ -2076,10 +2108,9 @@ fn unpaper_panel(
                         })
                     }),
             )
-            .spacing(space_s)
-            .align_y(Alignment::Center);
+            .spacing(space_s);
 
-        let deskew_direction_row = widget::row::with_capacity(2)
+        let deskew_direction_row = widget::column::with_capacity(2)
             .push(widget::text::body(fl!("unpaper-deskew-direction")))
             .push(edges_row(
                 space_s,
@@ -2091,10 +2122,9 @@ fn unpaper_panel(
                     })
                 },
             ))
-            .spacing(space_s)
-            .align_y(Alignment::Center);
+            .spacing(space_s);
 
-        let border_row = widget::row::with_capacity(2)
+        let border_row = widget::column::with_capacity(3)
             .push(
                 widget::checkbox(options.border_scan)
                     .label(fl!("unpaper-border-scan"))
@@ -2116,76 +2146,88 @@ fn unpaper_panel(
                     })
                 },
             ))
-            .spacing(space_s)
-            .align_y(Alignment::Center);
+            .spacing(space_s);
 
         let (margin_v, margin_h) = options.border_margin;
-        let margin_row = widget::row::with_capacity(4)
+        let margin_row = widget::column::with_capacity(2)
             .push(widget::text::body(fl!("unpaper-border-margin")))
-            .push(widget::spin_button(
-                format!("{margin_v:.0}"),
-                "border margin vertical",
-                margin_v,
-                1.0,
-                0.0,
-                1000.0,
-                move |margin_v| {
-                    Message::SetUnpaperOptions(UnpaperOptions {
-                        border_margin: (margin_v, margin_h),
-                        ..options
-                    })
-                },
-            ))
-            .push(widget::spin_button(
-                format!("{margin_h:.0}"),
-                "border margin horizontal",
-                margin_h,
-                1.0,
-                0.0,
-                1000.0,
-                move |margin_h| {
-                    Message::SetUnpaperOptions(UnpaperOptions {
-                        border_margin: (margin_v, margin_h),
-                        ..options
-                    })
-                },
-            ))
-            .spacing(space_s)
-            .align_y(Alignment::Center);
+            .push(
+                widget::row::with_capacity(2)
+                    .push(widget::spin_button(
+                        format!("{margin_v:.0}"),
+                        "border margin vertical",
+                        margin_v,
+                        1.0,
+                        0.0,
+                        1000.0,
+                        move |margin_v| {
+                            Message::SetUnpaperOptions(UnpaperOptions {
+                                border_margin: (margin_v, margin_h),
+                                ..options
+                            })
+                        },
+                    ))
+                    .push(widget::spin_button(
+                        format!("{margin_h:.0}"),
+                        "border margin horizontal",
+                        margin_h,
+                        1.0,
+                        0.0,
+                        1000.0,
+                        move |margin_h| {
+                            Message::SetUnpaperOptions(UnpaperOptions {
+                                border_margin: (margin_v, margin_h),
+                                ..options
+                            })
+                        },
+                    ))
+                    .spacing(space_s)
+                    .align_y(Alignment::Center),
+            )
+            .spacing(space_s);
 
-        let threshold_row = widget::row::with_capacity(4)
-            .push(widget::text::body(fl!("unpaper-white-threshold")))
-            .push(widget::spin_button(
-                format!("{:.2}", options.white_threshold),
-                "white threshold",
-                options.white_threshold,
-                0.01,
-                0.0,
-                1.0,
-                move |white_threshold| {
-                    Message::SetUnpaperOptions(UnpaperOptions {
-                        white_threshold,
-                        ..options
-                    })
-                },
-            ))
-            .push(widget::text::body(fl!("unpaper-black-threshold")))
-            .push(widget::spin_button(
-                format!("{:.2}", options.black_threshold),
-                "black threshold",
-                options.black_threshold,
-                0.01,
-                0.0,
-                1.0,
-                move |black_threshold| {
-                    Message::SetUnpaperOptions(UnpaperOptions {
-                        black_threshold,
-                        ..options
-                    })
-                },
-            ))
-            .spacing(space_s)
-            .align_y(Alignment::Center);
+        let threshold_row = widget::column::with_capacity(2)
+            .push(
+                widget::row::with_capacity(2)
+                    .push(widget::text::body(fl!("unpaper-white-threshold")))
+                    .push(widget::spin_button(
+                        format!("{:.2}", options.white_threshold),
+                        "white threshold",
+                        options.white_threshold,
+                        0.01,
+                        0.0,
+                        1.0,
+                        move |white_threshold| {
+                            Message::SetUnpaperOptions(UnpaperOptions {
+                                white_threshold,
+                                ..options
+                            })
+                        },
+                    ))
+                    .spacing(space_s)
+                    .align_y(Alignment::Center),
+            )
+            .push(
+                widget::row::with_capacity(2)
+                    .push(widget::text::body(fl!("unpaper-black-threshold")))
+                    .push(widget::spin_button(
+                        format!("{:.2}", options.black_threshold),
+                        "black threshold",
+                        options.black_threshold,
+                        0.01,
+                        0.0,
+                        1.0,
+                        move |black_threshold| {
+                            Message::SetUnpaperOptions(UnpaperOptions {
+                                black_threshold,
+                                ..options
+                            })
+                        },
+                    ))
+                    .spacing(space_s)
+                    .align_y(Alignment::Center),
+            )
+            .spacing(space_s);
 
         let apply_row = widget::row::with_capacity(1)
             .push(
