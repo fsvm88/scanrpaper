@@ -89,6 +89,10 @@ pub struct AppModel {
     /// Pixel dimensions of `preview`, for scaling the crop overlay and
     /// clamping crop inputs.
     preview_size: Option<(u32, u32)>,
+    /// Explicit preview zoom factor (1.0 = 100%/native pixels). `None`
+    /// means "fit to `PREVIEW_WIDTH`", the default — matches scantpaper's
+    /// zoom-to-fit-by-default behavior.
+    zoom: Option<f32>,
     /// Whether the `unpaper` binary was found on `$PATH` at startup.
     unpaper_available: bool,
     /// Pending options for the next "Clean up" run, persists across pages.
@@ -161,6 +165,10 @@ pub enum Message {
     SaveProfile,
     SelectProfile(usize),
     DeleteProfile,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ZoomActualSize,
 }
 
 /// Create a COSMIC application from the app model
@@ -249,6 +257,7 @@ impl cosmic::Application for AppModel {
             thumbnails: Vec::new(),
             preview: None,
             preview_size: None,
+            zoom: None,
             unpaper_available: unpaper::is_available(),
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
@@ -522,6 +531,21 @@ impl cosmic::Application for AppModel {
 
             center = center.push(page_controls);
 
+            let scale = self.zoom_scale();
+            let zoom_row = widget::row::with_capacity(5)
+                .push(widget::button::standard(fl!("zoom-out")).on_press(Message::ZoomOut))
+                .push(widget::text::body(format!("{:.0}%", scale * 100.0)))
+                .push(widget::button::standard(fl!("zoom-in")).on_press(Message::ZoomIn))
+                .push(widget::button::standard(fl!("zoom-fit")).on_press(Message::ZoomFit))
+                .push(
+                    widget::button::standard(fl!("zoom-actual-size"))
+                        .on_press(Message::ZoomActualSize),
+                )
+                .spacing(space_s)
+                .align_y(Alignment::Center);
+
+            center = center.push(zoom_row);
+
             let page = &self.document.pages()[index];
             let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
             let crop = page.crop.unwrap_or(CropRect {
@@ -530,7 +554,7 @@ impl cosmic::Application for AppModel {
                 width: base_w,
                 height: base_h,
             });
-            center = center.push(crop_overlay(handle, base_w, base_h, crop));
+            center = center.push(crop_overlay(handle, base_w, base_h, crop, scale));
         } else {
             center = center.push(widget::text::body(fl!("no-page-selected")));
         }
@@ -770,6 +794,19 @@ impl cosmic::Application for AppModel {
                         let _ = self.config.write_entry(handler);
                     }
                 }
+            }
+
+            Message::ZoomIn => {
+                self.zoom = Some((self.zoom_scale() * ZOOM_STEP).min(ZOOM_MAX));
+            }
+            Message::ZoomOut => {
+                self.zoom = Some((self.zoom_scale() / ZOOM_STEP).max(ZOOM_MIN));
+            }
+            Message::ZoomFit => {
+                self.zoom = None;
+            }
+            Message::ZoomActualSize => {
+                self.zoom = Some(1.0);
             }
 
             Message::StartScan => {
@@ -1247,7 +1284,20 @@ impl cosmic::Application for AppModel {
     }
 }
 
+/// Multiplicative step applied by the Zoom In/Out buttons.
+const ZOOM_STEP: f32 = 1.25;
+const ZOOM_MIN: f32 = 0.1;
+const ZOOM_MAX: f32 = 4.0;
+
 impl AppModel {
+    /// The scale factor the preview/crop-overlay is currently rendered at:
+    /// the explicit `zoom` factor if set, otherwise whatever fits the page
+    /// to `PREVIEW_WIDTH`.
+    fn zoom_scale(&self) -> f32 {
+        let (base_w, _) = self.preview_size.unwrap_or((1, 1));
+        self.zoom.unwrap_or(PREVIEW_WIDTH / (base_w.max(1) as f32))
+    }
+
     fn can_scan(&self) -> bool {
         self.selected_device.is_some()
             && self.selected_mode.is_some()
@@ -1563,12 +1613,13 @@ fn crop_overlay(
     base_w: u32,
     base_h: u32,
     crop: CropRect,
+    scale: f32,
 ) -> Element<'static, Message> {
-    let scale = PREVIEW_WIDTH / (base_w.max(1) as f32);
+    let display_w = base_w as f32 * scale;
     let display_h = base_h as f32 * scale;
 
     let image_widget = widget::image(handle.clone())
-        .width(Length::Fixed(PREVIEW_WIDTH))
+        .width(Length::Fixed(display_w))
         .height(Length::Fixed(display_h));
 
     let rect = cosmic::iced::widget::container(
@@ -1586,7 +1637,7 @@ fn crop_overlay(
     });
 
     let positioned = cosmic::iced::widget::container(rect)
-        .width(Length::Fixed(PREVIEW_WIDTH))
+        .width(Length::Fixed(display_w))
         .height(Length::Fixed(display_h))
         .padding(cosmic::iced::Padding {
             top: crop.y as f32 * scale,

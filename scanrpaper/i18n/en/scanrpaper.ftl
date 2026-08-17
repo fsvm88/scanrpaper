@@ -60,3 +60,7 @@ save-profile = Save Profile
 delete-profile = Delete Profile
 profile-name-placeholder = Profile name
 no-page-selected = No page selected. Scan a page or select one from the list.
+zoom-in = Zoom In
+zoom-out = Zoom Out
+zoom-fit = Fit
+zoom-actual-size = 100%
