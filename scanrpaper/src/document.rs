@@ -168,11 +168,10 @@ impl Document {
         Ok(document)
     }
 
-    /// Reopens an existing session from its manifest. Not wired into the UI
-    /// this phase (no "resume last session" button yet) — exercised via the
-    /// Phase 2 crash-recovery verification step instead, and ready for that
-    /// UI whenever it's added.
-    #[allow(dead_code)]
+    /// Reopens an existing session from its manifest — used both by the
+    /// Phase 6 "resume session" UI (`app.rs`'s `Message::ResumeSession`,
+    /// via `find_resumable_sessions` below) and the crash-recovery
+    /// verification from Phase 2.
     pub fn load(session_dir: PathBuf) -> io::Result<Document> {
         let bytes = fs::read(session_dir.join(MANIFEST_FILE))?;
         let manifest: Manifest = serde_json::from_slice(&bytes)
@@ -185,6 +184,26 @@ impl Document {
 
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
+    }
+
+    /// A short, human-readable label for a session directory: its start
+    /// time, parsed from the `session-<unix-seconds>` directory-name
+    /// convention `Document::new` uses (falling back to the raw directory
+    /// name if that ever changes).
+    pub fn session_label(session_dir: &Path) -> String {
+        let name = session_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("session");
+        name.strip_prefix("session-")
+            .and_then(|secs| secs.parse::<i64>().ok())
+            .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+            .map(|utc| {
+                utc.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| name.to_string())
     }
 
     pub fn pages(&self) -> &[Page] {
@@ -341,5 +360,113 @@ impl Document {
         drop(file);
 
         fs::rename(&tmp_path, self.session_dir.join(MANIFEST_FILE))
+    }
+}
+
+/// Every non-empty session directory under `base_dir` other than
+/// `exclude` (the fresh session `Document::new` just created for this
+/// launch) — i.e. every scan session from a prior run that was never
+/// explicitly exported-and-abandoned or resumed, since scanrpaper has no
+/// "close this session" action that would otherwise distinguish "finished
+/// with this" from "crashed/quit before finishing." Sorted most-recent
+/// first (by the `session-<unix-seconds>` directory name, descending).
+/// Directories with a missing/unparseable manifest or zero pages are
+/// silently skipped, not surfaced as errors — a session with nothing
+/// scanned yet has nothing worth resuming.
+pub fn find_resumable_sessions(base_dir: &Path, exclude: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+
+    let mut sessions: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path != exclude)
+        .filter(|path| {
+            fs::read(path.join(MANIFEST_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok())
+                .is_some_and(|manifest| !manifest.pages.is_empty())
+        })
+        .collect();
+
+    sessions.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    sessions
+}
+
+#[cfg(test)]
+mod resumable_sessions_probe {
+    use super::{Document, Manifest, Page, Rotation, find_resumable_sessions};
+    use std::path::PathBuf;
+
+    #[test]
+    fn session_label_parses_the_unix_timestamp_in_the_directory_name() {
+        // 1755590400 = 2025-08-19T08:00:00Z
+        assert_eq!(
+            Document::session_label(std::path::Path::new("/tmp/sessions/session-1755590400")),
+            chrono::DateTime::from_timestamp(1755590400, 0)
+                .unwrap()
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn session_label_falls_back_to_the_raw_directory_name_when_unparseable() {
+        assert_eq!(
+            Document::session_label(std::path::Path::new("/tmp/sessions/not-a-session-dir")),
+            "not-a-session-dir"
+        );
+    }
+
+    fn temp_base_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-resumable-sessions-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    fn write_session(base_dir: &std::path::Path, name: &str, page_count: usize) -> PathBuf {
+        let session_dir = base_dir.join(name);
+        std::fs::create_dir_all(&session_dir).expect("create session dir");
+        let pages = (0..page_count)
+            .map(|i| Page {
+                file_name: format!("{i:04}.png"),
+                rotation: Rotation::None,
+                crop: None,
+                adjustments: super::Adjustments::default(),
+            })
+            .collect();
+        let manifest = Manifest { pages };
+        let bytes = serde_json::to_vec_pretty(&manifest).expect("serialize manifest");
+        std::fs::write(session_dir.join(super::MANIFEST_FILE), bytes).expect("write manifest");
+        session_dir
+    }
+
+    #[test]
+    fn excludes_the_current_session_and_empty_or_manifestless_sessions_sorted_newest_first() {
+        let base_dir = temp_base_dir("basic");
+        let _ = std::fs::remove_dir_all(&base_dir);
+
+        let current = write_session(&base_dir, "session-3", 0); // the "just created" session
+        let older = write_session(&base_dir, "session-1", 2);
+        let newer = write_session(&base_dir, "session-2", 1);
+        write_session(&base_dir, "session-4", 0); // abandoned but empty — never scanned
+        std::fs::create_dir_all(base_dir.join("session-5")).expect("create dir"); // no manifest at all
+
+        let found = find_resumable_sessions(&base_dir, &current);
+
+        assert_eq!(found, vec![newer, older]);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn missing_base_dir_returns_empty_rather_than_erroring() {
+        let base_dir = temp_base_dir("missing");
+        let _ = std::fs::remove_dir_all(&base_dir);
+
+        assert!(find_resumable_sessions(&base_dir, &base_dir.join("session-x")).is_empty());
     }
 }

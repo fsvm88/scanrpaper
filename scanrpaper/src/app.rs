@@ -2,7 +2,7 @@
 
 use crate::config::{Config, ScanProfile};
 use crate::djvu;
-use crate::document::{Adjustments, CropRect, Document};
+use crate::document::{Adjustments, CropRect, Document, find_resumable_sessions};
 use crate::export::{self, ImageExportFormat};
 use crate::fl;
 use crate::ocr;
@@ -108,6 +108,13 @@ pub struct AppModel {
     /// `%` codes round-trips unchanged, so the default ("scan") reproduces
     /// the prior hardcoded `scan.<ext>` behavior.
     filename_template: String,
+    /// Non-empty session directories found under `sessions_base_dir` at
+    /// startup, other than the fresh one just created for this launch —
+    /// see `document::find_resumable_sessions`. Most-recent first.
+    resumable_sessions: Vec<PathBuf>,
+    /// Index into `resumable_sessions` selected in the "resume session"
+    /// dropdown.
+    selected_resumable_session: Option<usize>,
     /// Whether the `unpaper` binary was found on `$PATH` at startup.
     unpaper_available: bool,
     /// Pending options for the next "Clean up" run, persists across pages.
@@ -188,6 +195,8 @@ pub enum Message {
     SetTiffCompression(export::TiffCompression),
     SetViewAfterExport(bool),
     SetFilenameTemplate(String),
+    SelectResumableSession(usize),
+    ResumeSession,
 }
 
 /// Create a COSMIC application from the app model
@@ -233,6 +242,8 @@ impl cosmic::Application for AppModel {
             eprintln!("failed to create session directory under {sessions_base_dir:?}: {err}");
             std::process::exit(1);
         });
+        let resumable_sessions =
+            find_resumable_sessions(&sessions_base_dir, document.session_dir());
         let sane_context = Arc::new(SaneContext::new().unwrap_or_else(|err| {
             eprintln!("failed to initialize SANE: {err}");
             std::process::exit(1);
@@ -281,6 +292,8 @@ impl cosmic::Application for AppModel {
             tiff_compression: export::TiffCompression::default(),
             view_after_export: false,
             filename_template: "scan".to_string(),
+            resumable_sessions,
+            selected_resumable_session: None,
             unpaper_available: unpaper::is_available(),
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
@@ -456,8 +469,33 @@ impl cosmic::Application for AppModel {
         // Export/session actions: a vertical list of full-width buttons,
         // not a row — up to seven buttons plus the OCR controls would
         // overflow a fixed-width sidebar as a single horizontal row.
-        let mut export_column = widget::column::with_capacity(8)
-            .push(filename_template_column)
+        let mut export_column = widget::column::with_capacity(8).push(filename_template_column);
+
+        if !self.resumable_sessions.is_empty() {
+            let session_labels: Vec<String> = self
+                .resumable_sessions
+                .iter()
+                .map(|dir| Document::session_label(dir))
+                .collect();
+            export_column = export_column.push(
+                widget::column::with_capacity(3)
+                    .push(widget::text::body(fl!("resume-session")))
+                    .push(widget::dropdown(
+                        session_labels,
+                        self.selected_resumable_session,
+                        Message::SelectResumableSession,
+                    ))
+                    .push(
+                        widget::button::standard(fl!("resume-session-button")).on_press_maybe(
+                            (!self.busy && self.selected_resumable_session.is_some())
+                                .then_some(Message::ResumeSession),
+                        ),
+                    )
+                    .spacing(space_s),
+            );
+        }
+
+        export_column = export_column
             .push(
                 widget::button::standard(fl!("new-session"))
                     .on_press_maybe((!self.busy).then_some(Message::NewSession)),
@@ -1054,6 +1092,33 @@ impl cosmic::Application for AppModel {
                     self.status = fl!("status-error", message = err.to_string());
                 }
             },
+
+            Message::SelectResumableSession(index) => {
+                self.selected_resumable_session = Some(index);
+            }
+
+            Message::ResumeSession => {
+                if let Some(session_dir) = self
+                    .selected_resumable_session
+                    .and_then(|index| self.resumable_sessions.get(index))
+                    .cloned()
+                {
+                    match Document::load(session_dir.clone()) {
+                        Ok(document) => {
+                            self.document = document;
+                            self.resumable_sessions.retain(|dir| *dir != session_dir);
+                            self.selected_resumable_session = None;
+                            self.selected_page = Some(0);
+                            self.refresh_thumbnails();
+                            self.refresh_preview();
+                            self.status = fl!("status-idle");
+                        }
+                        Err(err) => {
+                            self.status = fl!("status-error", message = err.to_string());
+                        }
+                    }
+                }
+            }
 
             Message::ExportPdf => {
                 self.busy = true;

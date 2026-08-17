@@ -76,3 +76,5 @@ view-after-export = Open file after export
 filename-template = Default filename
 filename-template-placeholder = scan-%Y%m%d
 filename-template-preview = Preview: { $example }
+resume-session = Resume a previous session
+resume-session-button = Resume

@@ -27,11 +27,11 @@ scanrpaper status: live scan progress is done (`sane::SaneContext::scan`'s `on_p
 scantpaper/gscan2pdf behavior: picks `cjb2` (bitonal JB2 encoder, better compression ratio) for already-thresholded/black-and-white pages and `c44` (IW44) otherwise; the hidden-text layer preserves real line/paragraph structure (from hOCR's own hierarchy).
 scanrpaper status: `djvu.rs` always uses `c44`, even for `Adjustments::threshold`-produced pages — `cjb2` needs true 1-bit PBM input and `image` has no native 1-bit `DynamicImage` variant to produce one from a `Luma8` page (see `tech-stack.md`). Pages still compress and render correctly via `c44`, just not at JB2's specialized bitonal ratio. Separately, the text layer wraps all of a page's words in one `line` zone rather than real visual line breaks, since `pdftotext -bbox` (the word-box source, see `engineering-log.md` #6) gives a flat word list, not line/paragraph structure — DjVu text search/selection still works correctly off the word-level tree regardless.
 
-## 3. No ADF/duplex, no "resume last session" UI
+## 3. No ADF/duplex
 
-**Status:** open
-scantpaper/gscan2pdf behavior: scan source selectable (flatbed vs. ADF, simplex vs. duplex); reopening the app resumes the last in-progress session.
-scanrpaper status: only flatbed tested (no ADF hardware on hand); `Document::load` exists and is exercised by the crash-recovery verification in `engineering-log.md` #3, but no UI wires it up as a "resume" button — every launch starts a fresh session.
+**Status:** open — the "resume last session" half of this entry closed in Phase 6, see `engineering-log.md` #18
+scantpaper/gscan2pdf behavior: scan source selectable (flatbed vs. ADF, simplex vs. duplex).
+scanrpaper status: only flatbed tested (no ADF hardware on hand). Resuming a prior session no longer needs its own gap entry — see `engineering-log.md` #18, which generalized `Document::load` into a full "resume any abandoned session" UI, not just the literal last one.
 
 ## 4. No undo/redo history
 

@@ -86,15 +86,15 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   author/title/subject/keywords metadata codes, since scanrpaper has no
   document-metadata UI at all yet) for default export filenames — see
   `engineering-log.md` #17.
+- ✅ Crash-session recovery: a "Resume a previous session" dropdown +
+  button appear at startup whenever prior non-empty session directories
+  exist under `sessions_base_dir` — see `engineering-log.md` #18. Narrows
+  `gaps.md` #3 (folded into a new entry there).
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - PDF-specific export extras (encryption via `qpdf`, downsample DPI).
 - Unsaved-work guard on "New Session" / quit when the current session has
   pages.
-- Crash-session recovery: scan for abandoned session directories under
-  `sessions_base_dir` at startup (extends `gaps.md` #3's "resume last
-  session", generalized to *any* not-explicitly-closed session, not just
-  the most recent).
 - Paper-size selector integrated into the scan dialog.
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/
   dark pages, cut/copy/paste), and the OCR text-layer/annotation editor are
