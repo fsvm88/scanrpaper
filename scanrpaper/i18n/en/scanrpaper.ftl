@@ -64,3 +64,7 @@ zoom-in = Zoom In
 zoom-out = Zoom Out
 zoom-fit = Fit
 zoom-actual-size = 100%
+page-count = { $count ->
+    [one] 1 page
+   *[other] { $count } pages
+}

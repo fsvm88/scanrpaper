@@ -20,8 +20,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Width the page preview/crop-overlay is rendered at; the display height
-/// follows from the page's aspect ratio (`Length::Shrink`).
+/// Target width the page preview/crop-overlay fits to when no explicit
+/// zoom factor is set (`AppModel::zoom_scale`'s `None` branch) — the
+/// display height follows from the page's aspect ratio.
 const PREVIEW_WIDTH: f32 = 500.0;
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
@@ -340,7 +341,9 @@ impl cosmic::Application for AppModel {
             .map(|dpi| format!("{dpi} dpi"))
             .collect();
 
-        let device_row = widget::row::with_capacity(3)
+        // Scan-device settings: one dropdown per line — three dropdowns
+        // sharing a row doesn't fit the settings sidebar's fixed width.
+        let device_column = widget::column::with_capacity(3)
             .push(widget::dropdown(
                 device_names,
                 self.selected_device,
@@ -356,40 +359,7 @@ impl cosmic::Application for AppModel {
                 self.selected_resolution,
                 Message::SelectResolution,
             ))
-            .spacing(space_s)
-            .align_y(Alignment::Center);
-
-        let profile_names: Vec<String> = self
-            .config
-            .profiles
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
-        let profile_row = widget::row::with_capacity(4)
-            .push(widget::dropdown(
-                profile_names,
-                self.selected_profile,
-                Message::SelectProfile,
-            ))
-            .push(
-                widget::button::destructive(fl!("delete-profile")).on_press_maybe(
-                    self.selected_profile
-                        .is_some()
-                        .then_some(Message::DeleteProfile),
-                ),
-            )
-            .push(
-                widget::text_input(fl!("profile-name-placeholder"), &self.profile_name_input)
-                    .on_input(Message::SetProfileNameInput),
-            )
-            .push(
-                widget::button::suggested(fl!("save-profile")).on_press_maybe(
-                    (!self.profile_name_input.trim().is_empty() && self.selected_device.is_some())
-                        .then_some(Message::SaveProfile),
-                ),
-            )
-            .spacing(space_s)
-            .align_y(Alignment::Center);
+            .spacing(space_s);
 
         let scan_row = widget::row::with_capacity(2)
             .push(
@@ -403,7 +373,46 @@ impl cosmic::Application for AppModel {
             .spacing(space_s)
             .align_y(Alignment::Center);
 
-        let mut session_row = widget::row::with_capacity(4)
+        let profile_names: Vec<String> = self
+            .config
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let profile_column = widget::column::with_capacity(3)
+            .push(widget::dropdown(
+                profile_names,
+                self.selected_profile,
+                Message::SelectProfile,
+            ))
+            .push(
+                widget::text_input(fl!("profile-name-placeholder"), &self.profile_name_input)
+                    .on_input(Message::SetProfileNameInput),
+            )
+            .push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::button::destructive(fl!("delete-profile")).on_press_maybe(
+                            self.selected_profile
+                                .is_some()
+                                .then_some(Message::DeleteProfile),
+                        ),
+                    )
+                    .push(
+                        widget::button::suggested(fl!("save-profile")).on_press_maybe(
+                            (!self.profile_name_input.trim().is_empty()
+                                && self.selected_device.is_some())
+                            .then_some(Message::SaveProfile),
+                        ),
+                    )
+                    .spacing(space_s),
+            )
+            .spacing(space_s);
+
+        // Export/session actions: a vertical list of full-width buttons,
+        // not a row — up to seven buttons plus the OCR controls would
+        // overflow a fixed-width sidebar as a single horizontal row.
+        let mut export_column = widget::column::with_capacity(7)
             .push(
                 widget::button::standard(fl!("new-session"))
                     .on_press_maybe((!self.busy).then_some(Message::NewSession)),
@@ -411,17 +420,16 @@ impl cosmic::Application for AppModel {
             .push(widget::button::standard(fl!("export-pdf")).on_press_maybe(
                 (!self.busy && !self.document.is_empty()).then_some(Message::ExportPdf),
             ))
-            .spacing(space_s)
-            .align_y(Alignment::Center);
+            .spacing(space_s);
 
         if self.djvu_available {
-            session_row =
-                session_row.push(widget::button::standard(fl!("export-djvu")).on_press_maybe(
+            export_column =
+                export_column.push(widget::button::standard(fl!("export-djvu")).on_press_maybe(
                     (!self.busy && !self.document.is_empty()).then_some(Message::ExportDjvu),
                 ));
         }
 
-        session_row = session_row
+        export_column = export_column
             .push(
                 widget::button::standard(fl!("export-png")).on_press_maybe(
                     (!self.busy && !self.document.is_empty())
@@ -439,14 +447,29 @@ impl cosmic::Application for AppModel {
             ));
 
         if self.ocr_available {
-            session_row =
-                session_row.push(widget::button::standard(fl!("export-text")).on_press_maybe(
+            export_column =
+                export_column.push(widget::button::standard(fl!("export-text")).on_press_maybe(
                     (!self.busy && !self.document.is_empty()).then_some(Message::ExportText),
                 ));
         }
 
+        let mut right_sidebar = widget::column::with_capacity(8).spacing(space_s);
+
+        if !self.missing_dependencies.is_empty() {
+            right_sidebar = right_sidebar.push(widget::text::body(fl!(
+                "missing-dependencies",
+                tools = self.missing_dependencies.join(", ")
+            )));
+        }
+
+        right_sidebar = right_sidebar
+            .push(device_column)
+            .push(scan_row)
+            .push(profile_column)
+            .push(export_column);
+
         if self.ocr_available {
-            session_row = session_row
+            right_sidebar = right_sidebar
                 .push(
                     widget::checkbox(self.ocr_enabled)
                         .label(fl!("ocr-enable"))
@@ -459,10 +482,9 @@ impl cosmic::Application for AppModel {
                 ));
         }
 
-        let status_row =
-            widget::row::with_capacity(1).push(widget::text::body(self.status.clone()));
+        right_sidebar = right_sidebar.push(widget::text::body(self.status.clone()));
 
-        // --- Left sidebar: session-level scan controls + page thumbnails ---
+        // --- Left sidebar: page thumbnails ---
         let mut thumbnail_list =
             widget::column::with_capacity(self.thumbnails.len()).spacing(space_s);
         for (index, handle) in self.thumbnails.iter().enumerate() {
@@ -482,25 +504,16 @@ impl cosmic::Application for AppModel {
             );
         }
 
-        let mut left_sidebar = widget::column::with_capacity(6).spacing(space_s);
-
-        if !self.missing_dependencies.is_empty() {
-            left_sidebar = left_sidebar.push(widget::text::body(fl!(
-                "missing-dependencies",
-                tools = self.missing_dependencies.join(", ")
-            )));
-        }
-
-        left_sidebar = left_sidebar
-            .push(device_row)
-            .push(profile_row)
-            .push(scan_row)
-            .push(session_row)
-            .push(status_row)
-            .push(widget::scrollable(thumbnail_list).height(Length::Fill));
+        let left_sidebar = widget::column::with_capacity(2)
+            .push(widget::text::body(fl!(
+                "page-count",
+                count = self.document.pages().len()
+            )))
+            .push(widget::scrollable(thumbnail_list).height(Length::Fill))
+            .spacing(space_s);
 
         let left_sidebar = widget::container(left_sidebar)
-            .width(Length::Fixed(220.0))
+            .width(Length::Fixed(180.0))
             .height(Length::Fill);
 
         // --- Center: current page preview ---
@@ -559,14 +572,19 @@ impl cosmic::Application for AppModel {
             center = center.push(widget::text::body(fl!("no-page-selected")));
         }
 
-        let center = widget::container(widget::scrollable(center).height(Length::Fill))
-            .width(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Top);
+        let center = widget::container(
+            widget::scrollable(center)
+                .direction(cosmic::iced::widget::scrollable::Direction::Both {
+                    vertical: cosmic::iced::widget::scrollable::Scrollbar::new(),
+                    horizontal: cosmic::iced::widget::scrollable::Scrollbar::new(),
+                })
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Top);
 
-        // --- Right sidebar: per-page tools (crop/adjustments/unpaper/OCR) ---
-        let mut right_sidebar = widget::column::with_capacity(4).spacing(space_s);
-
+        // --- Right sidebar (continued): per-page tools (crop/adjustments/unpaper) ---
         if let Some(_handle) = &self.preview {
             let index = self.selected_page.unwrap_or(0);
             let page = &self.document.pages()[index];
@@ -592,10 +610,16 @@ impl cosmic::Application for AppModel {
             }
         }
 
-        let right_sidebar =
-            widget::container(widget::scrollable(right_sidebar).height(Length::Fill))
-                .width(Length::Fixed(320.0))
-                .height(Length::Fill);
+        let right_sidebar = widget::container(
+            widget::scrollable(right_sidebar)
+                .direction(cosmic::iced::widget::scrollable::Direction::Both {
+                    vertical: cosmic::iced::widget::scrollable::Scrollbar::new(),
+                    horizontal: cosmic::iced::widget::scrollable::Scrollbar::new(),
+                })
+                .height(Length::Fill),
+        )
+        .width(Length::Fixed(300.0))
+        .height(Length::Fill);
 
         widget::row::with_capacity(3)
             .push(left_sidebar)
@@ -1287,7 +1311,11 @@ impl cosmic::Application for AppModel {
 /// Multiplicative step applied by the Zoom In/Out buttons.
 const ZOOM_STEP: f32 = 1.25;
 const ZOOM_MIN: f32 = 0.1;
-const ZOOM_MAX: f32 = 4.0;
+/// Capped well under typical GPU 2D-texture size limits (usually
+/// 8192-16384px per side) — a 600dpi legal-size scan is already ~5100px
+/// wide, so 2.0x (~200%) leaves headroom without risking a texture that's
+/// too large to upload on lower-end hardware.
+const ZOOM_MAX: f32 = 2.0;
 
 impl AppModel {
     /// The scale factor the preview/crop-overlay is currently rendered at:
@@ -1650,7 +1678,9 @@ fn crop_overlay(
 }
 
 /// Numeric x/y/width/height crop controls, clamped to the page's rotated
-/// (pre-crop) dimensions.
+/// (pre-crop) dimensions. Two rows (x/y, then width/height) rather than
+/// one — four label+spin_button pairs plus a button don't fit a
+/// fixed-width sidebar as a single row.
 fn crop_controls_row(
     space_s: u16,
     base_w: u32,
@@ -1661,7 +1691,7 @@ fn crop_controls_row(
     let max_w = base_w.max(1);
     let max_h = base_h.max(1);
 
-    widget::row::with_capacity(5)
+    let xy_row = widget::row::with_capacity(4)
         .push(widget::text::body("X"))
         .push(widget::spin_button(
             crop.x.to_string(),
@@ -1682,6 +1712,10 @@ fn crop_controls_row(
             max_h.saturating_sub(1),
             move |y| Message::SetCrop(CropRect { y, ..crop }),
         ))
+        .spacing(space_s)
+        .align_y(Alignment::Center);
+
+    let wh_row = widget::row::with_capacity(4)
         .push(widget::text::body("W"))
         .push(widget::spin_button(
             crop.width.to_string(),
@@ -1702,9 +1736,14 @@ fn crop_controls_row(
             max_h,
             move |height| Message::SetCrop(CropRect { height, ..crop }),
         ))
+        .spacing(space_s)
+        .align_y(Alignment::Center);
+
+    widget::column::with_capacity(3)
+        .push(xy_row)
+        .push(wh_row)
         .push(widget::button::standard(fl!("clear-crop")).on_press(Message::ClearCrop))
         .spacing(space_s)
-        .align_y(Alignment::Center)
         .into()
 }
 
