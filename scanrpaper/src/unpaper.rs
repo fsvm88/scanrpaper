@@ -117,6 +117,17 @@ pub struct UnpaperOptions {
     pub border_margin: (f64, f64),
     pub white_threshold: f64,
     pub black_threshold: f64,
+    /// Whether to auto-detect the page mask around unpaper's
+    /// `--mask-scan-point` (which defaults to the whole sheet under
+    /// unpaper's own default `--layout single`, so this is meaningful even
+    /// though scanrpaper never passes `--layout` itself). `--mask` masks
+    /// set explicitly would still apply if disabled — scanrpaper never
+    /// sets any, so disabling this effectively turns off masking entirely.
+    pub mask_scan: bool,
+    /// Whether to auto-center each detected mask. Only has an effect when
+    /// `--layout` is in play, which — per unpaper's own default (`single`,
+    /// `man unpaper`) — it always implicitly is here.
+    pub mask_center: bool,
 }
 
 impl Default for UnpaperOptions {
@@ -133,6 +144,8 @@ impl Default for UnpaperOptions {
             border_margin: (0.0, 0.0),
             white_threshold: 0.9,
             black_threshold: 0.33,
+            mask_scan: true,
+            mask_center: true,
         }
     }
 }
@@ -177,6 +190,12 @@ fn clean_inner(
     }
     if !options.blurfilter {
         command.arg("--no-blurfilter");
+    }
+    if !options.mask_scan {
+        command.arg("--no-mask-scan");
+    }
+    if !options.mask_center {
+        command.arg("--no-mask-center");
     }
     if !options.border_scan {
         command.arg("--no-border-scan");
@@ -275,8 +294,9 @@ mod unpaper_pipeline_probe {
 
     /// Exercises every flag added beyond the original 3-option v1 subset
     /// (`grayfilter`/`blurfilter`/`border_scan`/`border_align`+`border_margin`/
-    /// `deskew_scan_direction`/thresholds) in one non-default combination,
-    /// confirming `unpaper` accepts the full flag set this module can build.
+    /// `deskew_scan_direction`/thresholds/`mask_scan`/`mask_center`) in one
+    /// non-default combination, confirming `unpaper` accepts the full flag
+    /// set this module can build.
     #[test]
     fn cleans_sample_with_full_option_set() {
         let options = UnpaperOptions {
@@ -301,6 +321,8 @@ mod unpaper_pipeline_probe {
             border_margin: (5.0, 5.0),
             white_threshold: 0.8,
             black_threshold: 0.4,
+            mask_scan: false,
+            mask_center: false,
         };
 
         let result = clean(&fixture(), &options);

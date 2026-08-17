@@ -41,9 +41,9 @@ scanrpaper status: crop/rotation/brightness/contrast/negate/unsharpen/threshold 
 
 ## 5. unpaper: layout/double-page/mask options not exposed, no drag-to-crop
 
-**Status:** open (narrowed — see `engineering-log.md` #10)
+**Status:** open (narrowed — see `engineering-log.md` #10, #25)
 scantpaper/gscan2pdf behavior: unpaper dialog exposes ~16 options across 3 tabs (layout single/double + writing direction, deskew direction, border scan/align/margin, mask scan/center, black/gray/noise/blur filters, thresholds); crop is an interactive draggable rectangle on the page canvas.
-scanrpaper status: `unpaper.rs`'s `UnpaperOptions` now covers deskew (with scan-direction edges), black/gray/noise/blur filters, border scan/align/margin, and white/black thresholds — the "Filters"+"Deskew"+"Border" tabs' worth of scantpaper's dialog. Still missing: `--layout`/`--output-pages`/`--direction` (double-sided-sheet splitting and RTL writing direction — a document-layout concern, not a per-cleanup setting, so likely belongs with a future double-page-scan feature rather than here) and `--no-mask-scan`/`--no-mask-center` (mask auto-detection tuning). Crop is numeric-fields-only with a live visual overlay, not a draggable rectangle — an explicit scope call for the first Phase 3 pass to avoid unproven libcosmic/iced canvas-drag territory; expand once there's a concrete need.
+scanrpaper status: `unpaper.rs`'s `UnpaperOptions` now covers deskew (with scan-direction edges), black/gray/noise/blur filters, mask scan/center, border scan/align/margin, and white/black thresholds — the "Filters"+"Deskew"+"Border" tabs' worth of scantpaper's dialog, in full. Still missing: `--layout`/`--output-pages`/`--direction` (double-sided-sheet splitting and RTL writing direction — a document-layout concern, not a per-cleanup setting, so likely belongs with a future double-page-scan feature rather than here). Crop is numeric-fields-only with a live visual overlay, not a draggable rectangle — an explicit scope call for the first Phase 3 pass to avoid unproven libcosmic/iced canvas-drag territory; expand once there's a concrete need.
 
 ## 8. No paper-size editor; fixed `l=0,t=0` offsets; `page-height`/`page-width` unread
 

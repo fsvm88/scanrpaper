@@ -2885,7 +2885,7 @@ fn unpaper_panel(
     if expanded {
         // Stacked vertically, not one row of 5 checkboxes — doesn't fit a
         // fixed-width sidebar (same overflow class as the rows below).
-        let filters_row = widget::column::with_capacity(5)
+        let filters_row = widget::column::with_capacity(7)
             .push(
                 widget::checkbox(options.deskew)
                     .label(fl!("unpaper-deskew"))
@@ -2929,6 +2929,26 @@ fn unpaper_panel(
                     .on_toggle(move |blurfilter| {
                         Message::SetUnpaperOptions(UnpaperOptions {
                             blurfilter,
+                            ..options
+                        })
+                    }),
+            )
+            .push(
+                widget::checkbox(options.mask_scan)
+                    .label(fl!("unpaper-mask-scan"))
+                    .on_toggle(move |mask_scan| {
+                        Message::SetUnpaperOptions(UnpaperOptions {
+                            mask_scan,
+                            ..options
+                        })
+                    }),
+            )
+            .push(
+                widget::checkbox(options.mask_center)
+                    .label(fl!("unpaper-mask-center"))
+                    .on_toggle(move |mask_center| {
+                        Message::SetUnpaperOptions(UnpaperOptions {
+                            mask_center,
                             ..options
                         })
                     }),
