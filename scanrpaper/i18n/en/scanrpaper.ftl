@@ -68,3 +68,7 @@ page-count = { $count ->
     [one] 1 page
    *[other] { $count } pages
 }
+jpeg-quality = JPEG quality
+tiff-compression-none = TIFF compression: None
+tiff-compression-lzw = TIFF compression: LZW
+tiff-compression-deflate = TIFF compression: Deflate

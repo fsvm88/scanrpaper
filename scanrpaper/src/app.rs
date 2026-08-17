@@ -94,6 +94,11 @@ pub struct AppModel {
     /// means "fit to `PREVIEW_WIDTH`", the default — matches scantpaper's
     /// zoom-to-fit-by-default behavior.
     zoom: Option<f32>,
+    /// JPEG export quality (1-100), applied by `Message::ExportImages` with
+    /// `ImageExportFormat::Jpeg`.
+    jpeg_quality: u8,
+    /// TIFF compression scheme, applied by `Message::ExportTiff`.
+    tiff_compression: export::TiffCompression,
     /// Whether the `unpaper` binary was found on `$PATH` at startup.
     unpaper_available: bool,
     /// Pending options for the next "Clean up" run, persists across pages.
@@ -157,7 +162,7 @@ pub enum Message {
     ExportImagesPathChosen(ImageExportFormat, Option<PathBuf>),
     ExportImagesFinished(Result<Vec<PathBuf>, String>),
     ExportTiff,
-    ExportTiffPathChosen(Option<PathBuf>),
+    ExportTiffPathChosen(export::TiffCompression, Option<PathBuf>),
     ExportTiffFinished(Result<PathBuf, String>),
     ExportText,
     ExportTextPathChosen(Option<PathBuf>),
@@ -170,6 +175,8 @@ pub enum Message {
     ZoomOut,
     ZoomFit,
     ZoomActualSize,
+    SetJpegQuality(u8),
+    SetTiffCompression(export::TiffCompression),
 }
 
 /// Create a COSMIC application from the app model
@@ -259,6 +266,8 @@ impl cosmic::Application for AppModel {
             preview: None,
             preview_size: None,
             zoom: None,
+            jpeg_quality: 85,
+            tiff_compression: export::TiffCompression::default(),
             unpaper_available: unpaper::is_available(),
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
@@ -409,6 +418,12 @@ impl cosmic::Application for AppModel {
             )
             .spacing(space_s);
 
+        let tiff_compression_labels = vec![
+            fl!("tiff-compression-none"),
+            fl!("tiff-compression-lzw"),
+            fl!("tiff-compression-deflate"),
+        ];
+
         // Export/session actions: a vertical list of full-width buttons,
         // not a row — up to seven buttons plus the OCR controls would
         // overflow a fixed-width sidebar as a single horizontal row.
@@ -436,14 +451,45 @@ impl cosmic::Application for AppModel {
                         .then_some(Message::ExportImages(ImageExportFormat::Png)),
                 ),
             )
+            .push(widget::button::standard(fl!("export-jpeg")).on_press_maybe(
+                (!self.busy && !self.document.is_empty()).then_some(Message::ExportImages(
+                    ImageExportFormat::Jpeg {
+                        quality: self.jpeg_quality,
+                    },
+                )),
+            ))
             .push(
-                widget::button::standard(fl!("export-jpeg")).on_press_maybe(
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::ExportImages(ImageExportFormat::Jpeg)),
-                ),
+                widget::row::with_capacity(2)
+                    .push(widget::text::body(fl!("jpeg-quality")))
+                    .push(widget::spin_button(
+                        self.jpeg_quality.to_string(),
+                        "jpeg quality",
+                        self.jpeg_quality,
+                        5,
+                        1,
+                        100,
+                        Message::SetJpegQuality,
+                    ))
+                    .spacing(space_s)
+                    .align_y(Alignment::Center),
             )
             .push(widget::button::standard(fl!("export-tiff")).on_press_maybe(
                 (!self.busy && !self.document.is_empty()).then_some(Message::ExportTiff),
+            ))
+            .push(widget::dropdown(
+                tiff_compression_labels,
+                Some(match self.tiff_compression {
+                    export::TiffCompression::None => 0,
+                    export::TiffCompression::Lzw => 1,
+                    export::TiffCompression::Deflate => 2,
+                }),
+                |index| {
+                    Message::SetTiffCompression(match index {
+                        1 => export::TiffCompression::Lzw,
+                        2 => export::TiffCompression::Deflate,
+                        _ => export::TiffCompression::None,
+                    })
+                },
             ));
 
         if self.ocr_available {
@@ -832,6 +878,12 @@ impl cosmic::Application for AppModel {
             Message::ZoomActualSize => {
                 self.zoom = Some(1.0);
             }
+            Message::SetJpegQuality(quality) => {
+                self.jpeg_quality = quality.clamp(1, 100);
+            }
+            Message::SetTiffCompression(compression) => {
+                self.tiff_compression = compression;
+            }
 
             Message::StartScan => {
                 let Some(request) = self.build_scan_request() else {
@@ -1154,7 +1206,7 @@ impl cosmic::Application for AppModel {
                 self.status = fl!("status-exporting");
                 let extension = match format {
                     ImageExportFormat::Png => "png",
-                    ImageExportFormat::Jpeg => "jpg",
+                    ImageExportFormat::Jpeg { .. } => "jpg",
                 };
                 let file_name = format!("scan.{extension}");
                 return cosmic::task::future(async move {
@@ -1207,6 +1259,7 @@ impl cosmic::Application for AppModel {
             Message::ExportTiff => {
                 self.busy = true;
                 self.status = fl!("status-exporting");
+                let compression = self.tiff_compression;
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
@@ -1215,11 +1268,11 @@ impl cosmic::Application for AppModel {
                         Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
                         Err(_) => None,
                     };
-                    Message::ExportTiffPathChosen(path)
+                    Message::ExportTiffPathChosen(compression, path)
                 });
             }
 
-            Message::ExportTiffPathChosen(path) => {
+            Message::ExportTiffPathChosen(compression, path) => {
                 let Some(path) = path else {
                     self.busy = false;
                     self.status = fl!("status-idle");
@@ -1229,9 +1282,11 @@ impl cosmic::Application for AppModel {
                     .filter_map(|index| self.document.load_page_image(index).ok())
                     .collect();
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || export_tiff(&pages, &path))
-                        .await
-                        .unwrap_or_else(|err| Err(err.to_string()));
+                    let result = tokio::task::spawn_blocking(move || {
+                        export_tiff(&pages, &path, compression)
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string()));
                     Message::ExportTiffFinished(result)
                 });
             }
@@ -1471,9 +1526,13 @@ fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
 /// Writes a multi-page TIFF via `temp_sibling_path`-then-rename, the same
 /// single-file atomicity as `export_with_optional_ocr`/
 /// `export_djvu_with_optional_ocr`.
-fn export_tiff(pages: &[DynamicImage], path: &Path) -> Result<PathBuf, String> {
+fn export_tiff(
+    pages: &[DynamicImage],
+    path: &Path,
+    compression: export::TiffCompression,
+) -> Result<PathBuf, String> {
     let temp = temp_sibling_path(path, "tiff");
-    export::write_tiff(pages, &temp)?;
+    export::write_tiff(pages, &temp, compression)?;
     std::fs::rename(&temp, path).map_err(|err| err.to_string())?;
     Ok(path.to_path_buf())
 }

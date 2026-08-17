@@ -76,10 +76,12 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   single non-scrolling column — see `engineering-log.md` #13.
 - ✅ Zoom controls (100% / fit / in / out) on the page preview — see
   `engineering-log.md` #13.
+- ✅ TIFF compression choice (None/LZW/Deflate) and JPEG export quality —
+  see `engineering-log.md` #14. PDF downsample/`qpdf` encryption still
+  open, narrowed in `gaps.md` #6.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- PDF/DjVu-specific export extras (encryption via `qpdf`, downsample,
-  compression choice).
+- PDF-specific export extras (encryption via `qpdf`, downsample DPI).
 - Filename templating (strftime + metadata codes) for default export
   filenames.
 - "View file after export" preference (auto-launch the default viewer via
