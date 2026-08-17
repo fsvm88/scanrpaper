@@ -55,6 +55,50 @@ pub fn write_pdf(
     doc.save(&mut writer).map_err(|err| err.to_string())
 }
 
+/// Whether the `qpdf` binary was found on `$PATH` — same `--version`-
+/// exits-0 check as `unpaper::is_available`/`ocr::is_available`.
+pub fn qpdf_available() -> bool {
+    std::process::Command::new("qpdf")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Encrypts `input` into `output` via `qpdf`, AES-256, using `password`
+/// as both the user (open) and owner (permissions) password — scanrpaper
+/// has no permissions-matrix UI, so one "protect this file" password
+/// matches scantpaper's own simplified case (`savethread.py`'s
+/// `_encrypt_pdf`, which this mirrors flag-for-flag, including
+/// `--allow-insecure`, which bypasses `qpdf`'s refusal to produce certain
+/// legacy-but-still-widely-supported encryption combinations).
+///
+/// **Known limitation, inherited from matching scantpaper's own
+/// approach**: the password is passed as a `qpdf` command-line argument,
+/// which is visible to other local users via `ps`/`/proc` for the
+/// process's short lifetime — acceptable for this tool's threat model
+/// (protecting a PDF in transit/at rest from casual access, not from a
+/// co-resident adversary who can already read `/proc`), same as
+/// scantpaper's own behavior.
+pub fn encrypt_pdf(input: &Path, output: &Path, password: &str) -> Result<(), String> {
+    let result = std::process::Command::new("qpdf")
+        .arg("--encrypt")
+        .arg(format!("--owner-password={password}"))
+        .arg(format!("--user-password={password}"))
+        .arg("--bits=256")
+        .arg("--allow-insecure")
+        .arg("--")
+        .arg(input)
+        .arg(output)
+        .output()
+        .map_err(|err| err.to_string())?;
+
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&result.stderr).into_owned())
+    }
+}
+
 /// Resizes `image` down to `downsample_dpi` (returning the new effective
 /// DPI alongside it) when that's set and lower than `dpi`; otherwise
 /// returns `image` unchanged (borrowed, no copy) at its native `dpi`.
@@ -108,6 +152,56 @@ fn place_image(
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod pdf_encrypt_probe {
+    use super::{encrypt_pdf, write_pdf};
+    use std::process::Command;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-pdf-encrypt-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn encrypted_pdf_requires_the_password_to_open() {
+        let fixture_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture_path).expect("open fixture");
+        let plain_path = temp_path("plain.pdf");
+        let encrypted_path = temp_path("encrypted.pdf");
+
+        write_pdf(&[image], 300.0, None, &plain_path).expect("write_pdf");
+        encrypt_pdf(&plain_path, &encrypted_path, "s3cr3t-password").expect("encrypt_pdf");
+
+        let without_password = Command::new("pdftotext")
+            .arg(&encrypted_path)
+            .arg("-")
+            .output()
+            .expect("run pdftotext without password");
+        assert!(
+            !without_password.status.success(),
+            "expected opening the encrypted PDF without a password to fail"
+        );
+
+        let with_password = Command::new("pdftotext")
+            .arg("-upw")
+            .arg("s3cr3t-password")
+            .arg(&encrypted_path)
+            .arg("-")
+            .output()
+            .expect("run pdftotext with password");
+        assert!(
+            with_password.status.success(),
+            "expected opening the encrypted PDF with the correct password to succeed, stderr: {}",
+            String::from_utf8_lossy(&with_password.stderr)
+        );
+
+        let _ = std::fs::remove_file(&plain_path);
+        let _ = std::fs::remove_file(&encrypted_path);
+    }
 }
 
 #[cfg(test)]

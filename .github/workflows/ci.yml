@@ -33,6 +33,9 @@ jobs:
       #     out to all four.
       #   - unpaper: unpaper.rs's clean() shells out to it; unpaper_pipeline
       #     test runs it for real against a synthetic page.
+      #   - qpdf: export.rs's encrypt_pdf() shells out to it for PDF
+      #     encryption; pdf_encrypt_probe's test round-trips a real
+      #     password-protected PDF through it.
       # If a fresh runner still fails to build, it's almost certainly a
       # missing package here — add it and update this comment.
       - name: Install system dependencies
@@ -43,7 +46,7 @@ jobs:
             clang libclang-dev pkg-config \
             libxkbcommon-dev libwayland-dev \
             tesseract-ocr tesseract-ocr-eng ocrmypdf poppler-utils \
-            djvulibre-bin unpaper
+            djvulibre-bin unpaper qpdf
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable

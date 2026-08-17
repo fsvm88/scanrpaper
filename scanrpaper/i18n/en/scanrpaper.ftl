@@ -79,3 +79,5 @@ filename-template-preview = Preview: { $example }
 resume-session = Resume a previous session
 resume-session-button = Resume
 pdf-downsample = Downsample PDF to DPI
+pdf-encrypt = Encrypt PDF
+pdf-encrypt-password-placeholder = Password

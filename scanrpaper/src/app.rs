@@ -134,6 +134,12 @@ pub struct AppModel {
     ocr_enabled: bool,
     /// Whether the djvulibre tools were found on `$PATH` at startup.
     djvu_available: bool,
+    /// Whether `qpdf` was found on `$PATH` at startup.
+    qpdf_available: bool,
+    /// Whether PDF export should encrypt the result via `qpdf`, and the
+    /// password to use — session-only, never persisted to `Config`/disk.
+    pdf_encrypt_enabled: bool,
+    pdf_encrypt_password: String,
     /// Human-readable names of optional external tools not found at
     /// startup (`unpaper`, `ocrmypdf`, `djvulibre`) — drives a small
     /// warning banner explaining why the corresponding UI is greyed out,
@@ -166,7 +172,7 @@ pub enum Message {
     MovePageDown,
     NewSession,
     ExportPdf,
-    ExportPathChosen(Option<f32>, Option<PathBuf>),
+    ExportPathChosen(Option<f32>, Option<String>, Option<PathBuf>),
     ExportFinished(Result<PathBuf, String>),
     SetCrop(CropRect),
     ClearCrop,
@@ -205,6 +211,8 @@ pub enum Message {
     ResumeSession,
     SetPdfDownsampleEnabled(bool),
     SetPdfDownsampleDpi(u32),
+    SetPdfEncryptEnabled(bool),
+    SetPdfEncryptPassword(String),
 }
 
 /// Create a COSMIC application from the app model
@@ -312,6 +320,9 @@ impl cosmic::Application for AppModel {
             selected_ocr_language: None,
             ocr_enabled: false,
             djvu_available: djvu::is_available(),
+            qpdf_available: export::qpdf_available(),
+            pdf_encrypt_enabled: false,
+            pdf_encrypt_password: String::new(),
             missing_dependencies: Vec::new(),
         };
         if !app.unpaper_available {
@@ -323,6 +334,9 @@ impl cosmic::Application for AppModel {
         }
         if !app.djvu_available {
             app.missing_dependencies.push("djvulibre".to_string());
+        }
+        if !app.qpdf_available {
+            app.missing_dependencies.push("qpdf".to_string());
         }
         if app.ocr_available {
             app.ocr_languages = ocr::list_languages().unwrap_or_default();
@@ -528,6 +542,23 @@ impl cosmic::Application for AppModel {
                 Message::SetPdfDownsampleDpi,
             ))
             .spacing(space_s);
+
+        if self.qpdf_available {
+            export_column = export_column
+                .push(
+                    widget::checkbox(self.pdf_encrypt_enabled)
+                        .label(fl!("pdf-encrypt"))
+                        .on_toggle(Message::SetPdfEncryptEnabled),
+                )
+                .push(
+                    widget::text_input(
+                        fl!("pdf-encrypt-password-placeholder"),
+                        &self.pdf_encrypt_password,
+                    )
+                    .password()
+                    .on_input(Message::SetPdfEncryptPassword),
+                );
+        }
 
         if self.djvu_available {
             export_column =
@@ -1004,6 +1035,12 @@ impl cosmic::Application for AppModel {
             Message::SetPdfDownsampleDpi(dpi) => {
                 self.pdf_downsample_dpi = dpi.max(1);
             }
+            Message::SetPdfEncryptEnabled(enabled) => {
+                self.pdf_encrypt_enabled = enabled;
+            }
+            Message::SetPdfEncryptPassword(password) => {
+                self.pdf_encrypt_password = password;
+            }
 
             Message::StartScan => {
                 let Some(request) = self.build_scan_request() else {
@@ -1157,6 +1194,10 @@ impl cosmic::Application for AppModel {
                 let downsample_dpi = self
                     .pdf_downsample_enabled
                     .then_some(self.pdf_downsample_dpi as f32);
+                let encrypt_password = (self.qpdf_available
+                    && self.pdf_encrypt_enabled
+                    && !self.pdf_encrypt_password.is_empty())
+                .then(|| self.pdf_encrypt_password.clone());
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
@@ -1165,11 +1206,11 @@ impl cosmic::Application for AppModel {
                         Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
                         Err(_) => None,
                     };
-                    Message::ExportPathChosen(downsample_dpi, path)
+                    Message::ExportPathChosen(downsample_dpi, encrypt_password, path)
                 });
             }
 
-            Message::ExportPathChosen(downsample_dpi, path) => {
+            Message::ExportPathChosen(downsample_dpi, encrypt_password, path) => {
                 let Some(path) = path else {
                     self.busy = false;
                     self.status = fl!("status-idle");
@@ -1198,6 +1239,7 @@ impl cosmic::Application for AppModel {
                             downsample_dpi,
                             &path,
                             ocr_language.as_deref(),
+                            encrypt_password.as_deref(),
                         )
                     })
                     .await
@@ -1657,20 +1699,31 @@ fn export_with_optional_ocr(
     downsample_dpi: Option<f32>,
     path: &Path,
     ocr_language: Option<&str>,
+    encrypt_password: Option<&str>,
 ) -> Result<PathBuf, String> {
     let image_only = temp_sibling_path(path, "image");
     crate::export::write_pdf(pages, dpi, downsample_dpi, &image_only)?;
 
-    let Some(language) = ocr_language else {
-        std::fs::rename(&image_only, path).map_err(|err| err.to_string())?;
+    let unencrypted = if let Some(language) = ocr_language {
+        let searchable = temp_sibling_path(path, "searchable");
+        let ocr_result = ocr::add_text_layer(&image_only, &searchable, language);
+        let _ = std::fs::remove_file(&image_only);
+        ocr_result?;
+        searchable
+    } else {
+        image_only
+    };
+
+    let Some(password) = encrypt_password else {
+        std::fs::rename(&unencrypted, path).map_err(|err| err.to_string())?;
         return Ok(path.to_path_buf());
     };
 
-    let searchable = temp_sibling_path(path, "searchable");
-    let ocr_result = ocr::add_text_layer(&image_only, &searchable, language);
-    let _ = std::fs::remove_file(&image_only);
-    ocr_result?;
-    std::fs::rename(&searchable, path).map_err(|err| err.to_string())?;
+    let encrypted = temp_sibling_path(path, "encrypted");
+    let encrypt_result = crate::export::encrypt_pdf(&unencrypted, &encrypted, password);
+    let _ = std::fs::remove_file(&unencrypted);
+    encrypt_result?;
+    std::fs::rename(&encrypted, path).map_err(|err| err.to_string())?;
     Ok(path.to_path_buf())
 }
 
@@ -1832,6 +1885,7 @@ mod export_ocr {
             None,
             &target,
             Some("eng"),
+            None,
         );
         assert!(result.is_ok(), "{result:?}");
         assert!(target.exists());
@@ -1846,8 +1900,14 @@ mod export_ocr {
         // Failure path: bogus language code should make ocrmypdf fail, and
         // the target must not exist (never written) or be corrupted.
         let target2 = dir.join("fail.pdf");
-        let result =
-            export_with_optional_ocr(&[image], 200.0, None, &target2, Some("not-a-real-lang"));
+        let result = export_with_optional_ocr(
+            &[image],
+            200.0,
+            None,
+            &target2,
+            Some("not-a-real-lang"),
+            None,
+        );
         assert!(result.is_err());
         assert!(
             !target2.exists(),
@@ -1864,6 +1924,37 @@ mod export_ocr {
             "failed OCR pass must not leave temp files behind"
         );
         println!("failure path: no partial/leftover files, target untouched");
+
+        // Happy path with encryption (no OCR this time): same atomicity
+        // guarantee must hold for the encrypt-then-rename step too.
+        let image_for_encrypt = image::open(fixture).unwrap();
+        let target3 = dir.join("encrypted.pdf");
+        let result = export_with_optional_ocr(
+            std::slice::from_ref(&image_for_encrypt),
+            200.0,
+            None,
+            &target3,
+            None,
+            Some("s3cr3t"),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(target3.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        let mut leftovers = leftovers;
+        leftovers.sort();
+        assert_eq!(
+            leftovers,
+            vec![
+                std::ffi::OsString::from("encrypted.pdf"),
+                std::ffi::OsString::from("out.pdf"),
+            ],
+            "encrypted export must leave exactly its target file, no temps"
+        );
+        println!("encryption happy path: only encrypted.pdf added: {leftovers:?}");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

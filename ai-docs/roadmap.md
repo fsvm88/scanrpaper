@@ -94,10 +94,11 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   dependency) — see `engineering-log.md` #19. `qpdf`-based encryption
   deliberately deferred (user chose downsample-only over adding a new
   external tool dependency this round) — narrowed in `gaps.md` #6.
+- ✅ PDF encryption via `qpdf` (new external tool dependency, confirmed
+  with the user first per `CLAUDE.md`) — see `engineering-log.md` #20.
+  Closes `gaps.md` #6.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- PDF encryption via `qpdf` (new external tool dependency — check before
-  starting, per `CLAUDE.md`).
 - Unsaved-work guard on "New Session" / quit when the current session has
   pages.
 - Paper-size selector integrated into the scan dialog.
