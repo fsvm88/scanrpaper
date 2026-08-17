@@ -79,13 +79,14 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - ✅ TIFF compression choice (None/LZW/Deflate) and JPEG export quality —
   see `engineering-log.md` #14. PDF downsample/`qpdf` encryption still
   open, narrowed in `gaps.md` #6.
+- ✅ "View file after export" preference (auto-launch the default
+  viewer/file-manager via the already-present `open` crate) — see
+  `engineering-log.md` #15.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - PDF-specific export extras (encryption via `qpdf`, downsample DPI).
 - Filename templating (strftime + metadata codes) for default export
   filenames.
-- "View file after export" preference (auto-launch the default viewer via
-  the already-present `open` crate).
 - Unsaved-work guard on "New Session" / quit when the current session has
   pages.
 - Crash-session recovery: scan for abandoned session directories under

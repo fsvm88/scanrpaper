@@ -99,6 +99,10 @@ pub struct AppModel {
     jpeg_quality: u8,
     /// TIFF compression scheme, applied by `Message::ExportTiff`.
     tiff_compression: export::TiffCompression,
+    /// Whether to auto-launch the default viewer/file-manager on the
+    /// exported file (or containing folder, for multi-file image export)
+    /// once an export finishes successfully.
+    view_after_export: bool,
     /// Whether the `unpaper` binary was found on `$PATH` at startup.
     unpaper_available: bool,
     /// Pending options for the next "Clean up" run, persists across pages.
@@ -177,6 +181,7 @@ pub enum Message {
     ZoomActualSize,
     SetJpegQuality(u8),
     SetTiffCompression(export::TiffCompression),
+    SetViewAfterExport(bool),
 }
 
 /// Create a COSMIC application from the app model
@@ -268,6 +273,7 @@ impl cosmic::Application for AppModel {
             zoom: None,
             jpeg_quality: 85,
             tiff_compression: export::TiffCompression::default(),
+            view_after_export: false,
             unpaper_available: unpaper::is_available(),
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
@@ -498,6 +504,12 @@ impl cosmic::Application for AppModel {
                     (!self.busy && !self.document.is_empty()).then_some(Message::ExportText),
                 ));
         }
+
+        export_column = export_column.push(
+            widget::checkbox(self.view_after_export)
+                .label(fl!("view-after-export"))
+                .on_toggle(Message::SetViewAfterExport),
+        );
 
         let mut right_sidebar = widget::column::with_capacity(8).spacing(space_s);
 
@@ -884,6 +896,9 @@ impl cosmic::Application for AppModel {
             Message::SetTiffCompression(compression) => {
                 self.tiff_compression = compression;
             }
+            Message::SetViewAfterExport(enabled) => {
+                self.view_after_export = enabled;
+            }
 
             Message::StartScan => {
                 let Some(request) = self.build_scan_request() else {
@@ -1054,6 +1069,7 @@ impl cosmic::Application for AppModel {
                 match result {
                     Ok(path) => {
                         self.status = fl!("status-exported", path = path.display().to_string());
+                        self.open_after_export(&path);
                     }
                     Err(message) => {
                         self.status = fl!("status-error", message = message);
@@ -1194,6 +1210,7 @@ impl cosmic::Application for AppModel {
                 match result {
                     Ok(path) => {
                         self.status = fl!("status-exported", path = path.display().to_string());
+                        self.open_after_export(&path);
                     }
                     Err(message) => {
                         self.status = fl!("status-error", message = message);
@@ -1244,11 +1261,13 @@ impl cosmic::Application for AppModel {
                 self.busy = false;
                 match result {
                     Ok(paths) => {
+                        let folder = paths[0].parent().unwrap_or(&paths[0]).to_path_buf();
                         self.status = fl!(
                             "status-exported-images",
                             count = (paths.len() as i32),
-                            path = paths[0].parent().unwrap_or(&paths[0]).display().to_string()
+                            path = folder.display().to_string()
                         );
+                        self.open_after_export(&folder);
                     }
                     Err(message) => {
                         self.status = fl!("status-error", message = message);
@@ -1296,6 +1315,7 @@ impl cosmic::Application for AppModel {
                 match result {
                     Ok(path) => {
                         self.status = fl!("status-exported", path = path.display().to_string());
+                        self.open_after_export(&path);
                     }
                     Err(message) => {
                         self.status = fl!("status-error", message = message);
@@ -1352,6 +1372,7 @@ impl cosmic::Application for AppModel {
                 match result {
                     Ok(path) => {
                         self.status = fl!("status-exported", path = path.display().to_string());
+                        self.open_after_export(&path);
                     }
                     Err(message) => {
                         self.status = fl!("status-error", message = message);
@@ -1379,6 +1400,15 @@ impl AppModel {
     fn zoom_scale(&self) -> f32 {
         let (base_w, _) = self.preview_size.unwrap_or((1, 1));
         self.zoom.unwrap_or(PREVIEW_WIDTH / (base_w.max(1) as f32))
+    }
+
+    /// Launches the default viewer/file-manager on `path` if the user has
+    /// enabled "view after export" — best-effort, errors are ignored since
+    /// this is a convenience on top of an export that already succeeded.
+    fn open_after_export(&self, path: &Path) {
+        if self.view_after_export {
+            let _ = open::that_detached(path);
+        }
     }
 
     fn can_scan(&self) -> bool {

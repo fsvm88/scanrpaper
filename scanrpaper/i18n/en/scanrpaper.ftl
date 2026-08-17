@@ -72,3 +72,4 @@ jpeg-quality = JPEG quality
 tiff-compression-none = TIFF compression: None
 tiff-compression-lzw = TIFF compression: LZW
 tiff-compression-deflate = TIFF compression: Deflate
+view-after-export = Open file after export
