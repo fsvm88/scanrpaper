@@ -33,7 +33,6 @@ status-exporting = Exporting…
 status-exported = Exported to { $path }
 status-exported-images = Exported { $count } page(s) to { $path }
 status-error = Error: { $message }
-page-load-failed = Page { $page } could not be loaded: { $message }
 status-cleaning = Cleaning up…
 clear-crop = Clear Crop
 brightness = Brightness

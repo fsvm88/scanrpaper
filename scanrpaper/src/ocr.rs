@@ -15,6 +15,29 @@ use std::process::Command;
 
 use image::DynamicImage;
 
+/// Everything that can go wrong OCR'ing a page or a language list. As in
+/// `unpaper.rs`, identically-typed failure points (several `std::io::Error`
+/// sources from different subprocess spawns) get their own named variant
+/// rather than collapsing behind one generic `Io`/`#[from]`, so an error
+/// message names which specific tool failed to launch.
+#[derive(Debug, thiserror::Error)]
+pub enum OcrError {
+    #[error("failed to run tesseract: {0}")]
+    SpawnTesseract(#[source] std::io::Error),
+    #[error("tesseract --list-langs failed: {stderr}")]
+    ListLanguagesFailed { stderr: String },
+    #[error("failed to run ocrmypdf: {0}")]
+    SpawnOcrmypdf(#[source] std::io::Error),
+    #[error("ocrmypdf failed: {stderr}")]
+    ToolFailed { stderr: String },
+    #[error("failed to run pdftotext: {0}")]
+    SpawnPdftotext(#[source] std::io::Error),
+    #[error("pdftotext failed: {stderr}")]
+    PdftotextFailed { stderr: String },
+    #[error(transparent)]
+    Export(#[from] crate::export::ExportError),
+}
+
 /// True if `ocrmypdf` is on `$PATH` and runs. Callers should grey out
 /// OCR-export UI rather than let an export attempt fail.
 pub fn is_available() -> bool {
@@ -29,14 +52,14 @@ pub fn is_available() -> bool {
 /// it uses a direct libtesseract binding for OCR itself). Filters out
 /// `osd` (orientation/script-detection data, not a language you can OCR
 /// with) — same distinction scantpaper's `tesseract.py` draws.
-pub fn list_languages() -> Result<Vec<String>, String> {
+pub fn list_languages() -> Result<Vec<String>, OcrError> {
     let output = Command::new("tesseract")
         .arg("--list-langs")
         .output()
-        .map_err(|err| format!("failed to run tesseract: {err}"))?;
+        .map_err(OcrError::SpawnTesseract)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("tesseract --list-langs failed: {stderr}"));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(OcrError::ListLanguagesFailed { stderr });
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(stdout
@@ -52,7 +75,7 @@ pub fn list_languages() -> Result<Vec<String>, String> {
 /// copy to `output`. `--output-type pdf` keeps the result a plain PDF
 /// rather than `ocrmypdf`'s default PDF/A, which pulls in color-profile
 /// embedding/validation we don't need.
-pub fn add_text_layer(input: &Path, output: &Path, language: &str) -> Result<(), String> {
+pub fn add_text_layer(input: &Path, output: &Path, language: &str) -> Result<(), OcrError> {
     let result = Command::new("ocrmypdf")
         .arg("--language")
         .arg(language)
@@ -61,10 +84,10 @@ pub fn add_text_layer(input: &Path, output: &Path, language: &str) -> Result<(),
         .arg(input)
         .arg(output)
         .output()
-        .map_err(|err| format!("failed to run ocrmypdf: {err}"))?;
+        .map_err(OcrError::SpawnOcrmypdf)?;
     if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        return Err(format!("ocrmypdf failed: {stderr}"));
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        return Err(OcrError::ToolFailed { stderr });
     }
     Ok(())
 }
@@ -76,7 +99,7 @@ pub fn add_text_layer(input: &Path, output: &Path, language: &str) -> Result<(),
 /// (plain, not `-bbox`) over the result and returning the text instead of
 /// embedding it. All intermediate files are temp and cleaned up
 /// regardless of outcome.
-pub fn extract_text(image: &DynamicImage, dpi: f32, language: &str) -> Result<String, String> {
+pub fn extract_text(image: &DynamicImage, dpi: f32, language: &str) -> Result<String, OcrError> {
     let temp_dir = std::env::temp_dir();
     let pid = std::process::id();
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -96,7 +119,7 @@ fn extract_text_inner(
     language: &str,
     image_only: &Path,
     searchable: &Path,
-) -> Result<String, String> {
+) -> Result<String, OcrError> {
     crate::export::write_pdf(std::slice::from_ref(image), dpi, None, image_only)?;
     add_text_layer(image_only, searchable, language)?;
 
@@ -104,10 +127,10 @@ fn extract_text_inner(
         .arg(searchable)
         .arg("-")
         .output()
-        .map_err(|err| format!("failed to run pdftotext: {err}"))?;
+        .map_err(OcrError::SpawnPdftotext)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("pdftotext failed: {stderr}"));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(OcrError::PdftotextFailed { stderr });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

@@ -18,6 +18,46 @@ use libsane::options::DeviceOptionConstraint;
 use libsane::scan::{DecodedImage, DecodedImageFormat, FrameDecoder};
 use libsane::{ControlInfo, DeviceHandle, Fixed, NoAuth, Sane, SaneString, Value, WithSane};
 
+/// Everything that can go wrong talking to SANE. `libsane::Error` itself
+/// wraps a real `Status` enum (`DeviceBusy`/`CoverOpen`/`Jammed`/`NoDocs`/
+/// `AccessDenied`/...) — genuinely useful to match on for a friendlier UI
+/// message someday (e.g. "please close the scanner lid") — so it's kept
+/// as its own transparent variant rather than flattened into a string.
+/// The remaining variants are scanrpaper's own option-lookup/decode logic
+/// errors, which `libsane::Error` has no representation for at all.
+#[derive(Debug, thiserror::Error)]
+pub enum SaneError {
+    #[error(transparent)]
+    Sane(#[from] libsane::Error),
+    #[error("value {value:?} contains an embedded nul byte: {source}")]
+    InvalidCString {
+        value: String,
+        #[source]
+        source: std::ffi::NulError,
+    },
+    #[error("no `{name}` option on device")]
+    OptionNotFound { name: String },
+    #[error("`{name}` option disappeared")]
+    OptionDisappeared { name: String },
+    #[error("`{name}` has unexpected value type {value_type:?}, not Int/Fixed")]
+    UnexpectedValueType {
+        name: String,
+        value_type: libsane::ValueType,
+    },
+    #[error("`{name}` option has no string-list constraint")]
+    NotStringList { name: String },
+    #[error("`{name}` option has no numeric constraint")]
+    NotNumeric { name: String },
+    #[error(transparent)]
+    FrameDecode(#[from] libsane::scan::FrameDecodeError),
+    #[error("scan finished without producing a complete frame")]
+    IncompleteFrame,
+    #[error("scanned RGB buffer had the wrong size for its dimensions")]
+    InvalidRgbBuffer,
+    #[error("scanned grayscale buffer had the wrong size for its dimensions")]
+    InvalidGrayBuffer,
+}
+
 /// Owns the process's single SANE session. `Sane<NoAuth>` is `!Sync`, so
 /// the `Mutex` also serializes access, matching the SANE C API's
 /// single-caller-at-a-time contract. All access happens inside one
@@ -28,8 +68,8 @@ pub struct SaneContext {
 }
 
 impl SaneContext {
-    pub fn new() -> Result<Self, String> {
-        let (sane, _version) = Sane::init_no_auth().map_err(|e| e.to_string())?;
+    pub fn new() -> Result<Self, SaneError> {
+        let (sane, _version) = Sane::init_no_auth()?;
         Ok(SaneContext {
             sane: Mutex::new(sane),
         })
@@ -52,12 +92,12 @@ impl SaneContext {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn list_devices(&self) -> Result<Vec<DeviceInfo>, String> {
+    pub fn list_devices(&self) -> Result<Vec<DeviceInfo>, SaneError> {
         let sane = self.lock();
         // local_only=false: our Brother scanner is eSCL-over-WiFi only, so a
         // local-only search would silently never find it (or any other
         // network scanner).
-        let devices = sane.get_devices_as_vec(false).map_err(|e| e.to_string())?;
+        let devices = sane.get_devices_as_vec(false)?;
         Ok(devices
             .iter()
             .map(|d| DeviceInfo {
@@ -68,10 +108,10 @@ impl SaneContext {
             .collect())
     }
 
-    pub fn describe_options(&self, device_name: &str) -> Result<ScanCapabilities, String> {
+    pub fn describe_options(&self, device_name: &str) -> Result<ScanCapabilities, SaneError> {
         let sane = self.lock();
         let sane_device_name = to_sane_string(device_name)?;
-        let mut device = sane.connect(&sane_device_name).map_err(|e| e.to_string())?;
+        let mut device = sane.connect(&sane_device_name)?;
 
         Ok(ScanCapabilities {
             modes: option_string_values(&mut device, "mode")?,
@@ -93,12 +133,12 @@ impl SaneContext {
         &self,
         request: &ScanRequest,
         mut on_progress: impl FnMut(f32),
-    ) -> Result<ScanOutcome, String> {
+    ) -> Result<ScanOutcome, SaneError> {
         const CHUNK_SIZE: usize = 64 * 1024;
 
         let sane = self.lock();
         let device_name = to_sane_string(&request.device_name)?;
-        let mut device = sane.connect(&device_name).map_err(|e| e.to_string())?;
+        let mut device = sane.connect(&device_name)?;
 
         let mut warnings = Vec::new();
         if let Some(w) = set_string_option(&mut device, "mode", &request.mode)? {
@@ -143,7 +183,7 @@ impl SaneContext {
             .decode_black_and_white_as_bytes(true)
             .build();
 
-        while let Some(mut frame_reader) = reader.next_frame().map_err(|e| e.to_string())? {
+        while let Some(mut frame_reader) = reader.next_frame()? {
             let params = frame_reader.parameters();
             let total_bytes = params
                 .lines
@@ -161,17 +201,15 @@ impl SaneContext {
                         }
                     }
                     Err(err) if err.sys_status() == libsane::sys::Status::Eof => break,
-                    Err(err) => return Err(err.to_string()),
+                    Err(err) => return Err(err.into()),
                 }
             }
-            decoder
-                .write(&buf, frame_reader.parameters())
-                .map_err(|e| format!("failed to decode scanned frame: {e:?}"))?;
+            decoder.write(&buf, frame_reader.parameters())?;
         }
 
         let image = decoder
             .into_image()
-            .map_err(|_| "scan finished without producing a complete frame".to_string())?;
+            .map_err(|_| SaneError::IncompleteFrame)?;
 
         Ok(ScanOutcome {
             image: decoded_image_to_dynamic(image)?,
@@ -225,27 +263,37 @@ pub struct PaperGeometry {
 fn option_string_values<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
-) -> Result<Vec<String>, String> {
-    let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
+) -> Result<Vec<String>, SaneError> {
+    let index = find_option(device, name).ok_or_else(|| SaneError::OptionNotFound {
+        name: name.to_string(),
+    })?;
     let opt = device
         .option(index)
-        .ok_or_else(|| format!("`{name}` option disappeared"))?;
+        .ok_or_else(|| SaneError::OptionDisappeared {
+            name: name.to_string(),
+        })?;
     match opt.constraint() {
         Some(DeviceOptionConstraint::ListString(values)) => {
             Ok(values.map(|s| s.to_string()).collect())
         }
-        _ => Err(format!("`{name}` option has no string-list constraint")),
+        _ => Err(SaneError::NotStringList {
+            name: name.to_string(),
+        }),
     }
 }
 
 fn option_numeric_values<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
-) -> Result<Vec<i32>, String> {
-    let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
+) -> Result<Vec<i32>, SaneError> {
+    let index = find_option(device, name).ok_or_else(|| SaneError::OptionNotFound {
+        name: name.to_string(),
+    })?;
     let opt = device
         .option(index)
-        .ok_or_else(|| format!("`{name}` option disappeared"))?;
+        .ok_or_else(|| SaneError::OptionDisappeared {
+            name: name.to_string(),
+        })?;
     match opt.constraint() {
         Some(DeviceOptionConstraint::ListInt(values)) => Ok(values.to_vec()),
         Some(DeviceOptionConstraint::ListFixed(values)) => {
@@ -264,7 +312,9 @@ fn option_numeric_values<S: WithSane>(
                 .map(|i| (min + f64::from(i) * step) as i32)
                 .collect())
         }
-        _ => Err(format!("`{name}` option has no numeric constraint")),
+        _ => Err(SaneError::NotNumeric {
+            name: name.to_string(),
+        }),
     }
 }
 
@@ -335,8 +385,11 @@ pub struct ScanOutcome {
     pub warnings: Vec<String>,
 }
 
-fn to_sane_string(s: &str) -> Result<SaneString, String> {
-    let cstring = CString::new(s).map_err(|e| e.to_string())?;
+fn to_sane_string(s: &str) -> Result<SaneString, SaneError> {
+    let cstring = CString::new(s).map_err(|source| SaneError::InvalidCString {
+        value: s.to_string(),
+        source,
+    })?;
     Ok(SaneString::from_cstr(&cstring))
 }
 
@@ -367,15 +420,17 @@ fn set_string_option<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
     value: &str,
-) -> Result<Option<String>, String> {
-    let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
+) -> Result<Option<String>, SaneError> {
+    let index = find_option(device, name).ok_or_else(|| SaneError::OptionNotFound {
+        name: name.to_string(),
+    })?;
     let sane_value = to_sane_string(value)?;
     let mut opt = device
         .option(index)
-        .ok_or_else(|| format!("`{name}` option disappeared"))?;
-    let (info, actual) = opt
-        .set(Value::String(sane_value.as_ref()))
-        .map_err(|e| format!("failed to set `{name}` to {value:?}: {e}"))?;
+        .ok_or_else(|| SaneError::OptionDisappeared {
+            name: name.to_string(),
+        })?;
+    let (info, actual) = opt.set(Value::String(sane_value.as_ref()))?;
     Ok(inexact_warning(info, name, value, &actual))
 }
 
@@ -383,27 +438,32 @@ fn set_numeric_option<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
     value: i32,
-) -> Result<Option<String>, String> {
-    let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
+) -> Result<Option<String>, SaneError> {
+    let index = find_option(device, name).ok_or_else(|| SaneError::OptionNotFound {
+        name: name.to_string(),
+    })?;
     let value_type = device
         .option(index)
-        .ok_or_else(|| format!("`{name}` option disappeared"))?
+        .ok_or_else(|| SaneError::OptionDisappeared {
+            name: name.to_string(),
+        })?
         .type_();
     let mut opt = device
         .option(index)
-        .ok_or_else(|| format!("`{name}` option disappeared"))?;
+        .ok_or_else(|| SaneError::OptionDisappeared {
+            name: name.to_string(),
+        })?;
     let sane_value = match value_type {
         libsane::ValueType::Fixed => Value::Fixed(Fixed::new(value as f64)),
         libsane::ValueType::Int => Value::Int(value),
-        other => {
-            return Err(format!(
-                "`{name}` has unexpected value type {other:?}, not Int/Fixed"
-            ));
+        value_type => {
+            return Err(SaneError::UnexpectedValueType {
+                name: name.to_string(),
+                value_type,
+            });
         }
     };
-    let (info, actual) = opt
-        .set(sane_value)
-        .map_err(|e| format!("failed to set `{name}` to {value}: {e}"))?;
+    let (info, actual) = opt.set(sane_value)?;
     Ok(inexact_warning(info, name, &value.to_string(), &actual))
 }
 
@@ -414,27 +474,32 @@ fn set_fixed_option<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
     value: f64,
-) -> Result<Option<String>, String> {
-    let index = find_option(device, name).ok_or_else(|| format!("no `{name}` option on device"))?;
+) -> Result<Option<String>, SaneError> {
+    let index = find_option(device, name).ok_or_else(|| SaneError::OptionNotFound {
+        name: name.to_string(),
+    })?;
     let value_type = device
         .option(index)
-        .ok_or_else(|| format!("`{name}` option disappeared"))?
+        .ok_or_else(|| SaneError::OptionDisappeared {
+            name: name.to_string(),
+        })?
         .type_();
     let mut opt = device
         .option(index)
-        .ok_or_else(|| format!("`{name}` option disappeared"))?;
+        .ok_or_else(|| SaneError::OptionDisappeared {
+            name: name.to_string(),
+        })?;
     let sane_value = match value_type {
         libsane::ValueType::Fixed => Value::Fixed(Fixed::new(value)),
         libsane::ValueType::Int => Value::Int(value.round() as i32),
-        other => {
-            return Err(format!(
-                "`{name}` has unexpected value type {other:?}, not Int/Fixed"
-            ));
+        value_type => {
+            return Err(SaneError::UnexpectedValueType {
+                name: name.to_string(),
+                value_type,
+            });
         }
     };
-    let (info, actual) = opt
-        .set(sane_value)
-        .map_err(|e| format!("failed to set `{name}` to {value}: {e}"))?;
+    let (info, actual) = opt.set(sane_value)?;
     Ok(inexact_warning(info, name, &value.to_string(), &actual))
 }
 
@@ -462,7 +527,7 @@ fn inexact_warning(
         .then(|| format!("`{name}` requested {requested:?}, device set {actual_str:?} instead"))
 }
 
-fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, String> {
+fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, SaneError> {
     let DecodedImage {
         format,
         width,
@@ -473,13 +538,11 @@ fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, String>
     match format {
         DecodedImageFormat::Rgb { .. } => RgbImage::from_raw(width, height, data)
             .map(DynamicImage::ImageRgb8)
-            .ok_or_else(|| "scanned RGB buffer had the wrong size for its dimensions".to_string()),
+            .ok_or(SaneError::InvalidRgbBuffer),
         DecodedImageFormat::Gray { .. } | DecodedImageFormat::BlackAndWhite => {
             GrayImage::from_raw(width, height, data)
                 .map(DynamicImage::ImageLuma8)
-                .ok_or_else(|| {
-                    "scanned grayscale buffer had the wrong size for its dimensions".to_string()
-                })
+                .ok_or(SaneError::InvalidGrayBuffer)
         }
     }
 }

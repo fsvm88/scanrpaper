@@ -7,10 +7,10 @@ use crate::export::{self, ImageExportFormat};
 use crate::fl;
 use crate::ocr;
 use crate::sane::{
-    DeviceInfo, GeometryBoundsMm, PaperGeometry, SaneContext, ScanCapabilities, ScanOutcome,
-    ScanRequest,
+    DeviceInfo, GeometryBoundsMm, PaperGeometry, SaneContext, SaneError, ScanCapabilities,
+    ScanOutcome, ScanRequest,
 };
-use crate::unpaper::{self, Edges, UnpaperOptions};
+use crate::unpaper::{self, Edges, UnpaperError, UnpaperOptions};
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
@@ -155,6 +155,42 @@ fn tiff_compression_label(compression: export::TiffCompression) -> String {
     }
 }
 
+/// The top-level error type for anything that crosses a `Message` boundary
+/// (every `*Finished` message carries `Result<T, AppError>`, uniformly —
+/// even where a single subsystem call is the only possible failure, so
+/// that a `spawn_blocking` panic, which can happen at any of these call
+/// sites and isn't attributable to any one subsystem, has one consistent
+/// place to land rather than needing its own variant duplicated into
+/// `SaneError`/`UnpaperError`/`ExportError`). Every non-`Arc`-wrapped leaf
+/// underneath here (`image::ImageError`, `printpdf::Error`,
+/// `tiff::TiffError`, `libsane::Error`, ...) isn't `Clone`, and
+/// `cosmic::Application::Message` must be — wrapping each subsystem error
+/// in `Arc` (rather than deriving `Clone` on the subsystem error enums
+/// themselves) is what makes that work without giving up structure: a
+/// caller can still match `AppError::Sane(err)` and inspect `*err`.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum AppError {
+    #[error("{0}")]
+    Sane(Arc<SaneError>),
+    #[error("{0}")]
+    Unpaper(Arc<UnpaperError>),
+    #[error("{0}")]
+    Export(Arc<export::ExportError>),
+    #[error("{0}")]
+    Djvu(Arc<djvu::DjvuError>),
+    #[error("{0}")]
+    Ocr(Arc<ocr::OcrError>),
+    #[error("{0}")]
+    Io(Arc<std::io::Error>),
+    #[error("page {page} could not be loaded: {source}")]
+    PageLoadFailed {
+        page: usize,
+        source: Arc<std::io::Error>,
+    },
+    #[error("background task panicked: {0}")]
+    TaskPanicked(String),
+}
+
 /// Loads every page's fully-processed image (rotation/crop/adjustments
 /// applied) from `document`, for export. Unlike thumbnail refreshing (a
 /// soft, purely visual degradation if one thumbnail can't be built), a
@@ -165,16 +201,15 @@ fn tiff_compression_label(compression: export::TiffCompression) -> String {
 /// unacceptable (see `CLAUDE.md`). Fails the whole export instead, naming
 /// the page that couldn't be loaded. A free function (not an `AppModel`
 /// method) so it's unit-testable without constructing a full `AppModel`.
-fn load_all_pages(document: &Document) -> Result<Vec<DynamicImage>, String> {
+fn load_all_pages(document: &Document) -> Result<Vec<DynamicImage>, AppError> {
     (0..document.pages().len())
         .map(|index| {
-            document.load_page_image(index).map_err(|err| {
-                fl!(
-                    "page-load-failed",
-                    page = (index + 1).to_string(),
-                    message = err.to_string()
-                )
-            })
+            document
+                .load_page_image(index)
+                .map_err(|source| AppError::PageLoadFailed {
+                    page: index + 1,
+                    source: Arc::new(source),
+                })
         })
         .collect()
 }
@@ -320,15 +355,15 @@ pub enum Message {
     ToggleContextPage(ContextPage),
     UpdateConfig(Config),
     RefreshDevices,
-    DevicesLoaded(Result<Vec<DeviceInfo>, String>),
+    DevicesLoaded(Result<Vec<DeviceInfo>, AppError>),
     SelectDevice(usize),
-    CapabilitiesLoaded(Result<ScanCapabilities, String>),
+    CapabilitiesLoaded(Result<ScanCapabilities, AppError>),
     SelectMode(usize),
     SelectResolution(usize),
     SelectPaperSize(usize),
     StartScan,
     ScanProgress(f32),
-    ScanFinished(Result<ScanOutcome, String>),
+    ScanFinished(Result<ScanOutcome, AppError>),
     SelectPage(usize),
     RotatePage { clockwise: bool },
     DeletePage,
@@ -339,28 +374,28 @@ pub enum Message {
     CancelNewSession,
     ExportPdf,
     ExportPathChosen(Option<f32>, Option<String>, Option<PathBuf>),
-    ExportFinished(Result<PathBuf, String>),
+    ExportFinished(Result<PathBuf, AppError>),
     SetCrop(CropRect),
     ClearCrop,
     SetAdjustments(Adjustments),
     ToggleUnpaperPanel,
     SetUnpaperOptions(UnpaperOptions),
     RunUnpaper,
-    UnpaperFinished(Result<DynamicImage, String>),
+    UnpaperFinished(Result<DynamicImage, AppError>),
     SetOcrEnabled(bool),
     SelectOcrLanguage(usize),
     ExportDjvu,
     ExportDjvuPathChosen(Option<PathBuf>),
-    ExportDjvuFinished(Result<PathBuf, String>),
+    ExportDjvuFinished(Result<PathBuf, AppError>),
     ExportImages(ImageExportFormat),
     ExportImagesPathChosen(ImageExportFormat, Option<PathBuf>),
-    ExportImagesFinished(Result<Vec<PathBuf>, String>),
+    ExportImagesFinished(Result<Vec<PathBuf>, AppError>),
     ExportTiff,
     ExportTiffPathChosen(export::TiffCompression, Option<PathBuf>),
-    ExportTiffFinished(Result<PathBuf, String>),
+    ExportTiffFinished(Result<PathBuf, AppError>),
     ExportText,
     ExportTextPathChosen(Option<PathBuf>),
-    ExportTextFinished(Result<PathBuf, String>),
+    ExportTextFinished(Result<PathBuf, AppError>),
     SetProfileNameInput(String),
     SaveProfile,
     SelectProfile(usize),
@@ -1061,9 +1096,14 @@ impl cosmic::Application for AppModel {
                 self.status = fl!("status-listing");
                 let sane_context = self.sane_context.clone();
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || sane_context.list_devices())
-                        .await
-                        .unwrap_or_else(|err| Err(err.to_string()));
+                    let result = match tokio::task::spawn_blocking(move || {
+                        sane_context.list_devices()
+                    })
+                    .await
+                    {
+                        Ok(inner) => inner.map_err(|err| AppError::Sane(Arc::new(err))),
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
                     Message::DevicesLoaded(result)
                 });
             }
@@ -1083,8 +1123,8 @@ impl cosmic::Application for AppModel {
                             return self.update(Message::SelectDevice(index));
                         }
                     }
-                    Err(message) => {
-                        self.status = fl!("status-error", message = message);
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1102,11 +1142,14 @@ impl cosmic::Application for AppModel {
                 self.busy = true;
                 let sane_context = self.sane_context.clone();
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
+                    let result = match tokio::task::spawn_blocking(move || {
                         sane_context.describe_options(&device_name)
                     })
                     .await
-                    .unwrap_or_else(|err| Err(err.to_string()));
+                    {
+                        Ok(inner) => inner.map_err(|err| AppError::Sane(Arc::new(err))),
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
                     Message::CapabilitiesLoaded(result)
                 });
             }
@@ -1135,9 +1178,9 @@ impl cosmic::Application for AppModel {
                         }
                         self.capabilities = capabilities;
                     }
-                    Err(message) => {
+                    Err(err) => {
                         self.pending_profile_settings = None;
-                        self.status = fl!("status-error", message = message);
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1285,7 +1328,10 @@ impl cosmic::Application for AppModel {
                     })
                 });
                 let finished = futures::stream::once(async move {
-                    let result = handle.await.unwrap_or_else(|err| Err(err.to_string()));
+                    let result = match handle.await {
+                        Ok(inner) => inner.map_err(|err| AppError::Sane(Arc::new(err))),
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
                     Message::ScanFinished(result)
                 });
                 return cosmic::task::stream(futures::stream::StreamExt::chain(rx, finished));
@@ -1306,8 +1352,8 @@ impl cosmic::Application for AppModel {
                     Ok(outcome) => {
                         self.add_scanned_page(outcome);
                     }
-                    Err(message) => {
-                        self.status = fl!("status-error", message = message);
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1452,9 +1498,9 @@ impl cosmic::Application for AppModel {
                 };
                 let pages = match self.load_all_pages() {
                     Ok(pages) => pages,
-                    Err(message) => {
+                    Err(err) => {
                         self.busy = false;
-                        self.status = fl!("status-error", message = message);
+                        self.status = fl!("status-error", message = err.to_string());
                         return Task::none();
                     }
                 };
@@ -1471,7 +1517,7 @@ impl cosmic::Application for AppModel {
                     .flatten();
 
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
+                    let result = match tokio::task::spawn_blocking(move || {
                         export_with_optional_ocr(
                             &pages,
                             dpi,
@@ -1482,7 +1528,10 @@ impl cosmic::Application for AppModel {
                         )
                     })
                     .await
-                    .unwrap_or_else(|err| Err(err.to_string()));
+                    {
+                        Ok(inner) => inner,
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
                     Message::ExportFinished(result)
                 });
             }
@@ -1494,8 +1543,8 @@ impl cosmic::Application for AppModel {
                         self.status = fl!("status-exported", path = path.display().to_string());
                         self.open_after_export(&path);
                     }
-                    Err(message) => {
-                        self.status = fl!("status-error", message = message);
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1547,9 +1596,12 @@ impl cosmic::Application for AppModel {
                 self.status = fl!("status-cleaning");
                 return cosmic::task::future(async move {
                     let result =
-                        tokio::task::spawn_blocking(move || unpaper::clean(&image, &options))
+                        match tokio::task::spawn_blocking(move || unpaper::clean(&image, &options))
                             .await
-                            .unwrap_or_else(|err| Err(err.to_string()));
+                        {
+                            Ok(inner) => inner.map_err(|err| AppError::Unpaper(Arc::new(err))),
+                            Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                        };
                     Message::UnpaperFinished(result)
                 });
             }
@@ -1568,8 +1620,8 @@ impl cosmic::Application for AppModel {
                             self.refresh_preview();
                         }
                     }
-                    Err(message) => {
-                        self.status = fl!("status-error", message = message);
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1606,9 +1658,9 @@ impl cosmic::Application for AppModel {
                 };
                 let pages = match self.load_all_pages() {
                     Ok(pages) => pages,
-                    Err(message) => {
+                    Err(err) => {
                         self.busy = false;
-                        self.status = fl!("status-error", message = message);
+                        self.status = fl!("status-error", message = err.to_string());
                         return Task::none();
                     }
                 };
@@ -1625,11 +1677,14 @@ impl cosmic::Application for AppModel {
                     .flatten();
 
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
+                    let result = match tokio::task::spawn_blocking(move || {
                         export_djvu_with_optional_ocr(&pages, dpi, &path, ocr_language.as_deref())
                     })
                     .await
-                    .unwrap_or_else(|err| Err(err.to_string()));
+                    {
+                        Ok(inner) => inner,
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
                     Message::ExportDjvuFinished(result)
                 });
             }
@@ -1641,8 +1696,8 @@ impl cosmic::Application for AppModel {
                         self.status = fl!("status-exported", path = path.display().to_string());
                         self.open_after_export(&path);
                     }
-                    Err(message) => {
-                        self.status = fl!("status-error", message = message);
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1675,18 +1730,21 @@ impl cosmic::Application for AppModel {
                 };
                 let pages = match self.load_all_pages() {
                     Ok(pages) => pages,
-                    Err(message) => {
+                    Err(err) => {
                         self.busy = false;
-                        self.status = fl!("status-error", message = message);
+                        self.status = fl!("status-error", message = err.to_string());
                         return Task::none();
                     }
                 };
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
+                    let result = match tokio::task::spawn_blocking(move || {
                         export::write_images(&pages, format, &path)
                     })
                     .await
-                    .unwrap_or_else(|err| Err(err.to_string()));
+                    {
+                        Ok(inner) => inner.map_err(|err| AppError::Export(Arc::new(err))),
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
                     Message::ExportImagesFinished(result)
                 });
             }
@@ -1703,8 +1761,8 @@ impl cosmic::Application for AppModel {
                         );
                         self.open_after_export(&folder);
                     }
-                    Err(message) => {
-                        self.status = fl!("status-error", message = message);
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1734,18 +1792,21 @@ impl cosmic::Application for AppModel {
                 };
                 let pages = match self.load_all_pages() {
                     Ok(pages) => pages,
-                    Err(message) => {
+                    Err(err) => {
                         self.busy = false;
-                        self.status = fl!("status-error", message = message);
+                        self.status = fl!("status-error", message = err.to_string());
                         return Task::none();
                     }
                 };
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
+                    let result = match tokio::task::spawn_blocking(move || {
                         export_tiff(&pages, &path, compression)
                     })
                     .await
-                    .unwrap_or_else(|err| Err(err.to_string()));
+                    {
+                        Ok(inner) => inner,
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
                     Message::ExportTiffFinished(result)
                 });
             }
@@ -1757,8 +1818,8 @@ impl cosmic::Application for AppModel {
                         self.status = fl!("status-exported", path = path.display().to_string());
                         self.open_after_export(&path);
                     }
-                    Err(message) => {
-                        self.status = fl!("status-error", message = message);
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1787,9 +1848,9 @@ impl cosmic::Application for AppModel {
                 };
                 let pages = match self.load_all_pages() {
                     Ok(pages) => pages,
-                    Err(message) => {
+                    Err(err) => {
                         self.busy = false;
-                        self.status = fl!("status-error", message = message);
+                        self.status = fl!("status-error", message = err.to_string());
                         return Task::none();
                     }
                 };
@@ -1804,11 +1865,14 @@ impl cosmic::Application for AppModel {
                     .unwrap_or_else(|| DEFAULT_OCR_LANGUAGE.to_string());
 
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
+                    let result = match tokio::task::spawn_blocking(move || {
                         export_text(&pages, dpi, &language, &path)
                     })
                     .await
-                    .unwrap_or_else(|err| Err(err.to_string()));
+                    {
+                        Ok(inner) => inner,
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
                     Message::ExportTextFinished(result)
                 });
             }
@@ -1820,8 +1884,8 @@ impl cosmic::Application for AppModel {
                         self.status = fl!("status-exported", path = path.display().to_string());
                         self.open_after_export(&path);
                     }
-                    Err(message) => {
-                        self.status = fl!("status-error", message = message);
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
                     }
                 }
             }
@@ -1937,7 +2001,7 @@ impl AppModel {
     /// `load_all_pages` (the free function this wraps) for why a failed
     /// page fails the whole export rather than being silently dropped,
     /// and for its unit tests.
-    fn load_all_pages(&self) -> Result<Vec<DynamicImage>, String> {
+    fn load_all_pages(&self) -> Result<Vec<DynamicImage>, AppError> {
         load_all_pages(&self.document)
     }
 
@@ -1979,30 +2043,31 @@ fn export_with_optional_ocr(
     path: &Path,
     ocr_language: Option<&str>,
     encrypt_password: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, AppError> {
     let image_only = temp_sibling_path(path, "image");
-    crate::export::write_pdf(pages, dpi, downsample_dpi, &image_only)?;
+    crate::export::write_pdf(pages, dpi, downsample_dpi, &image_only)
+        .map_err(|err| AppError::Export(Arc::new(err)))?;
 
     let unencrypted = if let Some(language) = ocr_language {
         let searchable = temp_sibling_path(path, "searchable");
         let ocr_result = ocr::add_text_layer(&image_only, &searchable, language);
         let _ = std::fs::remove_file(&image_only);
-        ocr_result?;
+        ocr_result.map_err(|err| AppError::Ocr(Arc::new(err)))?;
         searchable
     } else {
         image_only
     };
 
     let Some(password) = encrypt_password else {
-        std::fs::rename(&unencrypted, path).map_err(|err| err.to_string())?;
+        std::fs::rename(&unencrypted, path).map_err(|err| AppError::Io(Arc::new(err)))?;
         return Ok(path.to_path_buf());
     };
 
     let encrypted = temp_sibling_path(path, "encrypted");
     let encrypt_result = crate::export::encrypt_pdf(&unencrypted, &encrypted, password);
     let _ = std::fs::remove_file(&unencrypted);
-    encrypt_result?;
-    std::fs::rename(&encrypted, path).map_err(|err| err.to_string())?;
+    encrypt_result.map_err(|err| AppError::Export(Arc::new(err)))?;
+    std::fs::rename(&encrypted, path).map_err(|err| AppError::Io(Arc::new(err)))?;
     Ok(path.to_path_buf())
 }
 
@@ -2016,18 +2081,18 @@ fn export_djvu_with_optional_ocr(
     dpi: f32,
     path: &Path,
     ocr_language: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, AppError> {
     let temp = temp_sibling_path(path, "djvu");
-    djvu::write_djvu(pages, dpi, &temp)?;
+    djvu::write_djvu(pages, dpi, &temp).map_err(|err| AppError::Djvu(Arc::new(err)))?;
 
     if let Some(language) = ocr_language
         && let Err(err) = djvu::add_text_layer(&temp, pages, dpi, language)
     {
         let _ = std::fs::remove_file(&temp);
-        return Err(err);
+        return Err(AppError::Djvu(Arc::new(err)));
     }
 
-    std::fs::rename(&temp, path).map_err(|err| err.to_string())?;
+    std::fs::rename(&temp, path).map_err(|err| AppError::Io(Arc::new(err)))?;
     Ok(path.to_path_buf())
 }
 
@@ -2097,16 +2162,14 @@ mod load_all_pages_probe {
             .expect("delete page 2's file to simulate corruption");
 
         let result = load_all_pages(&document);
-        assert!(
-            result.is_err(),
-            "a missing page file should fail the whole load, not silently return \
-             a 2-page Vec"
-        );
-        let message = result.unwrap_err();
-        assert!(
-            message.contains('2'),
-            "error should name the failed page number, got: {message}"
-        );
+        match result {
+            Err(super::AppError::PageLoadFailed { page: 2, .. }) => {}
+            other => panic!(
+                "expected AppError::PageLoadFailed {{ page: 2, .. }}, got {other:?} \
+                 (a missing page file should fail the whole load, not silently return \
+                 a 2-page Vec)"
+            ),
+        }
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }
@@ -2286,10 +2349,10 @@ fn export_tiff(
     pages: &[DynamicImage],
     path: &Path,
     compression: export::TiffCompression,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, AppError> {
     let temp = temp_sibling_path(path, "tiff");
-    export::write_tiff(pages, &temp, compression)?;
-    std::fs::rename(&temp, path).map_err(|err| err.to_string())?;
+    export::write_tiff(pages, &temp, compression).map_err(|err| AppError::Export(Arc::new(err)))?;
+    std::fs::rename(&temp, path).map_err(|err| AppError::Io(Arc::new(err)))?;
     Ok(path.to_path_buf())
 }
 
@@ -2303,18 +2366,20 @@ fn export_text(
     dpi: f32,
     language: &str,
     path: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, AppError> {
     let mut text = String::new();
     for (index, image) in pages.iter().enumerate() {
         if index > 0 {
             text.push('\x0c');
         }
-        text.push_str(&ocr::extract_text(image, dpi, language)?);
+        let page_text =
+            ocr::extract_text(image, dpi, language).map_err(|err| AppError::Ocr(Arc::new(err)))?;
+        text.push_str(&page_text);
     }
 
     let temp = temp_sibling_path(path, "text");
-    std::fs::write(&temp, text).map_err(|err| err.to_string())?;
-    std::fs::rename(&temp, path).map_err(|err| err.to_string())?;
+    std::fs::write(&temp, text).map_err(|err| AppError::Io(Arc::new(err)))?;
+    std::fs::rename(&temp, path).map_err(|err| AppError::Io(Arc::new(err)))?;
     Ok(path.to_path_buf())
 }
 

@@ -22,6 +22,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
 use image::{DynamicImage, ImageEncoder};
 
+/// Everything that can go wrong running `unpaper` cleanup. Distinct
+/// variants for what are structurally the same underlying error type
+/// (`WriteInput`/`Spawn` both wrap `std::io::Error`; `Encode`/`Decode`
+/// both wrap `image::ImageError`) are kept separate rather than merged
+/// via `#[from]`, so a caller/log message can tell "couldn't write the
+/// temp file" apart from "couldn't launch unpaper" instead of both
+/// collapsing into one generic `Io` variant.
+#[derive(Debug, thiserror::Error)]
+pub enum UnpaperError {
+    #[error("failed to write temp PNM input file: {0}")]
+    WriteInput(#[source] std::io::Error),
+    #[error("failed to encode image as PNM: {0}")]
+    Encode(#[source] image::ImageError),
+    #[error("failed to run unpaper: {0}")]
+    Spawn(#[source] std::io::Error),
+    #[error("unpaper failed: {stderr}")]
+    ToolFailed { stderr: String },
+    #[error("failed to decode unpaper's output: {0}")]
+    Decode(#[source] image::ImageError),
+}
+
 /// True if `unpaper` is on `$PATH` and runs. Callers should grey out
 /// cleanup UI rather than let a scan attempt fail — mirrors scantpaper's
 /// own availability check (`app_window.py`).
@@ -121,7 +142,7 @@ impl Default for UnpaperOptions {
 /// `document.rs` — unlike crop/rotation/adjustments, unpaper's output can't
 /// be meaningfully re-parametrized as a few numeric fields, so callers
 /// treat this as a one-shot transform (see `Document::apply_unpaper`).
-pub fn clean(image: &DynamicImage, options: &UnpaperOptions) -> Result<DynamicImage, String> {
+pub fn clean(image: &DynamicImage, options: &UnpaperOptions) -> Result<DynamicImage, UnpaperError> {
     let (in_path, out_path) = temp_paths();
     let result = clean_inner(image, options, &in_path, &out_path);
     let _ = std::fs::remove_file(&in_path);
@@ -134,8 +155,8 @@ fn clean_inner(
     options: &UnpaperOptions,
     in_path: &Path,
     out_path: &Path,
-) -> Result<DynamicImage, String> {
-    let mut in_file = std::fs::File::create(in_path).map_err(|err| err.to_string())?;
+) -> Result<DynamicImage, UnpaperError> {
+    let mut in_file = std::fs::File::create(in_path).map_err(UnpaperError::WriteInput)?;
     write_classic_pnm(image, &mut in_file)?;
     drop(in_file);
 
@@ -175,15 +196,13 @@ fn clean_inner(
         .arg(options.black_threshold.to_string());
     command.arg("--overwrite").arg(in_path).arg(out_path);
 
-    let output = command
-        .output()
-        .map_err(|err| format!("failed to run unpaper: {err}"))?;
+    let output = command.output().map_err(UnpaperError::Spawn)?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("unpaper failed: {stderr}"));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(UnpaperError::ToolFailed { stderr });
     }
 
-    image::open(out_path).map_err(|err| err.to_string())
+    image::open(out_path).map_err(UnpaperError::Decode)
 }
 
 /// Writes `image` as a classic binary PGM/PPM (`P5`/`P6`), the only PNM
@@ -194,7 +213,10 @@ fn clean_inner(
 /// newer arbitrary-map `P7`/PAM format instead — `unpaper` doesn't accept
 /// that, so the subtype must be chosen explicitly (same fix as `djvu.rs`'s
 /// `write_classic_pnm`, discovered there first).
-fn write_classic_pnm(image: &DynamicImage, writer: &mut impl std::io::Write) -> Result<(), String> {
+fn write_classic_pnm(
+    image: &DynamicImage,
+    writer: &mut impl std::io::Write,
+) -> Result<(), UnpaperError> {
     let encoder = PnmEncoder::new(writer);
     let result = match image {
         DynamicImage::ImageLuma8(gray) => encoder
@@ -217,7 +239,7 @@ fn write_classic_pnm(image: &DynamicImage, writer: &mut impl std::io::Write) -> 
                 )
         }
     };
-    result.map_err(|err| err.to_string())
+    result.map_err(UnpaperError::Encode)
 }
 
 fn temp_paths() -> (PathBuf, PathBuf) {

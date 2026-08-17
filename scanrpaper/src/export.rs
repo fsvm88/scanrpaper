@@ -16,6 +16,41 @@ use printpdf::{Image, ImageTransform, Mm, PdfDocument, PdfLayerIndex, PdfPageInd
 use tiff::encoder::compression::{Deflate, Lzw, Uncompressed};
 use tiff::encoder::{TiffEncoder, colortype};
 
+/// Everything that can go wrong writing a PDF/image/TIFF export or
+/// encrypting a PDF. Two distinct "decode/encode image" error sources
+/// appear here, not one: `image::ImageError` (our own `image = "0.25"`,
+/// used for encoding pages ourselves) and
+/// `printpdf::image_crate::ImageError` (printpdf's own pinned
+/// `image = "0.24.3"` re-export it uses internally for PDF embedding —
+/// see ADR 0003 for why printpdf pins a different major version) are
+/// genuinely different types, kept as separate variants rather than
+/// papered over.
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("no pages to export")]
+    NoPages,
+    #[error("failed to create output file: {0}")]
+    CreateFile(#[source] std::io::Error),
+    #[error("failed to encode image: {0}")]
+    Encode(#[source] image::ImageError),
+    #[error("failed to decode image for PDF embedding: {0}")]
+    DecodeForPdf(#[source] printpdf::image_crate::ImageError),
+    #[error("failed to embed image in PDF: {0}")]
+    EmbedImage(#[source] printpdf::image_crate::ImageError),
+    #[error("failed to write PDF: {0}")]
+    WritePdf(#[source] printpdf::Error),
+    #[error("failed to run qpdf: {0}")]
+    SpawnQpdf(#[source] std::io::Error),
+    #[error("qpdf failed: {stderr}")]
+    EncryptFailed { stderr: String },
+    #[error("failed to rename temp file into place: {0}")]
+    Rename(#[source] std::io::Error),
+    #[error("failed to create TIFF encoder: {0}")]
+    CreateTiffEncoder(#[source] tiff::TiffError),
+    #[error("failed to write TIFF page: {0}")]
+    WriteTiffPage(#[source] tiff::TiffError),
+}
+
 /// `downsample_dpi`, if lower than `dpi` (the scan's native resolution),
 /// shrinks each page's pixel data to that target resolution before
 /// embedding — trading image quality for file size, same as scantpaper's
@@ -28,11 +63,9 @@ pub fn write_pdf(
     dpi: f32,
     downsample_dpi: Option<f32>,
     path: &Path,
-) -> Result<(), String> {
+) -> Result<(), ExportError> {
     let mut pages = pages.iter();
-    let first = pages
-        .next()
-        .ok_or_else(|| "no pages to export".to_string())?;
+    let first = pages.next().ok_or(ExportError::NoPages)?;
 
     let (first_image, first_dpi) = effective_image_and_dpi(first, dpi, downsample_dpi);
     let (page_w_mm, page_h_mm) = page_size_mm(&first_image, first_dpi);
@@ -51,8 +84,8 @@ pub fn write_pdf(
         place_image(&doc, page_id, layer_id, &image, effective_dpi)?;
     }
 
-    let mut writer = BufWriter::new(File::create(path).map_err(|err| err.to_string())?);
-    doc.save(&mut writer).map_err(|err| err.to_string())
+    let mut writer = BufWriter::new(File::create(path).map_err(ExportError::CreateFile)?);
+    doc.save(&mut writer).map_err(ExportError::WritePdf)
 }
 
 /// Whether the `qpdf` binary was found on `$PATH` — same `--version`-
@@ -79,7 +112,7 @@ pub fn qpdf_available() -> bool {
 /// (protecting a PDF in transit/at rest from casual access, not from a
 /// co-resident adversary who can already read `/proc`), same as
 /// scantpaper's own behavior.
-pub fn encrypt_pdf(input: &Path, output: &Path, password: &str) -> Result<(), String> {
+pub fn encrypt_pdf(input: &Path, output: &Path, password: &str) -> Result<(), ExportError> {
     let result = std::process::Command::new("qpdf")
         .arg("--encrypt")
         .arg(format!("--owner-password={password}"))
@@ -90,12 +123,13 @@ pub fn encrypt_pdf(input: &Path, output: &Path, password: &str) -> Result<(), St
         .arg(input)
         .arg(output)
         .output()
-        .map_err(|err| err.to_string())?;
+        .map_err(ExportError::SpawnQpdf)?;
 
     if result.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&result.stderr).into_owned())
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        Err(ExportError::EncryptFailed { stderr })
     }
 }
 
@@ -133,15 +167,15 @@ fn place_image(
     layer_id: PdfLayerIndex,
     image: &DynamicImage,
     dpi: f32,
-) -> Result<(), String> {
+) -> Result<(), ExportError> {
     let mut png_bytes = Vec::new();
     image
         .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-        .map_err(|err| err.to_string())?;
+        .map_err(ExportError::Encode)?;
 
     let decoder = printpdf::image_crate::codecs::png::PngDecoder::new(Cursor::new(&png_bytes))
-        .map_err(|err| err.to_string())?;
-    let pdf_image = Image::try_from(decoder).map_err(|err| err.to_string())?;
+        .map_err(ExportError::DecodeForPdf)?;
+    let pdf_image = Image::try_from(decoder).map_err(ExportError::EmbedImage)?;
 
     let layer = doc.get_page(page_id).get_layer(layer_id);
     pdf_image.add_to_layer(
@@ -334,9 +368,9 @@ pub fn write_images(
     pages: &[DynamicImage],
     format: ImageExportFormat,
     base_path: &Path,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<PathBuf>, ExportError> {
     if pages.is_empty() {
-        return Err("no pages to export".to_string());
+        return Err(ExportError::NoPages);
     }
 
     let final_paths = page_paths(pages.len(), format, base_path);
@@ -365,12 +399,12 @@ pub fn write_images(
             for written in &temp_paths {
                 let _ = std::fs::remove_file(written);
             }
-            return Err(err.to_string());
+            return Err(ExportError::Encode(err));
         }
     }
 
     for (temp_path, final_path) in temp_paths.iter().zip(&final_paths) {
-        std::fs::rename(temp_path, final_path).map_err(|err| err.to_string())?;
+        std::fs::rename(temp_path, final_path).map_err(ExportError::Rename)?;
     }
     Ok(final_paths)
 }
@@ -412,12 +446,12 @@ pub fn write_tiff(
     pages: &[DynamicImage],
     path: &Path,
     compression: TiffCompression,
-) -> Result<(), String> {
+) -> Result<(), ExportError> {
     if pages.is_empty() {
-        return Err("no pages to export".to_string());
+        return Err(ExportError::NoPages);
     }
-    let mut writer = BufWriter::new(File::create(path).map_err(|err| err.to_string())?);
-    let mut encoder = TiffEncoder::new(&mut writer).map_err(|err| err.to_string())?;
+    let mut writer = BufWriter::new(File::create(path).map_err(ExportError::CreateFile)?);
+    let mut encoder = TiffEncoder::new(&mut writer).map_err(ExportError::CreateTiffEncoder)?;
     for image in pages {
         match image {
             DynamicImage::ImageLuma8(gray) => match compression {
@@ -443,7 +477,7 @@ pub fn write_tiff(
                         gray.as_raw(),
                     ),
             }
-            .map_err(|err| err.to_string())?,
+            .map_err(ExportError::WriteTiffPage)?,
             _ => {
                 let rgb = image.to_rgb8();
                 match compression {
@@ -469,7 +503,7 @@ pub fn write_tiff(
                             rgb.as_raw(),
                         ),
                 }
-                .map_err(|err| err.to_string())?;
+                .map_err(ExportError::WriteTiffPage)?;
             }
         }
     }

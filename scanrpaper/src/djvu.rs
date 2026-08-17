@@ -27,6 +27,43 @@ use image::{DynamicImage, ImageEncoder};
 /// convention for the equivalent millimeter conversion factor.
 const POINTS_PER_INCH: f32 = 72.0;
 
+/// Everything that can go wrong writing a DjVu document or embedding its
+/// text layer. Wraps `export::ExportError`/`ocr::OcrError` transparently
+/// (both stages reuse those modules' own pipelines) rather than
+/// re-stringifying them, so a caller matching on the underlying cause
+/// still can.
+#[derive(Debug, thiserror::Error)]
+pub enum DjvuError {
+    #[error("no pages to export")]
+    NoPages,
+    #[error("failed to write temp PNM input file: {0}")]
+    WriteInput(#[source] std::io::Error),
+    #[error("failed to encode image as PNM: {0}")]
+    Encode(#[source] image::ImageError),
+    #[error("failed to run c44: {0}")]
+    SpawnC44(#[source] std::io::Error),
+    #[error("c44 failed: {stderr}")]
+    C44Failed { stderr: String },
+    #[error("failed to run djvm: {0}")]
+    SpawnDjvm(#[source] std::io::Error),
+    #[error("djvm failed: {stderr}")]
+    DjvmFailed { stderr: String },
+    #[error("failed to run pdftotext: {0}")]
+    SpawnPdftotext(#[source] std::io::Error),
+    #[error("pdftotext failed: {stderr}")]
+    PdftotextFailed { stderr: String },
+    #[error("failed to write temp hidden-text file: {0}")]
+    WriteText(#[source] std::io::Error),
+    #[error("failed to run djvused: {0}")]
+    SpawnDjvused(#[source] std::io::Error),
+    #[error("djvused failed on page {page}: {stderr}")]
+    DjvusedFailed { page: usize, stderr: String },
+    #[error(transparent)]
+    Export(#[from] crate::export::ExportError),
+    #[error(transparent)]
+    Ocr(#[from] crate::ocr::OcrError),
+}
+
 /// True if the djvulibre tools are on `$PATH`. `djvm` stands in for the
 /// whole set — they're installed together as one package everywhere that
 /// matters, same single-binary-check precedent as `unpaper::is_available`.
@@ -43,9 +80,9 @@ pub fn is_available() -> bool {
 /// Compresses each page (always via `c44`'s IW44 encoder — see
 /// `ai-docs/gaps.md` for why `cjb2`'s bitonal encoder isn't used even for
 /// already-thresholded pages) and merges them into one DjVu document.
-pub fn write_djvu(pages: &[DynamicImage], dpi: f32, path: &Path) -> Result<(), String> {
+pub fn write_djvu(pages: &[DynamicImage], dpi: f32, path: &Path) -> Result<(), DjvuError> {
     if pages.is_empty() {
-        return Err("no pages to export".to_string());
+        return Err(DjvuError::NoPages);
     }
 
     let mut page_files = Vec::with_capacity(pages.len());
@@ -70,7 +107,10 @@ pub fn write_djvu(pages: &[DynamicImage], dpi: f32, path: &Path) -> Result<(), S
 /// arbitrary-map `P7`/PAM format instead — `c44` rejects that outright
 /// ("Not a JPEG file: starts with 0x50 0x37"), so the subtype must be
 /// chosen explicitly.
-fn write_classic_pnm(image: &DynamicImage, writer: &mut impl std::io::Write) -> Result<(), String> {
+fn write_classic_pnm(
+    image: &DynamicImage,
+    writer: &mut impl std::io::Write,
+) -> Result<(), DjvuError> {
     let encoder = PnmEncoder::new(writer);
     let result = match image {
         DynamicImage::ImageLuma8(gray) => encoder
@@ -93,13 +133,13 @@ fn write_classic_pnm(image: &DynamicImage, writer: &mut impl std::io::Write) -> 
                 )
         }
     };
-    result.map_err(|err| err.to_string())
+    result.map_err(DjvuError::Encode)
 }
 
-fn compress_page(image: &DynamicImage, dpi: f32) -> Result<PathBuf, String> {
+fn compress_page(image: &DynamicImage, dpi: f32) -> Result<PathBuf, DjvuError> {
     let (pnm_path, djvu_path) = temp_pair("page", "pnm", "djvu");
 
-    let mut file = std::fs::File::create(&pnm_path).map_err(|err| err.to_string())?;
+    let mut file = std::fs::File::create(&pnm_path).map_err(DjvuError::WriteInput)?;
     write_classic_pnm(image, &mut file)?;
     drop(file);
 
@@ -109,29 +149,25 @@ fn compress_page(image: &DynamicImage, dpi: f32) -> Result<PathBuf, String> {
         .arg(&pnm_path)
         .arg(&djvu_path)
         .output()
-        .map_err(|err| format!("failed to run c44: {err}"))?;
+        .map_err(DjvuError::SpawnC44)?;
     let _ = std::fs::remove_file(&pnm_path);
     if !output.status.success() {
-        return Err(format!(
-            "c44 failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(DjvuError::C44Failed { stderr });
     }
     Ok(djvu_path)
 }
 
-fn merge_pages(page_files: &[PathBuf], path: &Path) -> Result<(), String> {
+fn merge_pages(page_files: &[PathBuf], path: &Path) -> Result<(), DjvuError> {
     let output = Command::new("djvm")
         .arg("-c")
         .arg(path)
         .args(page_files)
         .output()
-        .map_err(|err| format!("failed to run djvm: {err}"))?;
+        .map_err(DjvuError::SpawnDjvm)?;
     if !output.status.success() {
-        return Err(format!(
-            "djvm failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(DjvuError::DjvmFailed { stderr });
     }
     Ok(())
 }
@@ -145,7 +181,7 @@ pub fn add_text_layer(
     pages: &[DynamicImage],
     dpi: f32,
     language: &str,
-) -> Result<(), String> {
+) -> Result<(), DjvuError> {
     let (image_pdf, ocr_pdf) = temp_pair("djvu-ocr", "pdf", "ocr.pdf");
     let result = add_text_layer_inner(djvu_path, pages, dpi, language, &image_pdf, &ocr_pdf);
     let _ = std::fs::remove_file(&image_pdf);
@@ -160,7 +196,7 @@ fn add_text_layer_inner(
     language: &str,
     image_pdf: &Path,
     ocr_pdf: &Path,
-) -> Result<(), String> {
+) -> Result<(), DjvuError> {
     crate::export::write_pdf(pages, dpi, None, image_pdf)?;
     crate::ocr::add_text_layer(image_pdf, ocr_pdf, language)?;
 
@@ -169,12 +205,10 @@ fn add_text_layer_inner(
         .arg(ocr_pdf)
         .arg("-")
         .output()
-        .map_err(|err| format!("failed to run pdftotext: {err}"))?;
+        .map_err(DjvuError::SpawnPdftotext)?;
     if !output.status.success() {
-        return Err(format!(
-            "pdftotext failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(DjvuError::PdftotextFailed { stderr });
     }
     let bbox_xml = String::from_utf8_lossy(&output.stdout);
     let text_pages = parse_bbox_pages(&bbox_xml);
@@ -191,7 +225,7 @@ fn add_text_layer_inner(
             "scanrpaper-djvu-txt-{}-{unique}-{index}.djvused",
             std::process::id(),
         ));
-        std::fs::write(&txt_path, sexp).map_err(|err| err.to_string())?;
+        std::fs::write(&txt_path, sexp).map_err(DjvuError::WriteText)?;
 
         let page_number = index + 1;
         let script = format!("select {page_number}; set-txt {}", txt_path.display());
@@ -202,12 +236,13 @@ fn add_text_layer_inner(
             .arg("-s")
             .output();
         let _ = std::fs::remove_file(&txt_path);
-        let output = output.map_err(|err| format!("failed to run djvused: {err}"))?;
+        let output = output.map_err(DjvuError::SpawnDjvused)?;
         if !output.status.success() {
-            return Err(format!(
-                "djvused failed on page {page_number}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            return Err(DjvuError::DjvusedFailed {
+                page: page_number,
+                stderr,
+            });
         }
     }
     Ok(())
