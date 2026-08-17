@@ -174,6 +174,25 @@ impl SaneContext {
                     warnings.push(w);
                 }
             }
+            // Some backends treat page-width/page-height as the
+            // authoritative page-size options rather than deriving it from
+            // tl-x/br-x — mirrors scantpaper's own `_set_paper`
+            // (`dialog/scan.py`), which sets these unconditionally when
+            // present. Only attempted when active+mm-unit+range-
+            // constrained (`range_mm`'s own checks), so a device that
+            // exposes these as read-only/auto-computed info fields is left
+            // alone rather than risking a hard error on an unsettable
+            // option.
+            for (name, value) in [
+                ("page-width", geometry.left_mm + geometry.width_mm),
+                ("page-height", geometry.top_mm + geometry.height_mm),
+            ] {
+                if range_mm(&mut device, name).is_some()
+                    && let Some(w) = set_fixed_option(&mut device, name, value)?
+                {
+                    warnings.push(w);
+                }
+            }
         }
 
         let mut reader = device.scan_blocking();
@@ -320,18 +339,23 @@ fn option_numeric_values<S: WithSane>(
 
 /// Reads a device's scannable-area bounds from its `tl-x`/`tl-y`/`br-x`/
 /// `br-y` options, mirroring scantpaper's `scanner/options.py`'s
-/// `parse_geometry` (the no-`page-height`/`page-width` branch — scanrpaper
-/// doesn't read those redundant convenience options, just the four
-/// primitives every geometry-capable backend has). Returns `None` if any of
-/// the four options is missing, inactive, not a `RangeInt`/`RangeFixed`
-/// constraint, or not in millimeters — a device using e.g. pixel-unit
-/// geometry simply doesn't get the paper-size selector, rather than this
-/// guessing a DPI-based conversion that could be wrong.
+/// `parse_geometry`. `tl-x`/`tl-y`/`br-x`/`br-y` are required — a device
+/// missing any of them, or exposing them outside mm units, simply doesn't
+/// get the paper-size selector, rather than this guessing a DPI-based
+/// conversion that could be wrong (same as scantpaper's own
+/// `supports_paper`, which has the identical precondition). When the
+/// device *also* exposes `page-width`/`page-height` (mm, active), their
+/// max is preferred over the `br-x`/`br-y`-range-derived one — mirroring
+/// `parse_geometry`'s own preference for those, and covering the case
+/// where a backend reports a tighter/more-authoritative page limit there
+/// than in its raw `br-x`/`br-y` range.
 fn geometry_bounds_mm<S: WithSane>(device: &mut DeviceHandle<S>) -> Option<GeometryBoundsMm> {
     let (min_tl_x, _) = range_mm(device, "tl-x")?;
     let (min_tl_y, _) = range_mm(device, "tl-y")?;
     let (_, max_br_x) = range_mm(device, "br-x")?;
     let (_, max_br_y) = range_mm(device, "br-y")?;
+    let max_br_x = range_mm(device, "page-width").map_or(max_br_x, |(_, max)| max);
+    let max_br_y = range_mm(device, "page-height").map_or(max_br_y, |(_, max)| max);
     Some(GeometryBoundsMm {
         min_tl_x,
         min_tl_y,
