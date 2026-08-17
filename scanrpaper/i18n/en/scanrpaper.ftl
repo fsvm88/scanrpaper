@@ -59,3 +59,4 @@ missing-dependencies = Missing optional tools: { $tools } — related features a
 save-profile = Save Profile
 delete-profile = Delete Profile
 profile-name-placeholder = Profile name
+no-page-selected = No page selected. Scan a page or select one from the list.

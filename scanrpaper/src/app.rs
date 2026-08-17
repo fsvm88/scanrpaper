@@ -453,11 +453,12 @@ impl cosmic::Application for AppModel {
         let status_row =
             widget::row::with_capacity(1).push(widget::text::body(self.status.clone()));
 
-        let mut thumbnail_strip =
-            widget::row::with_capacity(self.thumbnails.len()).spacing(space_s);
+        // --- Left sidebar: session-level scan controls + page thumbnails ---
+        let mut thumbnail_list =
+            widget::column::with_capacity(self.thumbnails.len()).spacing(space_s);
         for (index, handle) in self.thumbnails.iter().enumerate() {
             let is_selected = self.selected_page == Some(index);
-            thumbnail_strip = thumbnail_strip.push(
+            thumbnail_list = thumbnail_list.push(
                 widget::button::custom(
                     widget::image(handle.clone())
                         .width(Length::Fixed(THUMBNAIL_SIZE as f32))
@@ -472,22 +473,29 @@ impl cosmic::Application for AppModel {
             );
         }
 
-        let mut content = widget::column::with_capacity(8).spacing(space_s);
+        let mut left_sidebar = widget::column::with_capacity(6).spacing(space_s);
 
         if !self.missing_dependencies.is_empty() {
-            content = content.push(widget::text::body(fl!(
+            left_sidebar = left_sidebar.push(widget::text::body(fl!(
                 "missing-dependencies",
                 tools = self.missing_dependencies.join(", ")
             )));
         }
 
-        content = content
+        left_sidebar = left_sidebar
             .push(device_row)
             .push(profile_row)
             .push(scan_row)
             .push(session_row)
             .push(status_row)
-            .push(thumbnail_strip);
+            .push(widget::scrollable(thumbnail_list).height(Length::Fill));
+
+        let left_sidebar = widget::container(left_sidebar)
+            .width(Length::Fixed(220.0))
+            .height(Length::Fill);
+
+        // --- Center: current page preview ---
+        let mut center = widget::column::with_capacity(3).spacing(space_s);
 
         if let Some(handle) = &self.preview {
             let page_count = self.document.pages().len();
@@ -512,7 +520,7 @@ impl cosmic::Application for AppModel {
                 .push(widget::button::destructive(fl!("delete-page")).on_press(Message::DeletePage))
                 .spacing(space_s);
 
-            content = content.push(page_controls);
+            center = center.push(page_controls);
 
             let page = &self.document.pages()[index];
             let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
@@ -522,13 +530,36 @@ impl cosmic::Application for AppModel {
                 width: base_w,
                 height: base_h,
             });
-            content = content.push(crop_overlay(handle, base_w, base_h, crop));
-            content = content
+            center = center.push(crop_overlay(handle, base_w, base_h, crop));
+        } else {
+            center = center.push(widget::text::body(fl!("no-page-selected")));
+        }
+
+        let center = widget::container(widget::scrollable(center).height(Length::Fill))
+            .width(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Top);
+
+        // --- Right sidebar: per-page tools (crop/adjustments/unpaper/OCR) ---
+        let mut right_sidebar = widget::column::with_capacity(4).spacing(space_s);
+
+        if let Some(_handle) = &self.preview {
+            let index = self.selected_page.unwrap_or(0);
+            let page = &self.document.pages()[index];
+            let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
+            let crop = page.crop.unwrap_or(CropRect {
+                x: 0,
+                y: 0,
+                width: base_w,
+                height: base_h,
+            });
+
+            right_sidebar = right_sidebar
                 .push(crop_controls_row(space_s, base_w, base_h, crop))
                 .push(adjustments_panel(space_s, page.adjustments));
 
             if self.unpaper_available {
-                content = content.push(unpaper_panel(
+                right_sidebar = right_sidebar.push(unpaper_panel(
                     space_s,
                     self.show_unpaper_panel,
                     self.busy,
@@ -537,12 +568,17 @@ impl cosmic::Application for AppModel {
             }
         }
 
-        widget::container(content.height(Length::Fill))
-            .width(900)
-            .apply(widget::container)
-            .width(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
+        let right_sidebar =
+            widget::container(widget::scrollable(right_sidebar).height(Length::Fill))
+                .width(Length::Fixed(320.0))
+                .height(Length::Fill);
+
+        widget::row::with_capacity(3)
+            .push(left_sidebar)
+            .push(center)
+            .push(right_sidebar)
+            .spacing(space_s)
+            .height(Length::Fill)
             .into()
     }
 
