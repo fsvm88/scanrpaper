@@ -35,8 +35,25 @@ impl SaneContext {
         })
     }
 
+    /// Locks `self.sane`, recovering from poisoning instead of propagating
+    /// it. A panic while the lock is held (e.g. an unforeseen FFI edge
+    /// case — this codebase has hit one for real before, see
+    /// `find_option`'s `SANE_TYPE_GROUP` guard) would otherwise poison the
+    /// mutex permanently: since `SaneContext` lives for the whole process
+    /// (ADR 0004), that would turn one bad scan into every future scan
+    /// failing for the rest of the session. There's no partial-mutation
+    /// invariant on the `Sane` handle itself that a panicked-mid-call
+    /// state could violate in a way we need to protect against — the
+    /// worst case is the *next* call errors out normally (surfaced as a
+    /// `Result::Err` the UI already handles), not a second panic.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Sane<NoAuth>> {
+        self.sane
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn list_devices(&self) -> Result<Vec<DeviceInfo>, String> {
-        let sane = self.sane.lock().unwrap();
+        let sane = self.lock();
         // local_only=false: our Brother scanner is eSCL-over-WiFi only, so a
         // local-only search would silently never find it (or any other
         // network scanner).
@@ -52,7 +69,7 @@ impl SaneContext {
     }
 
     pub fn describe_options(&self, device_name: &str) -> Result<ScanCapabilities, String> {
-        let sane = self.sane.lock().unwrap();
+        let sane = self.lock();
         let sane_device_name = to_sane_string(device_name)?;
         let mut device = sane.connect(&sane_device_name).map_err(|e| e.to_string())?;
 
@@ -79,7 +96,7 @@ impl SaneContext {
     ) -> Result<ScanOutcome, String> {
         const CHUNK_SIZE: usize = 64 * 1024;
 
-        let sane = self.sane.lock().unwrap();
+        let sane = self.lock();
         let device_name = to_sane_string(&request.device_name)?;
         let mut device = sane.connect(&device_name).map_err(|e| e.to_string())?;
 
@@ -377,7 +394,12 @@ fn set_numeric_option<S: WithSane>(
         .ok_or_else(|| format!("`{name}` option disappeared"))?;
     let sane_value = match value_type {
         libsane::ValueType::Fixed => Value::Fixed(Fixed::new(value as f64)),
-        _ => Value::Int(value),
+        libsane::ValueType::Int => Value::Int(value),
+        other => {
+            return Err(format!(
+                "`{name}` has unexpected value type {other:?}, not Int/Fixed"
+            ));
+        }
     };
     let (info, actual) = opt
         .set(sane_value)
@@ -403,7 +425,12 @@ fn set_fixed_option<S: WithSane>(
         .ok_or_else(|| format!("`{name}` option disappeared"))?;
     let sane_value = match value_type {
         libsane::ValueType::Fixed => Value::Fixed(Fixed::new(value)),
-        _ => Value::Int(value.round() as i32),
+        libsane::ValueType::Int => Value::Int(value.round() as i32),
+        other => {
+            return Err(format!(
+                "`{name}` has unexpected value type {other:?}, not Int/Fixed"
+            ));
+        }
     };
     let (info, actual) = opt
         .set(sane_value)

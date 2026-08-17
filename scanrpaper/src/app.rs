@@ -72,6 +72,16 @@ const PAPER_FORMATS: &[PaperFormat] = &[
 /// range.
 const PAPER_TOLERANCE_MM: f64 = 1.0;
 
+/// Fallback scan resolution when no device/resolution is selected yet, and
+/// the preferred entry in `capabilities.resolutions` when picking a
+/// default on device connect — matches scantpaper's own default.
+const DEFAULT_DPI: i32 = 300;
+
+/// Fallback OCR language (ISO 639-2, tesseract's own code) when no
+/// language is selected yet, and the preferred entry in `ocr_languages`
+/// when picking a default on startup.
+const DEFAULT_OCR_LANGUAGE: &str = "eng";
+
 /// The `PAPER_FORMATS` entries that fit within `bounds` — matching
 /// scantpaper's `scanner/options.py`'s `supports_paper` (the
 /// no-`page-height`/`page-width` branch — see `sane::geometry_bounds_mm`'s
@@ -122,6 +132,51 @@ fn paper_format_label(format: &PaperFormat) -> String {
         "paper-us-legal" => fl!("paper-us-legal"),
         other => other.to_string(),
     }
+}
+
+/// Canonical ordering for the TIFF-compression dropdown — both the display
+/// labels and the index<->`TiffCompression` mapping are derived from this
+/// single array (`.position()`/`.get()`), rather than two hand-written,
+/// independently-maintained `match`es that could silently drift apart.
+const TIFF_COMPRESSIONS: [export::TiffCompression; 3] = [
+    export::TiffCompression::None,
+    export::TiffCompression::Lzw,
+    export::TiffCompression::Deflate,
+];
+
+/// `fl!()` requires a string literal, not a variable, so this maps each
+/// `TiffCompression` variant to its literal `fl!()` call by hand — same
+/// constraint as `paper_format_label`.
+fn tiff_compression_label(compression: export::TiffCompression) -> String {
+    match compression {
+        export::TiffCompression::None => fl!("tiff-compression-none"),
+        export::TiffCompression::Lzw => fl!("tiff-compression-lzw"),
+        export::TiffCompression::Deflate => fl!("tiff-compression-deflate"),
+    }
+}
+
+/// Loads every page's fully-processed image (rotation/crop/adjustments
+/// applied) from `document`, for export. Unlike thumbnail refreshing (a
+/// soft, purely visual degradation if one thumbnail can't be built), a
+/// failed page here must not be silently skipped: every export format
+/// (PDF/DjVu/images/TIFF/text) would otherwise produce a document that's
+/// silently missing that page, with no indication anything went wrong —
+/// the exact "lost a scan" failure mode this project treats as
+/// unacceptable (see `CLAUDE.md`). Fails the whole export instead, naming
+/// the page that couldn't be loaded. A free function (not an `AppModel`
+/// method) so it's unit-testable without constructing a full `AppModel`.
+fn load_all_pages(document: &Document) -> Result<Vec<DynamicImage>, String> {
+    (0..document.pages().len())
+        .map(|index| {
+            document.load_page_image(index).map_err(|err| {
+                fl!(
+                    "page-load-failed",
+                    page = (index + 1).to_string(),
+                    message = err.to_string()
+                )
+            })
+        })
+        .collect()
 }
 
 /// The application model stores app-specific state used to describe its interface and
@@ -453,13 +508,15 @@ impl cosmic::Application for AppModel {
         }
         if app.ocr_available {
             app.ocr_languages = ocr::list_languages().unwrap_or_default();
-            app.selected_ocr_language = app.ocr_languages.iter().position(|lang| lang == "eng").or(
-                if app.ocr_languages.is_empty() {
+            app.selected_ocr_language = app
+                .ocr_languages
+                .iter()
+                .position(|lang| lang == DEFAULT_OCR_LANGUAGE)
+                .or(if app.ocr_languages.is_empty() {
                     None
                 } else {
                     Some(0)
-                },
-            );
+                });
         }
 
         // Create a startup command that sets the window title.
@@ -618,11 +675,10 @@ impl cosmic::Application for AppModel {
             )
             .spacing(space_s);
 
-        let tiff_compression_labels = vec![
-            fl!("tiff-compression-none"),
-            fl!("tiff-compression-lzw"),
-            fl!("tiff-compression-deflate"),
-        ];
+        let tiff_compression_labels: Vec<String> = TIFF_COMPRESSIONS
+            .iter()
+            .map(|compression| tiff_compression_label(*compression))
+            .collect();
 
         let filename_preview = self.default_file_name("pdf");
         let filename_template_column = widget::column::with_capacity(3)
@@ -751,17 +807,13 @@ impl cosmic::Application for AppModel {
             ))
             .push(widget::dropdown(
                 tiff_compression_labels,
-                Some(match self.tiff_compression {
-                    export::TiffCompression::None => 0,
-                    export::TiffCompression::Lzw => 1,
-                    export::TiffCompression::Deflate => 2,
-                }),
+                TIFF_COMPRESSIONS
+                    .iter()
+                    .position(|compression| *compression == self.tiff_compression),
                 |index| {
-                    Message::SetTiffCompression(match index {
-                        1 => export::TiffCompression::Lzw,
-                        2 => export::TiffCompression::Deflate,
-                        _ => export::TiffCompression::None,
-                    })
+                    Message::SetTiffCompression(
+                        TIFF_COMPRESSIONS.get(index).copied().unwrap_or_default(),
+                    )
                 },
             ));
 
@@ -894,15 +946,22 @@ impl cosmic::Application for AppModel {
 
             center = center.push(zoom_row);
 
-            let page = &self.document.pages()[index];
-            let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
-            let crop = page.crop.unwrap_or(CropRect {
-                x: 0,
-                y: 0,
-                width: base_w,
-                height: base_h,
-            });
-            center = center.push(crop_overlay(handle, base_w, base_h, crop, scale));
+            // `.get(index)` rather than `[index]`: `self.preview`/
+            // `selected_page` are normally kept in sync with
+            // `document.pages()` by every mutating message handler (see
+            // `refresh_preview`), but `view()` runs every frame — a
+            // future handler that forgets that pairing should degrade to
+            // skipping the overlay, not panic and take down the whole GUI.
+            if let Some(page) = self.document.pages().get(index) {
+                let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
+                let crop = page.crop.unwrap_or(CropRect {
+                    x: 0,
+                    y: 0,
+                    width: base_w,
+                    height: base_h,
+                });
+                center = center.push(crop_overlay(handle, base_w, base_h, crop, scale));
+            }
         } else {
             center = center.push(widget::text::body(fl!("no-page-selected")));
         }
@@ -922,26 +981,28 @@ impl cosmic::Application for AppModel {
         // --- Right sidebar (continued): per-page tools (crop/adjustments/unpaper) ---
         if let Some(_handle) = &self.preview {
             let index = self.selected_page.unwrap_or(0);
-            let page = &self.document.pages()[index];
-            let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
-            let crop = page.crop.unwrap_or(CropRect {
-                x: 0,
-                y: 0,
-                width: base_w,
-                height: base_h,
-            });
+            // See the matching `.get(index)` above for why this isn't `[index]`.
+            if let Some(page) = self.document.pages().get(index) {
+                let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
+                let crop = page.crop.unwrap_or(CropRect {
+                    x: 0,
+                    y: 0,
+                    width: base_w,
+                    height: base_h,
+                });
 
-            right_sidebar = right_sidebar
-                .push(crop_controls_row(space_s, base_w, base_h, crop))
-                .push(adjustments_panel(space_s, page.adjustments));
+                right_sidebar = right_sidebar
+                    .push(crop_controls_row(space_s, base_w, base_h, crop))
+                    .push(adjustments_panel(space_s, page.adjustments));
 
-            if self.unpaper_available {
-                right_sidebar = right_sidebar.push(unpaper_panel(
-                    space_s,
-                    self.show_unpaper_panel,
-                    self.busy,
-                    self.unpaper_options,
-                ));
+                if self.unpaper_available {
+                    right_sidebar = right_sidebar.push(unpaper_panel(
+                        space_s,
+                        self.show_unpaper_panel,
+                        self.busy,
+                        self.unpaper_options,
+                    ));
+                }
             }
         }
 
@@ -1066,7 +1127,7 @@ impl cosmic::Application for AppModel {
                             self.selected_resolution = capabilities
                                 .resolutions
                                 .iter()
-                                .position(|dpi| *dpi == 300)
+                                .position(|dpi| *dpi == DEFAULT_DPI)
                                 .or(Some(0));
                         }
                         if self.selected_mode.is_none() && !capabilities.modes.is_empty() {
@@ -1389,14 +1450,19 @@ impl cosmic::Application for AppModel {
                     self.status = fl!("status-idle");
                     return Task::none();
                 };
-                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
-                    .filter_map(|index| self.document.load_page_image(index).ok())
-                    .collect();
+                let pages = match self.load_all_pages() {
+                    Ok(pages) => pages,
+                    Err(message) => {
+                        self.busy = false;
+                        self.status = fl!("status-error", message = message);
+                        return Task::none();
+                    }
+                };
                 let dpi = self
                     .selected_resolution
                     .and_then(|index| self.capabilities.resolutions.get(index))
                     .copied()
-                    .unwrap_or(300) as f32;
+                    .unwrap_or(DEFAULT_DPI) as f32;
                 let ocr_language = (self.ocr_available && self.ocr_enabled)
                     .then(|| {
                         self.selected_ocr_language
@@ -1538,14 +1604,19 @@ impl cosmic::Application for AppModel {
                     self.status = fl!("status-idle");
                     return Task::none();
                 };
-                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
-                    .filter_map(|index| self.document.load_page_image(index).ok())
-                    .collect();
+                let pages = match self.load_all_pages() {
+                    Ok(pages) => pages,
+                    Err(message) => {
+                        self.busy = false;
+                        self.status = fl!("status-error", message = message);
+                        return Task::none();
+                    }
+                };
                 let dpi = self
                     .selected_resolution
                     .and_then(|index| self.capabilities.resolutions.get(index))
                     .copied()
-                    .unwrap_or(300) as f32;
+                    .unwrap_or(DEFAULT_DPI) as f32;
                 let ocr_language = (self.ocr_available && self.ocr_enabled)
                     .then(|| {
                         self.selected_ocr_language
@@ -1602,9 +1673,14 @@ impl cosmic::Application for AppModel {
                     self.status = fl!("status-idle");
                     return Task::none();
                 };
-                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
-                    .filter_map(|index| self.document.load_page_image(index).ok())
-                    .collect();
+                let pages = match self.load_all_pages() {
+                    Ok(pages) => pages,
+                    Err(message) => {
+                        self.busy = false;
+                        self.status = fl!("status-error", message = message);
+                        return Task::none();
+                    }
+                };
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         export::write_images(&pages, format, &path)
@@ -1656,9 +1732,14 @@ impl cosmic::Application for AppModel {
                     self.status = fl!("status-idle");
                     return Task::none();
                 };
-                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
-                    .filter_map(|index| self.document.load_page_image(index).ok())
-                    .collect();
+                let pages = match self.load_all_pages() {
+                    Ok(pages) => pages,
+                    Err(message) => {
+                        self.busy = false;
+                        self.status = fl!("status-error", message = message);
+                        return Task::none();
+                    }
+                };
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
                         export_tiff(&pages, &path, compression)
@@ -1704,18 +1785,23 @@ impl cosmic::Application for AppModel {
                     self.status = fl!("status-idle");
                     return Task::none();
                 };
-                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
-                    .filter_map(|index| self.document.load_page_image(index).ok())
-                    .collect();
+                let pages = match self.load_all_pages() {
+                    Ok(pages) => pages,
+                    Err(message) => {
+                        self.busy = false;
+                        self.status = fl!("status-error", message = message);
+                        return Task::none();
+                    }
+                };
                 let dpi = self
                     .selected_resolution
                     .and_then(|index| self.capabilities.resolutions.get(index))
                     .copied()
-                    .unwrap_or(300) as f32;
+                    .unwrap_or(DEFAULT_DPI) as f32;
                 let language = self
                     .selected_ocr_language
                     .and_then(|index| self.ocr_languages.get(index).cloned())
-                    .unwrap_or_else(|| "eng".to_string());
+                    .unwrap_or_else(|| DEFAULT_OCR_LANGUAGE.to_string());
 
                 return cosmic::task::future(async move {
                     let result = tokio::task::spawn_blocking(move || {
@@ -1847,6 +1933,14 @@ impl AppModel {
         }
     }
 
+    /// Loads every page's fully-processed image, for export. See
+    /// `load_all_pages` (the free function this wraps) for why a failed
+    /// page fails the whole export rather than being silently dropped,
+    /// and for its unit tests.
+    fn load_all_pages(&self) -> Result<Vec<DynamicImage>, String> {
+        load_all_pages(&self.document)
+    }
+
     fn refresh_thumbnails(&mut self) {
         self.thumbnails = (0..self.document.pages().len())
             .filter_map(|index| self.document.load_page_image(index).ok())
@@ -1953,6 +2047,69 @@ fn expand_filename_template(template: &str, now: chrono::DateTime<chrono::Local>
         return template.to_string();
     }
     now.format(template).to_string()
+}
+
+#[cfg(test)]
+mod load_all_pages_probe {
+    use super::{Document, load_all_pages};
+
+    fn temp_base_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-load-all-pages-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    fn fixture_image() -> image::DynamicImage {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        image::open(fixture).expect("open fixture")
+    }
+
+    #[test]
+    fn loads_every_page_in_order_on_the_happy_path() {
+        let base_dir = temp_base_dir("happy");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("create document");
+        document.add_page(&fixture_image()).expect("add page 1");
+        document.add_page(&fixture_image()).expect("add page 2");
+
+        let pages = load_all_pages(&document).expect("both pages should load");
+        assert_eq!(pages.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn a_missing_page_file_fails_the_whole_load_instead_of_silently_dropping_it() {
+        // Regression test: `load_all_pages` used to be a `filter_map(...ok())`
+        // that silently produced a shorter `Vec` when one page failed to
+        // load, so every export (PDF/DjVu/images/TIFF/text) would silently
+        // ship a document missing that page. Simulates a corrupted/missing
+        // page file (e.g. disk issue between scan and export) by deleting
+        // page 2's PNG straight off disk, bypassing `Document`'s own API.
+        let base_dir = temp_base_dir("missing-file");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("create document");
+        document.add_page(&fixture_image()).expect("add page 1");
+        document.add_page(&fixture_image()).expect("add page 2");
+        document.add_page(&fixture_image()).expect("add page 3");
+        std::fs::remove_file(document.session_dir().join("0002.png"))
+            .expect("delete page 2's file to simulate corruption");
+
+        let result = load_all_pages(&document);
+        assert!(
+            result.is_err(),
+            "a missing page file should fail the whole load, not silently return \
+             a 2-page Vec"
+        );
+        let message = result.unwrap_err();
+        assert!(
+            message.contains('2'),
+            "error should name the failed page number, got: {message}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
 }
 
 #[cfg(test)]

@@ -21,6 +21,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
 use image::{DynamicImage, ImageEncoder};
 
+/// PDF/PostScript points per inch — the unit `pdftotext -bbox` reports
+/// word-box coordinates in, converted to pixels via `dpi` in
+/// `TextPage::to_djvu_sexp`. Matches `export.rs`'s `MM_PER_INCH` naming
+/// convention for the equivalent millimeter conversion factor.
+const POINTS_PER_INCH: f32 = 72.0;
+
 /// True if the djvulibre tools are on `$PATH`. `djvm` stands in for the
 /// whole set — they're installed together as one package everywhere that
 /// matters, same single-binary-check precedent as `unpaper::is_available`.
@@ -231,7 +237,7 @@ impl TextPage {
     /// structure; DjVu text search/selection works off the word-level
     /// tree regardless of the zones above it.
     fn to_djvu_sexp(&self, dpi: f32) -> String {
-        let scale = dpi / 72.0;
+        let scale = dpi / POINTS_PER_INCH;
         let width_px = (self.width_pt * scale).round() as i32;
         let height_px = (self.height_pt * scale).round() as i32;
 
