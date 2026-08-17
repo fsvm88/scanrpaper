@@ -6,7 +6,7 @@ use crate::document::{Adjustments, CropRect, Document};
 use crate::fl;
 use crate::ocr;
 use crate::sane::{DeviceInfo, SaneContext, ScanCapabilities, ScanOutcome, ScanRequest};
-use crate::unpaper::{self, UnpaperOptions};
+use crate::unpaper::{self, Edges, UnpaperOptions};
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
@@ -139,9 +139,7 @@ pub enum Message {
     ClearCrop,
     SetAdjustments(Adjustments),
     ToggleUnpaperPanel,
-    SetUnpaperDeskew(bool),
-    SetUnpaperBlackfilter(bool),
-    SetUnpaperNoisefilter(bool),
+    SetUnpaperOptions(UnpaperOptions),
     RunUnpaper,
     UnpaperFinished(Result<DynamicImage, String>),
     SetOcrEnabled(bool),
@@ -911,16 +909,8 @@ impl cosmic::Application for AppModel {
                 self.show_unpaper_panel = !self.show_unpaper_panel;
             }
 
-            Message::SetUnpaperDeskew(value) => {
-                self.unpaper_options.deskew = value;
-            }
-
-            Message::SetUnpaperBlackfilter(value) => {
-                self.unpaper_options.blackfilter = value;
-            }
-
-            Message::SetUnpaperNoisefilter(value) => {
-                self.unpaper_options.noisefilter = value;
+            Message::SetUnpaperOptions(options) => {
+                self.unpaper_options = options;
             }
 
             Message::RunUnpaper => {
@@ -1542,8 +1532,50 @@ fn adjustments_panel(space_s: u16, adjustments: Adjustments) -> Element<'static,
         .into()
 }
 
+/// A row of four "left/top/right/bottom" edge checkboxes, used for both
+/// deskew-scan-direction and border-align — each toggle sends the whole
+/// updated `Edges` through `on_change`.
+fn edges_row<'a>(
+    space_s: u16,
+    edges: Edges,
+    on_change: impl Fn(Edges) -> Message + Clone + 'static,
+) -> Element<'a, Message> {
+    let with_left = {
+        let on_change = on_change.clone();
+        widget::checkbox(edges.left)
+            .label(fl!("edge-left"))
+            .on_toggle(move |left| on_change(Edges { left, ..edges }))
+    };
+    let with_top = {
+        let on_change = on_change.clone();
+        widget::checkbox(edges.top)
+            .label(fl!("edge-top"))
+            .on_toggle(move |top| on_change(Edges { top, ..edges }))
+    };
+    let with_right = {
+        let on_change = on_change.clone();
+        widget::checkbox(edges.right)
+            .label(fl!("edge-right"))
+            .on_toggle(move |right| on_change(Edges { right, ..edges }))
+    };
+    let with_bottom = widget::checkbox(edges.bottom)
+        .label(fl!("edge-bottom"))
+        .on_toggle(move |bottom| on_change(Edges { bottom, ..edges }));
+
+    widget::row::with_capacity(4)
+        .push(with_left)
+        .push(with_top)
+        .push(with_right)
+        .push(with_bottom)
+        .spacing(space_s)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 /// The "Clean up" (unpaper) panel: a toggle button and, when expanded, the
-/// v1 filter checkboxes plus an Apply button.
+/// full deskew/border/filter/threshold option set (`man unpaper`) plus an
+/// Apply button. Every control sends the whole updated `UnpaperOptions`,
+/// matching `Message::SetUnpaperOptions`.
 fn unpaper_panel(
     space_s: u16,
     expanded: bool,
@@ -1557,29 +1589,179 @@ fn unpaper_panel(
         .spacing(space_s);
 
     if expanded {
-        let checkboxes = widget::row::with_capacity(4)
+        let filters_row = widget::row::with_capacity(4)
             .push(
                 widget::checkbox(options.deskew)
                     .label(fl!("unpaper-deskew"))
-                    .on_toggle(Message::SetUnpaperDeskew),
+                    .on_toggle(move |deskew| {
+                        Message::SetUnpaperOptions(UnpaperOptions { deskew, ..options })
+                    }),
             )
             .push(
                 widget::checkbox(options.blackfilter)
                     .label(fl!("unpaper-blackfilter"))
-                    .on_toggle(Message::SetUnpaperBlackfilter),
+                    .on_toggle(move |blackfilter| {
+                        Message::SetUnpaperOptions(UnpaperOptions {
+                            blackfilter,
+                            ..options
+                        })
+                    }),
+            )
+            .push(
+                widget::checkbox(options.grayfilter)
+                    .label(fl!("unpaper-grayfilter"))
+                    .on_toggle(move |grayfilter| {
+                        Message::SetUnpaperOptions(UnpaperOptions {
+                            grayfilter,
+                            ..options
+                        })
+                    }),
             )
             .push(
                 widget::checkbox(options.noisefilter)
                     .label(fl!("unpaper-noisefilter"))
-                    .on_toggle(Message::SetUnpaperNoisefilter),
+                    .on_toggle(move |noisefilter| {
+                        Message::SetUnpaperOptions(UnpaperOptions {
+                            noisefilter,
+                            ..options
+                        })
+                    }),
             )
+            .push(
+                widget::checkbox(options.blurfilter)
+                    .label(fl!("unpaper-blurfilter"))
+                    .on_toggle(move |blurfilter| {
+                        Message::SetUnpaperOptions(UnpaperOptions {
+                            blurfilter,
+                            ..options
+                        })
+                    }),
+            )
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
+        let deskew_direction_row = widget::row::with_capacity(2)
+            .push(widget::text::body(fl!("unpaper-deskew-direction")))
+            .push(edges_row(
+                space_s,
+                options.deskew_scan_direction,
+                move |deskew_scan_direction| {
+                    Message::SetUnpaperOptions(UnpaperOptions {
+                        deskew_scan_direction,
+                        ..options
+                    })
+                },
+            ))
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
+        let border_row = widget::row::with_capacity(2)
+            .push(
+                widget::checkbox(options.border_scan)
+                    .label(fl!("unpaper-border-scan"))
+                    .on_toggle(move |border_scan| {
+                        Message::SetUnpaperOptions(UnpaperOptions {
+                            border_scan,
+                            ..options
+                        })
+                    }),
+            )
+            .push(widget::text::body(fl!("unpaper-border-align")))
+            .push(edges_row(
+                space_s,
+                options.border_align,
+                move |border_align| {
+                    Message::SetUnpaperOptions(UnpaperOptions {
+                        border_align,
+                        ..options
+                    })
+                },
+            ))
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
+        let (margin_v, margin_h) = options.border_margin;
+        let margin_row = widget::row::with_capacity(4)
+            .push(widget::text::body(fl!("unpaper-border-margin")))
+            .push(widget::spin_button(
+                format!("{margin_v:.0}"),
+                "border margin vertical",
+                margin_v,
+                1.0,
+                0.0,
+                1000.0,
+                move |margin_v| {
+                    Message::SetUnpaperOptions(UnpaperOptions {
+                        border_margin: (margin_v, margin_h),
+                        ..options
+                    })
+                },
+            ))
+            .push(widget::spin_button(
+                format!("{margin_h:.0}"),
+                "border margin horizontal",
+                margin_h,
+                1.0,
+                0.0,
+                1000.0,
+                move |margin_h| {
+                    Message::SetUnpaperOptions(UnpaperOptions {
+                        border_margin: (margin_v, margin_h),
+                        ..options
+                    })
+                },
+            ))
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
+        let threshold_row = widget::row::with_capacity(4)
+            .push(widget::text::body(fl!("unpaper-white-threshold")))
+            .push(widget::spin_button(
+                format!("{:.2}", options.white_threshold),
+                "white threshold",
+                options.white_threshold,
+                0.01,
+                0.0,
+                1.0,
+                move |white_threshold| {
+                    Message::SetUnpaperOptions(UnpaperOptions {
+                        white_threshold,
+                        ..options
+                    })
+                },
+            ))
+            .push(widget::text::body(fl!("unpaper-black-threshold")))
+            .push(widget::spin_button(
+                format!("{:.2}", options.black_threshold),
+                "black threshold",
+                options.black_threshold,
+                0.01,
+                0.0,
+                1.0,
+                move |black_threshold| {
+                    Message::SetUnpaperOptions(UnpaperOptions {
+                        black_threshold,
+                        ..options
+                    })
+                },
+            ))
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
+        let apply_row = widget::row::with_capacity(1)
             .push(
                 widget::button::suggested(fl!("apply"))
                     .on_press_maybe((!busy).then_some(Message::RunUnpaper)),
             )
-            .spacing(space_s)
-            .align_y(Alignment::Center);
-        column = column.push(checkboxes);
+            .spacing(space_s);
+
+        column = column
+            .push(filters_row)
+            .push(deskew_direction_row)
+            .push(border_row)
+            .push(margin_row)
+            .push(threshold_row)
+            .push(apply_row);
     }
 
     column.into()

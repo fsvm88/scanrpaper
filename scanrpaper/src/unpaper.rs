@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Shells out to the external `unpaper` binary for scan cleanup (deskew,
-//! black-area/noise filtering) — matching scantpaper's own approach.
+//! border scan/align, black/gray/noise/blur filtering) — matching
+//! scantpaper's own approach.
 //! `unpaper` is a mature C command-line tool with no library API to bind
 //! against, so shelling out (as scantpaper does via `subprocess.run`) is
 //! the only real option; reimplementing its algorithms is out of scope.
@@ -31,23 +32,86 @@ pub fn is_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// v1 subset of unpaper's ~16 options (the rest — border scan/align/margin,
-/// grayfilter, blurfilter, thresholds — are deferred to a later pass, see
-/// `ai-docs/roadmap.md`). `Default` matches unpaper's own defaults: every
-/// filter runs unless explicitly disabled via a `--no-*` flag.
+/// Which edges of a page to use for a directional scan (deskew source edges
+/// or border-align target edges) — mirrors scantpaper's `unpaper.py`
+/// `CheckButtonGroup` options, which unpaper's CLI takes as a
+/// comma-separated `left,top,right,bottom` subset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Edges {
+    pub left: bool,
+    pub top: bool,
+    pub right: bool,
+    pub bottom: bool,
+}
+
+impl Edges {
+    /// unpaper's own `--deskew-scan-direction` default (`man unpaper`).
+    pub fn left_right() -> Self {
+        Edges {
+            left: true,
+            right: true,
+            ..Edges::default()
+        }
+    }
+
+    fn to_cli_value(self) -> Option<String> {
+        let mut parts = Vec::with_capacity(4);
+        if self.left {
+            parts.push("left");
+        }
+        if self.top {
+            parts.push("top");
+        }
+        if self.right {
+            parts.push("right");
+        }
+        if self.bottom {
+            parts.push("bottom");
+        }
+        (!parts.is_empty()).then(|| parts.join(","))
+    }
+}
+
+/// Full option set covering unpaper's deskew, border scan/align/margin, and
+/// black/gray/noise/blur filters/thresholds (`man unpaper`) — the subset
+/// scantpaper's own `unpaper.py` dialog exposes (its `layout`/`output-pages`/
+/// `direction` options are document-layout concerns handled elsewhere in
+/// scanrpaper, not per-cleanup settings, so aren't mirrored here).
+/// `Default` matches unpaper's own defaults: every filter runs unless
+/// explicitly disabled via a `--no-*` flag, and border-align is off (no
+/// edges selected) until the user picks one.
 #[derive(Debug, Clone, Copy)]
 pub struct UnpaperOptions {
     pub deskew: bool,
+    pub deskew_scan_direction: Edges,
     pub blackfilter: bool,
+    pub grayfilter: bool,
     pub noisefilter: bool,
+    pub blurfilter: bool,
+    pub border_scan: bool,
+    pub border_align: Edges,
+    /// (vertical, horizontal) distance to keep from the sheet edge when
+    /// aligning a border area — only meaningful when `border_align` is
+    /// non-empty.
+    pub border_margin: (f64, f64),
+    pub white_threshold: f64,
+    pub black_threshold: f64,
 }
 
 impl Default for UnpaperOptions {
     fn default() -> Self {
         UnpaperOptions {
             deskew: true,
+            deskew_scan_direction: Edges::left_right(),
             blackfilter: true,
+            grayfilter: true,
             noisefilter: true,
+            blurfilter: true,
+            border_scan: true,
+            border_align: Edges::default(),
+            border_margin: (0.0, 0.0),
+            white_threshold: 0.9,
+            black_threshold: 0.33,
         }
     }
 }
@@ -78,13 +142,37 @@ fn clean_inner(
     let mut command = Command::new("unpaper");
     if !options.deskew {
         command.arg("--no-deskew");
+    } else if let Some(direction) = options.deskew_scan_direction.to_cli_value() {
+        command.arg("--deskew-scan-direction").arg(direction);
     }
     if !options.blackfilter {
         command.arg("--no-blackfilter");
     }
+    if !options.grayfilter {
+        command.arg("--no-grayfilter");
+    }
     if !options.noisefilter {
         command.arg("--no-noisefilter");
     }
+    if !options.blurfilter {
+        command.arg("--no-blurfilter");
+    }
+    if !options.border_scan {
+        command.arg("--no-border-scan");
+    }
+    if let Some(align) = options.border_align.to_cli_value() {
+        let (vertical, horizontal) = options.border_margin;
+        command
+            .arg("--border-align")
+            .arg(align)
+            .arg("--border-margin")
+            .arg(format!("{vertical},{horizontal}"));
+    }
+    command
+        .arg("--white-threshold")
+        .arg(options.white_threshold.to_string())
+        .arg("--black-threshold")
+        .arg(options.black_threshold.to_string());
     command.arg("--overwrite").arg(in_path).arg(out_path);
 
     let output = command
@@ -141,4 +229,60 @@ fn temp_paths() -> (PathBuf, PathBuf) {
         temp_dir.join(format!("scanrpaper-unpaper-{pid}-{unique}-in.pnm")),
         temp_dir.join(format!("scanrpaper-unpaper-{pid}-{unique}-out.pnm")),
     )
+}
+
+#[cfg(test)]
+mod unpaper_pipeline_probe {
+    use super::{Edges, UnpaperOptions, clean};
+
+    fn fixture() -> image::DynamicImage {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        image::open(path).expect("open fixture")
+    }
+
+    /// CI/local smoke test — no real scanner needed. Runs the real `unpaper`
+    /// binary with its own defaults (deskew + all filters, no border-align)
+    /// against a small synthetic page and confirms it succeeds and returns
+    /// a decodable image.
+    #[test]
+    fn cleans_sample_with_default_options() {
+        let result = clean(&fixture(), &UnpaperOptions::default());
+        let cleaned = result.expect("unpaper should accept the default flag set");
+        assert!(cleaned.width() > 0 && cleaned.height() > 0);
+    }
+
+    /// Exercises every flag added beyond the original 3-option v1 subset
+    /// (`grayfilter`/`blurfilter`/`border_scan`/`border_align`+`border_margin`/
+    /// `deskew_scan_direction`/thresholds) in one non-default combination,
+    /// confirming `unpaper` accepts the full flag set this module can build.
+    #[test]
+    fn cleans_sample_with_full_option_set() {
+        let options = UnpaperOptions {
+            deskew: true,
+            deskew_scan_direction: Edges {
+                left: true,
+                top: true,
+                right: false,
+                bottom: false,
+            },
+            blackfilter: false,
+            grayfilter: false,
+            noisefilter: false,
+            blurfilter: false,
+            border_scan: false,
+            border_align: Edges {
+                left: true,
+                top: true,
+                right: true,
+                bottom: true,
+            },
+            border_margin: (5.0, 5.0),
+            white_threshold: 0.8,
+            black_threshold: 0.4,
+        };
+
+        let result = clean(&fixture(), &options);
+        let cleaned = result.expect("unpaper should accept the full flag set");
+        assert!(cleaned.width() > 0 && cleaned.height() > 0);
+    }
 }

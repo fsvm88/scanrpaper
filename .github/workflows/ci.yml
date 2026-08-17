@@ -31,6 +31,8 @@ jobs:
       #     `pdftotext -bbox` over the OCR'd PDF, see ai-docs/tech-stack.md).
       #   - djvulibre-bin: provides cjb2/c44/djvm/djvused, djvu.rs shells
       #     out to all four.
+      #   - unpaper: unpaper.rs's clean() shells out to it; unpaper_pipeline
+      #     test runs it for real against a synthetic page.
       # If a fresh runner still fails to build, it's almost certainly a
       # missing package here — add it and update this comment.
       - name: Install system dependencies
@@ -41,7 +43,7 @@ jobs:
             clang libclang-dev pkg-config \
             libxkbcommon-dev libwayland-dev \
             tesseract-ocr tesseract-ocr-eng ocrmypdf poppler-utils \
-            djvulibre-bin
+            djvulibre-bin unpaper
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable

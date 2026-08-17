@@ -67,11 +67,11 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   `engineering-log.md` #7.
 - ✅ Dependency-detection startup banner — see `engineering-log.md` #8.
 - ✅ Named scan profiles — see `engineering-log.md` #9.
+- ✅ Full unpaper option set (border scan/align/margin, gray/blur filters,
+  deskew-scan-direction, black/white thresholds) — see `engineering-log.md`
+  #10.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Full unpaper option set (border scan/align/margin, gray/blur filters,
-  deskew-scan-direction, black/white thresholds) — mostly plumbing more
-  `unpaper` CLI flags through `UnpaperOptions`, see `gaps.md` #5.
 - Export format matrix: plain image (PNG/JPEG per-page), plain text (OCR
   dump), TIFF. PDF/DjVu-specific extras (encryption via `qpdf`, downsample,
   compression choice) as a follow-up once the format matrix itself exists.
