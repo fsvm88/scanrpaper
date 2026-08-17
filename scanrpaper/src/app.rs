@@ -148,6 +148,10 @@ pub struct AppModel {
     /// but doesn't add any new detection: it just surfaces the
     /// `*_available` checks each feature already gates itself on.
     missing_dependencies: Vec<String>,
+    /// Set by `Message::NewSession` when the current session has pages,
+    /// instead of clearing it immediately — drives a confirmation dialog
+    /// (`dialog()`) so an accidental click can't discard scanned pages.
+    confirm_new_session: bool,
 }
 
 /// Messages emitted by the application and its widgets.
@@ -171,6 +175,8 @@ pub enum Message {
     MovePageUp,
     MovePageDown,
     NewSession,
+    ConfirmNewSession,
+    CancelNewSession,
     ExportPdf,
     ExportPathChosen(Option<f32>, Option<String>, Option<PathBuf>),
     ExportFinished(Result<PathBuf, String>),
@@ -324,6 +330,7 @@ impl cosmic::Application for AppModel {
             pdf_encrypt_enabled: false,
             pdf_encrypt_password: String::new(),
             missing_dependencies: Vec::new(),
+            confirm_new_session: false,
         };
         if !app.unpaper_available {
             app.missing_dependencies.push("unpaper".to_string());
@@ -382,6 +389,28 @@ impl cosmic::Application for AppModel {
                 Message::ToggleContextPage(ContextPage::About),
             ),
         })
+    }
+
+    /// Display a confirmation dialog when `Message::NewSession` would
+    /// discard the current session's pages.
+    fn dialog(&self) -> Option<Element<'_, Self::Message>> {
+        if !self.confirm_new_session {
+            return None;
+        }
+
+        Some(
+            widget::dialog()
+                .title(fl!("new-session-confirm-title"))
+                .body(fl!("new-session-confirm-body"))
+                .primary_action(
+                    widget::button::destructive(fl!("new-session-confirm-discard"))
+                        .on_press(Message::ConfirmNewSession),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(Message::CancelNewSession),
+                )
+                .into(),
+        )
     }
 
     /// Describes the interface based on the current state of the application model.
@@ -1146,19 +1175,37 @@ impl cosmic::Application for AppModel {
                 }
             }
 
-            Message::NewSession => match Document::new(&self.sessions_base_dir) {
-                Ok(document) => {
-                    self.document = document;
-                    self.selected_page = None;
-                    self.thumbnails.clear();
-                    self.preview = None;
-                    self.preview_size = None;
-                    self.status = fl!("status-idle");
+            Message::NewSession => {
+                if self.document.pages().is_empty() {
+                    return self.update(Message::ConfirmNewSession);
                 }
-                Err(err) => {
-                    self.status = fl!("status-error", message = err.to_string());
+                self.confirm_new_session = true;
+            }
+
+            Message::ConfirmNewSession => {
+                self.confirm_new_session = false;
+                match Document::new(&self.sessions_base_dir) {
+                    Ok(document) => {
+                        if !self.document.pages().is_empty() {
+                            self.resumable_sessions
+                                .insert(0, self.document.session_dir().to_path_buf());
+                        }
+                        self.document = document;
+                        self.selected_page = None;
+                        self.thumbnails.clear();
+                        self.preview = None;
+                        self.preview_size = None;
+                        self.status = fl!("status-idle");
+                    }
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
+                    }
                 }
-            },
+            }
+
+            Message::CancelNewSession => {
+                self.confirm_new_session = false;
+            }
 
             Message::SelectResumableSession(index) => {
                 self.selected_resumable_session = Some(index);

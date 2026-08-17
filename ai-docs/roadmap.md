@@ -97,10 +97,11 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - ✅ PDF encryption via `qpdf` (new external tool dependency, confirmed
   with the user first per `CLAUDE.md`) — see `engineering-log.md` #20.
   Closes `gaps.md` #6.
+- ✅ Unsaved-work guard on "New Session" (a confirmation dialog when the
+  current session has pages) — see `engineering-log.md` #21. The quit-guard
+  half remains out of reach with this libcosmic version (see that entry).
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Unsaved-work guard on "New Session" / quit when the current session has
-  pages.
 - Paper-size selector integrated into the scan dialog.
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/
   dark pages, cut/copy/paste), and the OCR text-layer/annotation editor are
