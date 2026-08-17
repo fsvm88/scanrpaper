@@ -811,7 +811,7 @@ impl cosmic::Application for AppModel {
                         self.status = fl!("status-error", message = err.to_string());
                     }
                     let page_count = self.document.pages().len();
-                    self.selected_page = (page_count > 0).then_some(index.min(page_count - 1));
+                    self.selected_page = (page_count > 0).then(|| index.min(page_count - 1));
                     self.refresh_thumbnails();
                     self.refresh_preview();
                 }
