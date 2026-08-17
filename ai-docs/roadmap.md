@@ -82,11 +82,13 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - ✅ "View file after export" preference (auto-launch the default
   viewer/file-manager via the already-present `open` crate) — see
   `engineering-log.md` #15.
+- ✅ Filename templating (strftime-only — no `%D`-prefixed
+  author/title/subject/keywords metadata codes, since scanrpaper has no
+  document-metadata UI at all yet) for default export filenames — see
+  `engineering-log.md` #17.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - PDF-specific export extras (encryption via `qpdf`, downsample DPI).
-- Filename templating (strftime + metadata codes) for default export
-  filenames.
 - Unsaved-work guard on "New Session" / quit when the current session has
   pages.
 - Crash-session recovery: scan for abandoned session directories under

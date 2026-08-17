@@ -73,3 +73,6 @@ tiff-compression-none = TIFF compression: None
 tiff-compression-lzw = TIFF compression: LZW
 tiff-compression-deflate = TIFF compression: Deflate
 view-after-export = Open file after export
+filename-template = Default filename
+filename-template-placeholder = scan-%Y%m%d
+filename-template-preview = Preview: { $example }

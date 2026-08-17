@@ -103,6 +103,11 @@ pub struct AppModel {
     /// exported file (or containing folder, for multi-file image export)
     /// once an export finishes successfully.
     view_after_export: bool,
+    /// `chrono` strftime template for each export's default filename
+    /// (extension appended separately, per format). A plain string with no
+    /// `%` codes round-trips unchanged, so the default ("scan") reproduces
+    /// the prior hardcoded `scan.<ext>` behavior.
+    filename_template: String,
     /// Whether the `unpaper` binary was found on `$PATH` at startup.
     unpaper_available: bool,
     /// Pending options for the next "Clean up" run, persists across pages.
@@ -182,6 +187,7 @@ pub enum Message {
     SetJpegQuality(u8),
     SetTiffCompression(export::TiffCompression),
     SetViewAfterExport(bool),
+    SetFilenameTemplate(String),
 }
 
 /// Create a COSMIC application from the app model
@@ -274,6 +280,7 @@ impl cosmic::Application for AppModel {
             jpeg_quality: 85,
             tiff_compression: export::TiffCompression::default(),
             view_after_export: false,
+            filename_template: "scan".to_string(),
             unpaper_available: unpaper::is_available(),
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
@@ -430,10 +437,27 @@ impl cosmic::Application for AppModel {
             fl!("tiff-compression-deflate"),
         ];
 
+        let filename_preview = self.default_file_name("pdf");
+        let filename_template_column = widget::column::with_capacity(3)
+            .push(widget::text::body(fl!("filename-template")))
+            .push(
+                widget::text_input(
+                    fl!("filename-template-placeholder"),
+                    &self.filename_template,
+                )
+                .on_input(Message::SetFilenameTemplate),
+            )
+            .push(widget::text::caption(fl!(
+                "filename-template-preview",
+                example = filename_preview
+            )))
+            .spacing(space_s);
+
         // Export/session actions: a vertical list of full-width buttons,
         // not a row — up to seven buttons plus the OCR controls would
         // overflow a fixed-width sidebar as a single horizontal row.
-        let mut export_column = widget::column::with_capacity(7)
+        let mut export_column = widget::column::with_capacity(8)
+            .push(filename_template_column)
             .push(
                 widget::button::standard(fl!("new-session"))
                     .on_press_maybe((!self.busy).then_some(Message::NewSession)),
@@ -909,6 +933,9 @@ impl cosmic::Application for AppModel {
             Message::SetViewAfterExport(enabled) => {
                 self.view_after_export = enabled;
             }
+            Message::SetFilenameTemplate(template) => {
+                self.filename_template = template;
+            }
 
             Message::StartScan => {
                 let Some(request) = self.build_scan_request() else {
@@ -1031,10 +1058,11 @@ impl cosmic::Application for AppModel {
             Message::ExportPdf => {
                 self.busy = true;
                 self.status = fl!("status-exporting");
+                let file_name = self.default_file_name("pdf");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
-                        .file_name("scan.pdf".to_string());
+                        .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
                         Err(_) => None,
@@ -1172,10 +1200,11 @@ impl cosmic::Application for AppModel {
             Message::ExportDjvu => {
                 self.busy = true;
                 self.status = fl!("status-exporting");
+                let file_name = self.default_file_name("djvu");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
-                        .file_name("scan.djvu".to_string());
+                        .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
                         Err(_) => None,
@@ -1235,7 +1264,7 @@ impl cosmic::Application for AppModel {
                     ImageExportFormat::Png => "png",
                     ImageExportFormat::Jpeg { .. } => "jpg",
                 };
-                let file_name = format!("scan.{extension}");
+                let file_name = self.default_file_name(extension);
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
@@ -1289,10 +1318,11 @@ impl cosmic::Application for AppModel {
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let compression = self.tiff_compression;
+                let file_name = self.default_file_name("tiff");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
-                        .file_name("scan.tiff".to_string());
+                        .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
                         Err(_) => None,
@@ -1336,10 +1366,11 @@ impl cosmic::Application for AppModel {
             Message::ExportText => {
                 self.busy = true;
                 self.status = fl!("status-exporting");
+                let file_name = self.default_file_name("txt");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
-                        .file_name("scan.txt".to_string());
+                        .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
                         Err(_) => None,
@@ -1419,6 +1450,16 @@ impl AppModel {
         if self.view_after_export {
             let _ = open::that_detached(path);
         }
+    }
+
+    /// The default filename offered in an export's save dialog:
+    /// `filename_template` expanded against the current local date/time,
+    /// plus `extension`.
+    fn default_file_name(&self, extension: &str) -> String {
+        format!(
+            "{}.{extension}",
+            expand_filename_template(&self.filename_template, chrono::Local::now())
+        )
     }
 
     fn can_scan(&self) -> bool {
@@ -1551,6 +1592,65 @@ fn export_djvu_with_optional_ocr(
 
     std::fs::rename(&temp, path).map_err(|err| err.to_string())?;
     Ok(path.to_path_buf())
+}
+
+/// Expands `template` (a `chrono` strftime-style pattern, e.g.
+/// `scan-%Y%m%d`) against `now`. `chrono`'s `DateTime::format(..).to_string()`
+/// panics on an invalid/unrecognized `%` specifier (confirmed empirically —
+/// its `Display` impl returns an `Err` that `ToString`'s blanket impl
+/// unwraps) — since `template` comes from free-text user input, that's
+/// validated first via `StrftimeItems::parse()`, falling back to the raw
+/// template unmodified (still a usable filename stem) rather than crashing
+/// the app on a stray or mistyped `%`.
+fn expand_filename_template(template: &str, now: chrono::DateTime<chrono::Local>) -> String {
+    if chrono::format::StrftimeItems::new(template)
+        .parse()
+        .is_err()
+    {
+        return template.to_string();
+    }
+    now.format(template).to_string()
+}
+
+#[cfg(test)]
+mod filename_template_probe {
+    use super::expand_filename_template;
+    use chrono::TimeZone;
+
+    fn fixed_now() -> chrono::DateTime<chrono::Local> {
+        chrono::Local
+            .with_ymd_and_hms(2026, 8, 17, 9, 5, 3)
+            .unwrap()
+    }
+
+    #[test]
+    fn plain_string_with_no_percent_codes_round_trips_unchanged() {
+        assert_eq!(expand_filename_template("scan", fixed_now()), "scan");
+    }
+
+    #[test]
+    fn strftime_codes_expand_against_the_given_time() {
+        assert_eq!(
+            expand_filename_template("scan-%Y%m%d-%H%M%S", fixed_now()),
+            "scan-20260817-090503"
+        );
+    }
+
+    #[test]
+    fn invalid_percent_specifier_falls_back_to_the_raw_template_instead_of_panicking() {
+        // `chrono`'s own formatter panics on `.to_string()` for a bad
+        // specifier (confirmed empirically, see this function's doc
+        // comment) — this test exists specifically to catch a regression
+        // back to calling `.format(template).to_string()` unvalidated.
+        assert_eq!(
+            expand_filename_template("scan-%Q-bad", fixed_now()),
+            "scan-%Q-bad"
+        );
+        assert_eq!(
+            expand_filename_template("trailing-percent-%", fixed_now()),
+            "trailing-percent-%"
+        );
+    }
 }
 
 /// A hidden, PID-unique temp path next to `path` (same directory, so the

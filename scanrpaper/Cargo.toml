@@ -7,6 +7,7 @@ description = "A Rust/libcosmic clone of gscan2pdf/scantpaper: scan documents to
 repository = "https://github.com/fsvm88/scanrpaper"
 
 [dependencies]
+chrono = "0.4"
 dirs = "6.0"
 futures = "0.3"
 i18n-embed = { version = "0.16", features = [
