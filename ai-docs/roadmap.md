@@ -70,11 +70,12 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - ✅ Full unpaper option set (border scan/align/margin, gray/blur filters,
   deskew-scan-direction, black/white thresholds) — see `engineering-log.md`
   #10.
+- ✅ Export format matrix: plain image (PNG/JPEG per-page), plain text (OCR
+  dump), TIFF — see `engineering-log.md` #11.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Export format matrix: plain image (PNG/JPEG per-page), plain text (OCR
-  dump), TIFF. PDF/DjVu-specific extras (encryption via `qpdf`, downsample,
-  compression choice) as a follow-up once the format matrix itself exists.
+- PDF/DjVu-specific export extras (encryption via `qpdf`, downsample,
+  compression choice).
 - Filename templating (strftime + metadata codes) for default export
   filenames.
 - "View file after export" preference (auto-launch the default viewer via

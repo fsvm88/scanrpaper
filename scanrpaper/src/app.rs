@@ -3,6 +3,7 @@
 use crate::config::{Config, ScanProfile};
 use crate::djvu;
 use crate::document::{Adjustments, CropRect, Document};
+use crate::export::{self, ImageExportFormat};
 use crate::fl;
 use crate::ocr;
 use crate::sane::{DeviceInfo, SaneContext, ScanCapabilities, ScanOutcome, ScanRequest};
@@ -147,6 +148,15 @@ pub enum Message {
     ExportDjvu,
     ExportDjvuPathChosen(Option<PathBuf>),
     ExportDjvuFinished(Result<PathBuf, String>),
+    ExportImages(ImageExportFormat),
+    ExportImagesPathChosen(ImageExportFormat, Option<PathBuf>),
+    ExportImagesFinished(Result<Vec<PathBuf>, String>),
+    ExportTiff,
+    ExportTiffPathChosen(Option<PathBuf>),
+    ExportTiffFinished(Result<PathBuf, String>),
+    ExportText,
+    ExportTextPathChosen(Option<PathBuf>),
+    ExportTextFinished(Result<PathBuf, String>),
     SetProfileNameInput(String),
     SaveProfile,
     SelectProfile(usize),
@@ -399,6 +409,30 @@ impl cosmic::Application for AppModel {
             session_row =
                 session_row.push(widget::button::standard(fl!("export-djvu")).on_press_maybe(
                     (!self.busy && !self.document.is_empty()).then_some(Message::ExportDjvu),
+                ));
+        }
+
+        session_row = session_row
+            .push(
+                widget::button::standard(fl!("export-png")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::ExportImages(ImageExportFormat::Png)),
+                ),
+            )
+            .push(
+                widget::button::standard(fl!("export-jpeg")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::ExportImages(ImageExportFormat::Jpeg)),
+                ),
+            )
+            .push(widget::button::standard(fl!("export-tiff")).on_press_maybe(
+                (!self.busy && !self.document.is_empty()).then_some(Message::ExportTiff),
+            ));
+
+        if self.ocr_available {
+            session_row =
+                session_row.push(widget::button::standard(fl!("export-text")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty()).then_some(Message::ExportText),
                 ));
         }
 
@@ -1017,6 +1051,161 @@ impl cosmic::Application for AppModel {
                     }
                 }
             }
+
+            Message::ExportImages(format) => {
+                self.busy = true;
+                self.status = fl!("status-exporting");
+                let extension = match format {
+                    ImageExportFormat::Png => "png",
+                    ImageExportFormat::Jpeg => "jpg",
+                };
+                let file_name = format!("scan.{extension}");
+                return cosmic::task::future(async move {
+                    let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
+                        .title(fl!("export-dialog-title"))
+                        .file_name(file_name);
+                    let path = match dialog.save_file().await {
+                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Err(_) => None,
+                    };
+                    Message::ExportImagesPathChosen(format, path)
+                });
+            }
+
+            Message::ExportImagesPathChosen(format, path) => {
+                let Some(path) = path else {
+                    self.busy = false;
+                    self.status = fl!("status-idle");
+                    return Task::none();
+                };
+                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
+                    .filter_map(|index| self.document.load_page_image(index).ok())
+                    .collect();
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        export::write_images(&pages, format, &path)
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string()));
+                    Message::ExportImagesFinished(result)
+                });
+            }
+
+            Message::ExportImagesFinished(result) => {
+                self.busy = false;
+                match result {
+                    Ok(paths) => {
+                        self.status = fl!(
+                            "status-exported-images",
+                            count = (paths.len() as i32),
+                            path = paths[0].parent().unwrap_or(&paths[0]).display().to_string()
+                        );
+                    }
+                    Err(message) => {
+                        self.status = fl!("status-error", message = message);
+                    }
+                }
+            }
+
+            Message::ExportTiff => {
+                self.busy = true;
+                self.status = fl!("status-exporting");
+                return cosmic::task::future(async move {
+                    let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
+                        .title(fl!("export-dialog-title"))
+                        .file_name("scan.tiff".to_string());
+                    let path = match dialog.save_file().await {
+                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Err(_) => None,
+                    };
+                    Message::ExportTiffPathChosen(path)
+                });
+            }
+
+            Message::ExportTiffPathChosen(path) => {
+                let Some(path) = path else {
+                    self.busy = false;
+                    self.status = fl!("status-idle");
+                    return Task::none();
+                };
+                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
+                    .filter_map(|index| self.document.load_page_image(index).ok())
+                    .collect();
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || export_tiff(&pages, &path))
+                        .await
+                        .unwrap_or_else(|err| Err(err.to_string()));
+                    Message::ExportTiffFinished(result)
+                });
+            }
+
+            Message::ExportTiffFinished(result) => {
+                self.busy = false;
+                match result {
+                    Ok(path) => {
+                        self.status = fl!("status-exported", path = path.display().to_string());
+                    }
+                    Err(message) => {
+                        self.status = fl!("status-error", message = message);
+                    }
+                }
+            }
+
+            Message::ExportText => {
+                self.busy = true;
+                self.status = fl!("status-exporting");
+                return cosmic::task::future(async move {
+                    let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
+                        .title(fl!("export-dialog-title"))
+                        .file_name("scan.txt".to_string());
+                    let path = match dialog.save_file().await {
+                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Err(_) => None,
+                    };
+                    Message::ExportTextPathChosen(path)
+                });
+            }
+
+            Message::ExportTextPathChosen(path) => {
+                let Some(path) = path else {
+                    self.busy = false;
+                    self.status = fl!("status-idle");
+                    return Task::none();
+                };
+                let pages: Vec<DynamicImage> = (0..self.document.pages().len())
+                    .filter_map(|index| self.document.load_page_image(index).ok())
+                    .collect();
+                let dpi = self
+                    .selected_resolution
+                    .and_then(|index| self.capabilities.resolutions.get(index))
+                    .copied()
+                    .unwrap_or(300) as f32;
+                let language = self
+                    .selected_ocr_language
+                    .and_then(|index| self.ocr_languages.get(index).cloned())
+                    .unwrap_or_else(|| "eng".to_string());
+
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        export_text(&pages, dpi, &language, &path)
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string()));
+                    Message::ExportTextFinished(result)
+                });
+            }
+
+            Message::ExportTextFinished(result) => {
+                self.busy = false;
+                match result {
+                    Ok(path) => {
+                        self.status = fl!("status-exported", path = path.display().to_string());
+                    }
+                    Err(message) => {
+                        self.status = fl!("status-error", message = message);
+                    }
+                }
+            }
         }
         Task::none()
     }
@@ -1163,6 +1352,41 @@ fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
         .and_then(|name| name.to_str())
         .unwrap_or("scan.pdf");
     path.with_file_name(format!(".{file_name}.{suffix}-{}.tmp", std::process::id()))
+}
+
+/// Writes a multi-page TIFF via `temp_sibling_path`-then-rename, the same
+/// single-file atomicity as `export_with_optional_ocr`/
+/// `export_djvu_with_optional_ocr`.
+fn export_tiff(pages: &[DynamicImage], path: &Path) -> Result<PathBuf, String> {
+    let temp = temp_sibling_path(path, "tiff");
+    export::write_tiff(pages, &temp)?;
+    std::fs::rename(&temp, path).map_err(|err| err.to_string())?;
+    Ok(path.to_path_buf())
+}
+
+/// OCRs every page (`ocr::extract_text`) and concatenates the results into
+/// one plain-text file, form-feed-separated between pages (`pdftotext`'s
+/// own page-separator convention, so the output stays consistent with
+/// what running `pdftotext` on the PDF/DjVu export would itself produce).
+/// Same temp-sibling-then-rename atomicity as the other export paths.
+fn export_text(
+    pages: &[DynamicImage],
+    dpi: f32,
+    language: &str,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    let mut text = String::new();
+    for (index, image) in pages.iter().enumerate() {
+        if index > 0 {
+            text.push('\x0c');
+        }
+        text.push_str(&ocr::extract_text(image, dpi, language)?);
+    }
+
+    let temp = temp_sibling_path(path, "text");
+    std::fs::write(&temp, text).map_err(|err| err.to_string())?;
+    std::fs::rename(&temp, path).map_err(|err| err.to_string())?;
+    Ok(path.to_path_buf())
 }
 
 #[cfg(test)]

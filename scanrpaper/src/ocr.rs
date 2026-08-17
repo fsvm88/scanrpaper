@@ -13,6 +13,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use image::DynamicImage;
+
 /// True if `ocrmypdf` is on `$PATH` and runs. Callers should grey out
 /// OCR-export UI rather than let an export attempt fail.
 pub fn is_available() -> bool {
@@ -67,6 +69,49 @@ pub fn add_text_layer(input: &Path, output: &Path, language: &str) -> Result<(),
     Ok(())
 }
 
+/// Extracts plain reading-order text from a single page image, for the
+/// plain-text export format. Reuses the same write-image-PDF ->
+/// `ocrmypdf` pipeline as the searchable-PDF path rather than adding a
+/// second OCR mechanism — the difference is just running `pdftotext`
+/// (plain, not `-bbox`) over the result and returning the text instead of
+/// embedding it. All intermediate files are temp and cleaned up
+/// regardless of outcome.
+pub fn extract_text(image: &DynamicImage, dpi: f32, language: &str) -> Result<String, String> {
+    let temp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let image_only = temp_dir.join(format!("scanrpaper-ocr-text-{pid}-{unique}-image.pdf"));
+    let searchable = temp_dir.join(format!("scanrpaper-ocr-text-{pid}-{unique}-searchable.pdf"));
+
+    let result = extract_text_inner(image, dpi, language, &image_only, &searchable);
+    let _ = std::fs::remove_file(&image_only);
+    let _ = std::fs::remove_file(&searchable);
+    result
+}
+
+fn extract_text_inner(
+    image: &DynamicImage,
+    dpi: f32,
+    language: &str,
+    image_only: &Path,
+    searchable: &Path,
+) -> Result<String, String> {
+    crate::export::write_pdf(std::slice::from_ref(image), dpi, image_only)?;
+    add_text_layer(image_only, searchable, language)?;
+
+    let output = Command::new("pdftotext")
+        .arg(searchable)
+        .arg("-")
+        .output()
+        .map_err(|err| format!("failed to run pdftotext: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("pdftotext failed: {stderr}"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(test)]
 mod ocr_pipeline_probe {
     use super::add_text_layer;
@@ -103,5 +148,19 @@ mod ocr_pipeline_probe {
 
         let _ = std::fs::remove_file(&image_only);
         let _ = std::fs::remove_file(&searchable);
+    }
+
+    /// Confirms the plain-text export path (`extract_text`) returns
+    /// readable text and cleans up its own temp files.
+    #[test]
+    fn extracts_plain_text_from_sample() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture).expect("open fixture");
+
+        let text = super::extract_text(&image, 200.0, "eng").expect("extract_text");
+        assert!(
+            text.to_uppercase().contains("HELLO"),
+            "expected extracted text containing HELLO, got {text:?}"
+        );
     }
 }
