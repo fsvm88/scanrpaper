@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! DjVu export via the external `djvulibre` tools (`c44`, `djvm`,
+//! DjVu export via the external `djvulibre` tools (`c44`, `cjb2`, `djvm`,
 //! `djvused`) — matching scantpaper's own shell-out approach; DjVu has no
 //! meaningful Rust library to bind against. See `ai-docs/tech-stack.md`.
+//! Each page is compressed via `cjb2` (bitonal JB2 encoder) if its pixels
+//! are already pure black/white (e.g. `Adjustments::threshold` output),
+//! `c44` (IW44 wavelet encoder) otherwise — matching scantpaper's own
+//! per-page choice.
 //!
 //! The searchable text layer reuses the existing OCR-PDF pipeline
 //! (`export::write_pdf` + `ocr::add_text_layer`) rather than binding
@@ -44,6 +48,10 @@ pub enum DjvuError {
     SpawnC44(#[source] std::io::Error),
     #[error("c44 failed: {stderr}")]
     C44Failed { stderr: String },
+    #[error("failed to run cjb2: {0}")]
+    SpawnCjb2(#[source] std::io::Error),
+    #[error("cjb2 failed: {stderr}")]
+    Cjb2Failed { stderr: String },
     #[error("failed to run djvm: {0}")]
     SpawnDjvm(#[source] std::io::Error),
     #[error("djvm failed: {stderr}")]
@@ -77,12 +85,11 @@ pub fn is_available() -> bool {
     Command::new("djvm").output().is_ok()
 }
 
-/// Compresses each page (always via `c44`'s IW44 encoder — see
-/// `ai-docs/gaps.md` for why `cjb2`'s bitonal encoder isn't used even for
-/// already-thresholded pages) and merges them into one DjVu document.
-/// `on_progress` is called with the fraction of pages compressed so far
-/// (real per-page progress, each page its own `c44` subprocess call) —
-/// pass `&mut |_| {}` to ignore.
+/// Compresses each page (`cjb2` for pixel-content-detected bitonal pages,
+/// `c44` otherwise — see `compress_page`) and merges them into one DjVu
+/// document. `on_progress` is called with the fraction of pages
+/// compressed so far (real per-page progress, each page its own `c44`/
+/// `cjb2` subprocess call) — pass `&mut |_| {}` to ignore.
 pub fn write_djvu(
     pages: &[DynamicImage],
     dpi: f32,
@@ -146,7 +153,87 @@ fn write_classic_pnm(
     result.map_err(DjvuError::Encode)
 }
 
+/// Picks `cjb2` (bitonal JB2, better compression) when `image`'s pixels
+/// are already pure black/white, `c44` (IW44 wavelet) otherwise — matching
+/// scantpaper/gscan2pdf's own per-page choice (see `gaps.md` #2, now
+/// closed). Detected from actual pixel content via `bitonal_pixels`, not
+/// a separate "was thresholded" flag threaded through from
+/// `Adjustments`: by the time a page reaches here it's just pixel data,
+/// and content-detection also picks up any other genuinely bitonal
+/// source, not only `Adjustments::threshold` output.
 fn compress_page(image: &DynamicImage, dpi: f32) -> Result<PathBuf, DjvuError> {
+    match bitonal_pixels(image) {
+        Some(gray) => compress_bitonal_page(gray, dpi),
+        None => compress_iw44_page(image, dpi),
+    }
+}
+
+/// True if `image` is 8-bit grayscale with every sample exactly `0` or
+/// `255` — the signature `document.rs`'s `Adjustments::threshold` leaves
+/// behind (see its doc comment: darkest channel below cutoff -> `0`,
+/// otherwise `255`), and the general "already-thresholded/black-and-white"
+/// test scantpaper/gscan2pdf use to prefer `cjb2` over `c44`.
+fn bitonal_pixels(image: &DynamicImage) -> Option<&image::GrayImage> {
+    let DynamicImage::ImageLuma8(gray) = image else {
+        return None;
+    };
+    gray.as_raw()
+        .iter()
+        .all(|&sample| sample == 0 || sample == 255)
+        .then_some(gray)
+}
+
+fn compress_bitonal_page(gray: &image::GrayImage, dpi: f32) -> Result<PathBuf, DjvuError> {
+    let (pbm_path, djvu_path) = temp_pair("page", "pbm", "djvu");
+
+    let mut file = std::fs::File::create(&pbm_path).map_err(DjvuError::WriteInput)?;
+    write_pbm(gray, &mut file).map_err(DjvuError::WriteInput)?;
+    drop(file);
+
+    let output = Command::new("cjb2")
+        .arg("-dpi")
+        .arg((dpi.round() as i32).to_string())
+        .arg(&pbm_path)
+        .arg(&djvu_path)
+        .output()
+        .map_err(DjvuError::SpawnCjb2)?;
+    let _ = std::fs::remove_file(&pbm_path);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(DjvuError::Cjb2Failed { stderr });
+    }
+    Ok(djvu_path)
+}
+
+/// Writes `gray` as a binary PBM (`P4`), the 1-bit-per-pixel format
+/// `cjb2` requires. Hand-rolled rather than via `image`'s own PNM
+/// encoder: its `PnmSubtype::Bitmap` expects samples already scaled to
+/// `0`/`1` (its `check_sample_values` rejects `0`/`255` against a
+/// bitmap header's implied max value of `1` — confirmed by reading
+/// `image`'s encoder source, not assumed), and hand-packing 8
+/// pixels/byte MSB-first is a small enough format not to need fighting
+/// that. PBM's `1` bit means black — the opposite sense of `image`'s own
+/// `0` = black convention `Adjustments::threshold` produces — so bits
+/// are inverted here, not just packed.
+fn write_pbm(gray: &image::GrayImage, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+    let (width, height) = (gray.width(), gray.height());
+    writeln!(writer, "P4")?;
+    writeln!(writer, "{width} {height}")?;
+    let row_bytes = (width as usize).div_ceil(8);
+    let mut row = vec![0u8; row_bytes];
+    for y in 0..height {
+        row.fill(0);
+        for x in 0..width {
+            if gray.get_pixel(x, y).0[0] == 0 {
+                row[x as usize / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        writer.write_all(&row)?;
+    }
+    Ok(())
+}
+
+fn compress_iw44_page(image: &DynamicImage, dpi: f32) -> Result<PathBuf, DjvuError> {
     let (pnm_path, djvu_path) = temp_pair("page", "pnm", "djvu");
 
     let mut file = std::fs::File::create(&pnm_path).map_err(DjvuError::WriteInput)?;
@@ -523,6 +610,103 @@ mod text_layout {
         assert_eq!(sexp.matches("(para").count(), 2);
         assert_eq!(sexp.matches("(line").count(), 3);
         assert_eq!(sexp.matches("(word").count(), 4);
+    }
+}
+
+#[cfg(test)]
+mod bitonal_compression_probe {
+    use super::{bitonal_pixels, write_djvu, write_pbm};
+    use image::DynamicImage;
+    use std::process::Command;
+
+    #[test]
+    fn detects_pure_black_and_white_luma8_as_bitonal() {
+        let image = DynamicImage::ImageLuma8(image::GrayImage::from_fn(4, 4, |x, _| {
+            image::Luma([if x % 2 == 0 { 0 } else { 255 }])
+        }));
+        assert!(bitonal_pixels(&image).is_some());
+    }
+
+    #[test]
+    fn a_single_midtone_pixel_disqualifies_a_page_as_bitonal() {
+        let mut gray = image::GrayImage::from_pixel(4, 4, image::Luma([0]));
+        gray.put_pixel(1, 1, image::Luma([128]));
+        assert!(bitonal_pixels(&DynamicImage::ImageLuma8(gray)).is_none());
+    }
+
+    #[test]
+    fn color_images_are_never_bitonal_regardless_of_pixel_values() {
+        let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+        assert!(bitonal_pixels(&DynamicImage::ImageRgb8(rgb)).is_none());
+    }
+
+    /// Round-trips a hand-built pattern through `write_pbm` and back via
+    /// `image`'s own PBM (P4) decoder — confirms the hand-packed bits
+    /// land in the right place (including a non-byte-aligned width, which
+    /// exercises the row-padding path) and that PBM's `1` = black is
+    /// correctly inverted from `image`'s `0` = black convention.
+    #[test]
+    fn write_pbm_round_trips_through_images_own_pbm_decoder() {
+        // 5px wide: not a multiple of 8, so each row needs one padding
+        // bit — the case most likely to break an off-by-one in packing.
+        let gray = image::GrayImage::from_fn(5, 3, |x, y| {
+            image::Luma([if (x + y) % 2 == 0 { 0 } else { 255 }])
+        });
+        let mut pbm_bytes = Vec::new();
+        write_pbm(&gray, &mut pbm_bytes).expect("write_pbm");
+
+        let decoded = image::load_from_memory_with_format(&pbm_bytes, image::ImageFormat::Pnm)
+            .expect("decode PBM back")
+            .to_luma8();
+        assert_eq!(decoded.dimensions(), gray.dimensions());
+        for y in 0..gray.height() {
+            for x in 0..gray.width() {
+                assert_eq!(
+                    decoded.get_pixel(x, y),
+                    gray.get_pixel(x, y),
+                    "mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    /// A page whose pixels are already pure black/white must compress via
+    /// `cjb2` (visible as an `Sjbz`/JB2 chunk in `djvudump`), while an
+    /// ordinary grayscale page in the same document must still compress
+    /// via `c44` (`BG44`/IW44 chunks) — proves `compress_page`'s
+    /// per-page dispatch actually takes effect end to end, and that
+    /// `djvm -c` accepts merging the two different encodings into one
+    /// document (confirmed separately by hand before writing this test).
+    #[test]
+    fn mixed_bitonal_and_grayscale_pages_each_get_the_right_encoder() {
+        let bitonal = DynamicImage::ImageLuma8(image::GrayImage::from_fn(64, 64, |x, y| {
+            image::Luma([if (x / 8 + y / 8) % 2 == 0 { 0 } else { 255 }])
+        }));
+        let grayscale = DynamicImage::ImageLuma8(image::GrayImage::from_fn(64, 64, |x, _| {
+            image::Luma([(x * 4) as u8])
+        }));
+
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let djvu_path = temp_dir.join(format!("scanrpaper-djvu-bitonal-test-{pid}.djvu"));
+
+        write_djvu(&[bitonal, grayscale], 200.0, &djvu_path, &mut |_| {}).expect("write_djvu");
+
+        let output = Command::new("djvudump")
+            .arg(&djvu_path)
+            .output()
+            .expect("run djvudump");
+        let dump = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            dump.contains("Sjbz"),
+            "expected a JB2 (Sjbz) chunk for the bitonal page, got:\n{dump}"
+        );
+        assert!(
+            dump.contains("BG44"),
+            "expected an IW44 (BG44) chunk for the grayscale page, got:\n{dump}"
+        );
+
+        let _ = std::fs::remove_file(&djvu_path);
     }
 }
 

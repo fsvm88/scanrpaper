@@ -127,6 +127,11 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   just a captured static log) — see `engineering-log.md` #29. Narrows
   `gaps.md` #1 to just the `qpdf` encrypt step, which has no progress
   hook of any kind.
+- ✅ DjVu `cjb2` bitonal compression: pages with pixel content already
+  pure black/white (e.g. `Adjustments::threshold` output) now compress
+  via `cjb2` instead of `c44`, detected from actual pixel data rather
+  than a threaded-through flag — see `engineering-log.md` #30. Closes
+  `gaps.md` #2 entirely.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/

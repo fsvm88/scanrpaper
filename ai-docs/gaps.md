@@ -21,12 +21,6 @@ Closed items move verbatim to `engineering-log.md` so this file stays open-only.
 scantpaper/gscan2pdf behavior: progress indication during a scan/OCR pass. scantpaper drives `ocrmypdf` as an imported Python library and hooks its `ProgressBar` plugin API (`savethread.py`'s `SaveThreadProgressBar`) for real per-page OCR progress.
 scanrpaper status: live scan progress was already done (`engineering-log.md` #7). Export progress landed in `engineering-log.md` #29: PDF/DjVu page-writing (`export::write_pdf`, `djvu::write_djvu`) and OCR (`ocr::add_text_layer`, scraping `ocrmypdf --verbose 1`'s stderr log for per-page markers — the best available signal when driving it as a subprocess rather than importing it as scantpaper does) now report real percentages via `Message::ExportProgress`. The one step still without incremental progress is `qpdf` PDF encryption (`export::encrypt_pdf`) — a single subprocess call with no progress hook of any kind, typically sub-second, left showing whatever the prior phase's status text was rather than its own indeterminate label. Plain image (`write_images`)/TIFF (`write_tiff`) export deliberately weren't instrumented (fast, fixed-size loops — a bar that jumps 0→100 was judged not worth the complexity, see that entry).
 
-## 2. DjVu: no bitonal (`cjb2`) compression
-
-**Status:** open
-scantpaper/gscan2pdf behavior: picks `cjb2` (bitonal JB2 encoder, better compression ratio) for already-thresholded/black-and-white pages and `c44` (IW44) otherwise.
-scanrpaper status: `djvu.rs` always uses `c44`, even for `Adjustments::threshold`-produced pages — `cjb2` needs true 1-bit PBM input and `image` has no native 1-bit `DynamicImage` variant to produce one from a `Luma8` page (see `tech-stack.md`). Pages still compress and render correctly via `c44`, just not at JB2's specialized bitonal ratio. (The text layer's line/paragraph grouping half of this entry closed in Phase 6, see `engineering-log.md` #27.)
-
 ## 3. No ADF/duplex
 
 **Status:** open — the "resume last session" half of this entry closed in Phase 6, see `engineering-log.md` #18
