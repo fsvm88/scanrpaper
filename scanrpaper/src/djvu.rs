@@ -6,9 +6,9 @@
 //!
 //! The searchable text layer reuses the existing OCR-PDF pipeline
 //! (`export::write_pdf` + `ocr::add_text_layer`) rather than binding
-//! tesseract a second time: word boxes are recovered from the OCR'd PDF
-//! via `pdftotext -bbox` (poppler-utils), converted to DjVu's text sexp
-//! format, and embedded with `djvused`'s `set-txt`.
+//! tesseract a second time: word/line/paragraph boxes are recovered from
+//! the OCR'd PDF via `pdftotext -bbox-layout` (poppler-utils), converted
+//! to DjVu's text sexp format, and embedded with `djvused`'s `set-txt`.
 //!
 //! This does blocking subprocess calls and blocking file I/O — like
 //! `unpaper.rs`/`ocr.rs`, must only run on a blocking-friendly thread.
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
 use image::{DynamicImage, ImageEncoder};
 
-/// PDF/PostScript points per inch — the unit `pdftotext -bbox` reports
+/// PDF/PostScript points per inch — the unit `pdftotext -bbox-layout` reports
 /// word-box coordinates in, converted to pixels via `dpi` in
 /// `TextPage::to_djvu_sexp`. Matches `export.rs`'s `MM_PER_INCH` naming
 /// convention for the equivalent millimeter conversion factor.
@@ -201,7 +201,7 @@ fn add_text_layer_inner(
     crate::ocr::add_text_layer(image_pdf, ocr_pdf, language)?;
 
     let output = Command::new("pdftotext")
-        .arg("-bbox")
+        .arg("-bbox-layout")
         .arg(ocr_pdf)
         .arg("-")
         .output()
@@ -256,91 +256,158 @@ struct TextWord {
     text: String,
 }
 
-struct TextPage {
-    width_pt: f32,
-    height_pt: f32,
+struct TextLine {
+    x_min: f32,
+    y_min: f32,
+    x_max: f32,
+    y_max: f32,
     words: Vec<TextWord>,
 }
 
+struct TextPara {
+    x_min: f32,
+    y_min: f32,
+    x_max: f32,
+    y_max: f32,
+    lines: Vec<TextLine>,
+}
+
+struct TextPage {
+    width_pt: f32,
+    height_pt: f32,
+    paras: Vec<TextPara>,
+}
+
 impl TextPage {
-    /// Converts to DjVu's hidden-text sexp format, points -> pixels (via
-    /// `dpi`, expected to already be baked into the *same* `dpi` this
-    /// page's DjVu image was compressed at) and top-left -> DjVu's
-    /// bottom-left origin. All words on the page are wrapped in a single
-    /// `line` zone rather than grouped by actual visual line breaks —
-    /// `pdftotext -bbox` gives a flat word list, not line/paragraph
-    /// structure; DjVu text search/selection works off the word-level
-    /// tree regardless of the zones above it.
+    /// Converts to DjVu's hidden-text sexp format: `page > para > line >
+    /// word`, mirroring the `block`/`line`/`word` hierarchy
+    /// `pdftotext -bbox-layout` reports (DjVu has no `block` zone type, so
+    /// blocks map to `para` — see `reference/gscan2pdf`'s
+    /// `Bboxtree::to_djvu_txt`, which recognizes the same
+    /// page/column/para/line/word set). Points -> pixels (via `dpi`,
+    /// expected to already be baked into the *same* `dpi` this page's
+    /// DjVu image was compressed at) and top-left -> DjVu's bottom-left
+    /// origin.
     fn to_djvu_sexp(&self, dpi: f32) -> String {
         let scale = dpi / POINTS_PER_INCH;
         let width_px = (self.width_pt * scale).round() as i32;
         let height_px = (self.height_pt * scale).round() as i32;
+        let to_px = |x_min: f32, y_min: f32, x_max: f32, y_max: f32| -> (i32, i32, i32, i32) {
+            let x1 = (x_min * scale).round() as i32;
+            let x2 = (x_max * scale).round() as i32;
+            let y1 = height_px - (y_max * scale).round() as i32;
+            let y2 = height_px - (y_min * scale).round() as i32;
+            (x1, y1, x2, y2)
+        };
 
-        let mut sexp =
-            format!("(page 0 0 {width_px} {height_px}\n (line 0 0 {width_px} {height_px}\n");
-        for word in &self.words {
-            let x1 = (word.x_min * scale).round() as i32;
-            let x2 = (word.x_max * scale).round() as i32;
-            let y1 = height_px - (word.y_max * scale).round() as i32;
-            let y2 = height_px - (word.y_min * scale).round() as i32;
-            let escaped = word.text.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(sexp, "  (word {x1} {y1} {x2} {y2} \"{escaped}\")");
+        let mut sexp = format!("(page 0 0 {width_px} {height_px}\n");
+        for para in &self.paras {
+            let (px1, py1, px2, py2) = to_px(para.x_min, para.y_min, para.x_max, para.y_max);
+            let _ = writeln!(sexp, " (para {px1} {py1} {px2} {py2}");
+            for line in &para.lines {
+                let (lx1, ly1, lx2, ly2) = to_px(line.x_min, line.y_min, line.x_max, line.y_max);
+                let _ = writeln!(sexp, "  (line {lx1} {ly1} {lx2} {ly2}");
+                for word in &line.words {
+                    let (wx1, wy1, wx2, wy2) =
+                        to_px(word.x_min, word.y_min, word.x_max, word.y_max);
+                    let escaped = word.text.replace('\\', "\\\\").replace('"', "\\\"");
+                    let _ = writeln!(sexp, "   (word {wx1} {wy1} {wx2} {wy2} \"{escaped}\")");
+                }
+                sexp.push_str("  )\n");
+            }
+            sexp.push_str(" )\n");
         }
-        sexp.push_str(" )\n)\n");
+        sexp.push_str(")\n");
         sexp
     }
 }
 
-/// Parses `pdftotext -bbox`'s fixed, self-produced output format. No XML
-/// crate — this is a small, entirely-controlled format (we generate the
-/// input via our own `pdftotext` call above), not arbitrary untrusted XML.
+/// Parses `pdftotext -bbox-layout`'s fixed, self-produced output format
+/// (`page > flow > block > line > word`; `flow` is skipped, DjVu's zone
+/// tree has no equivalent). No XML crate — this is a small, entirely-
+/// controlled format (we generate the input via our own `pdftotext` call
+/// above), not arbitrary untrusted XML. Lines/paragraphs with no words
+/// (a layout quirk poppler occasionally emits) are dropped rather than
+/// embedded as empty zones.
 fn parse_bbox_pages(xml: &str) -> Vec<TextPage> {
-    let mut pages = Vec::new();
-    let mut rest = xml;
-    while let Some(page_start) = rest.find("<page ") {
-        let Some(tag_end) = rest[page_start..].find('>') else {
+    extract_elements(xml, "page")
+        .into_iter()
+        .map(|(page_tag, page_body)| {
+            let width_pt = attr_f32(page_tag, "width").unwrap_or(0.0);
+            let height_pt = attr_f32(page_tag, "height").unwrap_or(0.0);
+            let paras = extract_elements(page_body, "block")
+                .into_iter()
+                .filter_map(|(block_tag, block_body)| {
+                    let lines = extract_elements(block_body, "line")
+                        .into_iter()
+                        .filter_map(|(line_tag, line_body)| {
+                            let words = extract_elements(line_body, "word")
+                                .into_iter()
+                                .map(|(word_tag, word_body)| TextWord {
+                                    x_min: attr_f32(word_tag, "xMin").unwrap_or(0.0),
+                                    y_min: attr_f32(word_tag, "yMin").unwrap_or(0.0),
+                                    x_max: attr_f32(word_tag, "xMax").unwrap_or(0.0),
+                                    y_max: attr_f32(word_tag, "yMax").unwrap_or(0.0),
+                                    text: unescape_xml(word_body),
+                                })
+                                .collect::<Vec<_>>();
+                            if words.is_empty() {
+                                return None;
+                            }
+                            Some(TextLine {
+                                x_min: attr_f32(line_tag, "xMin").unwrap_or(0.0),
+                                y_min: attr_f32(line_tag, "yMin").unwrap_or(0.0),
+                                x_max: attr_f32(line_tag, "xMax").unwrap_or(0.0),
+                                y_max: attr_f32(line_tag, "yMax").unwrap_or(0.0),
+                                words,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    if lines.is_empty() {
+                        return None;
+                    }
+                    Some(TextPara {
+                        x_min: attr_f32(block_tag, "xMin").unwrap_or(0.0),
+                        y_min: attr_f32(block_tag, "yMin").unwrap_or(0.0),
+                        x_max: attr_f32(block_tag, "xMax").unwrap_or(0.0),
+                        y_max: attr_f32(block_tag, "yMax").unwrap_or(0.0),
+                        lines,
+                    })
+                })
+                .collect();
+            TextPage {
+                width_pt,
+                height_pt,
+                paras,
+            }
+        })
+        .collect()
+}
+
+/// Extracts every non-nested `<tag ...>body</tag>` element from `text`
+/// (siblings of the same tag name only — none of `page`/`block`/`line`/
+/// `word` nest within themselves in `pdftotext -bbox-layout` output), as
+/// `(attrs, body)` pairs where `attrs` is the open tag's raw attribute
+/// text and `body` is the raw inner content.
+fn extract_elements<'a>(text: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
+    let open = format!("<{tag} ");
+    let close = format!("</{tag}>");
+    let mut elements = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let Some(tag_end) = rest[start..].find('>') else {
             break;
         };
-        let tag = &rest[page_start..page_start + tag_end];
-        let width_pt = attr_f32(tag, "width").unwrap_or(0.0);
-        let height_pt = attr_f32(tag, "height").unwrap_or(0.0);
-
-        let body_start = page_start + tag_end + 1;
-        let Some(page_end) = rest[body_start..].find("</page>") else {
+        let attrs = &rest[start..start + tag_end];
+        let body_start = start + tag_end + 1;
+        let Some(close_offset) = rest[body_start..].find(&close) else {
             break;
         };
-        let body = &rest[body_start..body_start + page_end];
-
-        let mut words = Vec::new();
-        let mut word_rest = body;
-        while let Some(word_start) = word_rest.find("<word ") {
-            let Some(word_tag_end) = word_rest[word_start..].find('>') else {
-                break;
-            };
-            let word_tag = &word_rest[word_start..word_start + word_tag_end];
-            let text_start = word_start + word_tag_end + 1;
-            let Some(close) = word_rest[text_start..].find("</word>") else {
-                break;
-            };
-            let text = unescape_xml(&word_rest[text_start..text_start + close]);
-            words.push(TextWord {
-                x_min: attr_f32(word_tag, "xMin").unwrap_or(0.0),
-                y_min: attr_f32(word_tag, "yMin").unwrap_or(0.0),
-                x_max: attr_f32(word_tag, "xMax").unwrap_or(0.0),
-                y_max: attr_f32(word_tag, "yMax").unwrap_or(0.0),
-                text,
-            });
-            word_rest = &word_rest[text_start + close + "</word>".len()..];
-        }
-
-        pages.push(TextPage {
-            width_pt,
-            height_pt,
-            words,
-        });
-        rest = &rest[body_start + page_end + "</page>".len()..];
+        let body = &rest[body_start..body_start + close_offset];
+        elements.push((attrs, body));
+        rest = &rest[body_start + close_offset + close.len()..];
     }
-    pages
+    elements
 }
 
 fn attr_f32(tag: &str, name: &str) -> Option<f32> {
@@ -367,6 +434,58 @@ fn temp_pair(prefix: &str, ext_a: &str, ext_b: &str) -> (PathBuf, PathBuf) {
         temp_dir.join(format!("scanrpaper-{prefix}-{pid}-{unique}-a.{ext_a}")),
         temp_dir.join(format!("scanrpaper-{prefix}-{pid}-{unique}-b.{ext_b}")),
     )
+}
+
+#[cfg(test)]
+mod text_layout {
+    use super::parse_bbox_pages;
+
+    /// Two `<block>`s each holding two `<line>`s should round-trip into
+    /// two `para` zones of two `line` zones apiece — not collapsed into
+    /// one flat `line` covering the whole page, which is what this
+    /// module replaced.
+    #[test]
+    fn groups_words_by_line_and_paragraph() {
+        let xml = r#"
+<doc>
+ <page width="200.0" height="100.0">
+  <flow>
+   <block xMin="0" yMin="0" xMax="100" yMax="40">
+    <line xMin="0" yMin="0" xMax="50" yMax="20">
+     <word xMin="0" yMin="0" xMax="20" yMax="20">Hello</word>
+     <word xMin="25" yMin="0" xMax="50" yMax="20">World</word>
+    </line>
+    <line xMin="0" yMin="20" xMax="40" yMax="40">
+     <word xMin="0" yMin="20" xMax="40" yMax="40">Second</word>
+    </line>
+   </block>
+   <block xMin="0" yMin="50" xMax="60" yMax="70">
+    <line xMin="0" yMin="50" xMax="60" yMax="70">
+     <word xMin="0" yMin="50" xMax="60" yMax="70">Other</word>
+    </line>
+   </block>
+  </flow>
+ </page>
+</doc>
+"#;
+        let pages = parse_bbox_pages(xml);
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        assert_eq!(page.paras.len(), 2, "expected two paragraph zones");
+        assert_eq!(
+            page.paras[0].lines.len(),
+            2,
+            "expected two lines in the first paragraph"
+        );
+        assert_eq!(page.paras[0].lines[0].words.len(), 2);
+        assert_eq!(page.paras[0].lines[1].words.len(), 1);
+        assert_eq!(page.paras[1].lines.len(), 1);
+
+        let sexp = page.to_djvu_sexp(72.0);
+        assert_eq!(sexp.matches("(para").count(), 2);
+        assert_eq!(sexp.matches("(line").count(), 3);
+        assert_eq!(sexp.matches("(word").count(), 4);
+    }
 }
 
 #[cfg(test)]

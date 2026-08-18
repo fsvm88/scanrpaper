@@ -21,11 +21,11 @@ Closed items move verbatim to `engineering-log.md` so this file stays open-only.
 scantpaper/gscan2pdf behavior: progress indication during a scan/OCR pass.
 scanrpaper status: live scan progress is done (`sane::SaneContext::scan`'s `on_progress` callback, see `engineering-log.md` #7) — the status line now reads "Scanning… NN%", computed from bytes read against the frame's declared size. Export (`ocrmypdf`/`djvused`, both single subprocess calls with no incremental byte-progress hook) still shows a static "Exporting…"/"Cleaning up…" with no fraction. Not a correctness issue at a few seconds per page, but multi-page OCR exports will make it one.
 
-## 2. DjVu: no bitonal (`cjb2`) compression, no real line-grouping in the text layer
+## 2. DjVu: no bitonal (`cjb2`) compression
 
 **Status:** open
-scantpaper/gscan2pdf behavior: picks `cjb2` (bitonal JB2 encoder, better compression ratio) for already-thresholded/black-and-white pages and `c44` (IW44) otherwise; the hidden-text layer preserves real line/paragraph structure (from hOCR's own hierarchy).
-scanrpaper status: `djvu.rs` always uses `c44`, even for `Adjustments::threshold`-produced pages — `cjb2` needs true 1-bit PBM input and `image` has no native 1-bit `DynamicImage` variant to produce one from a `Luma8` page (see `tech-stack.md`). Pages still compress and render correctly via `c44`, just not at JB2's specialized bitonal ratio. Separately, the text layer wraps all of a page's words in one `line` zone rather than real visual line breaks, since `pdftotext -bbox` (the word-box source, see `engineering-log.md` #6) gives a flat word list, not line/paragraph structure — DjVu text search/selection still works correctly off the word-level tree regardless.
+scantpaper/gscan2pdf behavior: picks `cjb2` (bitonal JB2 encoder, better compression ratio) for already-thresholded/black-and-white pages and `c44` (IW44) otherwise.
+scanrpaper status: `djvu.rs` always uses `c44`, even for `Adjustments::threshold`-produced pages — `cjb2` needs true 1-bit PBM input and `image` has no native 1-bit `DynamicImage` variant to produce one from a `Luma8` page (see `tech-stack.md`). Pages still compress and render correctly via `c44`, just not at JB2's specialized bitonal ratio. (The text layer's line/paragraph grouping half of this entry closed in Phase 6, see `engineering-log.md` #27.)
 
 ## 3. No ADF/duplex
 

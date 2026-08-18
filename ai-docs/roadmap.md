@@ -107,6 +107,14 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   landed for); no real-hardware verification yet. Narrowed scope (no
   paper-size editor, no `page-height`/`page-width` reading) tracked as
   `gaps.md` #8.
+- ✅ SANE `page-height`/`page-width` geometry fallback — see
+  `engineering-log.md` #26. Narrows `gaps.md` #8; not verified against
+  real hardware or the `sane-test` fixture (neither exposes these
+  options).
+- ✅ DjVu text-layer line/paragraph grouping (`pdftotext -bbox-layout`,
+  real `page > para > line > word` zones instead of one flat `line`) —
+  see `engineering-log.md` #27. Narrows `gaps.md` #2 to just the `cjb2`
+  bitonal-compression half.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/
