@@ -200,7 +200,7 @@ impl Document {
             .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
             .map(|utc| {
                 utc.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
+                    .format("%Y-%m-%d %H:%M:%S")
                     .to_string()
             })
             .unwrap_or_else(|| name.to_string())
@@ -407,7 +407,7 @@ mod resumable_sessions_probe {
             chrono::DateTime::from_timestamp(1755590400, 0)
                 .unwrap()
                 .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
+                .format("%Y-%m-%d %H:%M:%S")
                 .to_string()
         );
     }

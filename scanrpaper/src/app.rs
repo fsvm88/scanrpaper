@@ -17,7 +17,7 @@ use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::widget::Stack;
 use cosmic::iced::{Alignment, Border, Color, Length, Subscription};
 use cosmic::prelude::*;
-use cosmic::widget::{self, about::About, menu};
+use cosmic::widget::{self, about::About, icon, menu};
 use image::DynamicImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -398,6 +398,12 @@ pub struct AppModel {
     /// Pending options for the next "Clean up" run, persists across pages.
     unpaper_options: UnpaperOptions,
     show_unpaper_panel: bool,
+    /// Whether the crop/adjustments tool sections in the right sidebar are
+    /// expanded — same collapsed-by-default pattern as `show_unpaper_panel`,
+    /// applied to the other two per-page tool panels once the sidebar
+    /// switched from always-showing everything to one button per tool.
+    show_crop_panel: bool,
+    show_adjustments_panel: bool,
     /// Whether `ocrmypdf` was found on `$PATH` at startup.
     ocr_available: bool,
     /// Installed tesseract language codes (`ocr::list_languages`).
@@ -468,6 +474,8 @@ pub enum Message {
     ClearCrop,
     SetAdjustments(Adjustments),
     ToggleUnpaperPanel,
+    ToggleCropPanel,
+    ToggleAdjustmentsPanel,
     SetUnpaperOptions(UnpaperOptions),
     RunUnpaper,
     UnpaperFinished(Result<DynamicImage, AppError>),
@@ -607,6 +615,8 @@ impl cosmic::Application for AppModel {
             unpaper_available: unpaper::is_available(),
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
+            show_crop_panel: false,
+            show_adjustments_panel: false,
             ocr_available: ocr::is_available(),
             ocr_languages: Vec::new(),
             selected_ocr_language: None,
@@ -805,9 +815,87 @@ impl cosmic::Application for AppModel {
             .chain(paper_formats.iter().map(|format| format.label()))
             .collect();
 
-        // Scan-device settings: one dropdown per line — three dropdowns
-        // sharing a row doesn't fit the settings sidebar's fixed width.
-        let device_column = widget::column::with_capacity(4)
+        // Resume-a-crashed-session, at the far left of the top bar: a
+        // dropdown of "YYYY-MM-DD HH:MM:SS" timestamps (`Document::
+        // session_label`) when any exist, otherwise a plain disabled-looking
+        // label — never an empty gap where the control would otherwise be.
+        let resume_widget: Element<'_, Message> = if self.resumable_sessions.is_empty() {
+            widget::text::body(fl!("no-crashed-session")).into()
+        } else {
+            let session_labels: Vec<String> = self
+                .resumable_sessions
+                .iter()
+                .map(|dir| Document::session_label(dir))
+                .collect();
+            widget::row::with_capacity(2)
+                .push(widget::dropdown(
+                    session_labels,
+                    self.selected_resumable_session,
+                    Message::SelectResumableSession,
+                ))
+                .push(
+                    widget::button::standard(fl!("resume-session-button")).on_press_maybe(
+                        (!self.busy && self.selected_resumable_session.is_some())
+                            .then_some(Message::ResumeSession),
+                    ),
+                )
+                .spacing(space_s)
+                .align_y(Alignment::Center)
+                .into()
+        };
+
+        // Quick-export cluster at the far right of the top bar — one button
+        // per format, using whatever the right sidebar's export settings
+        // (downsample/encrypt/JPEG quality/TIFF compression) currently say.
+        let mut export_quick_row = widget::row::with_capacity(6)
+            .push(widget::button::standard(fl!("export-pdf")).on_press_maybe(
+                (!self.busy && !self.document.is_empty()).then_some(Message::ExportPdf),
+            ))
+            .push(widget::button::standard(fl!("export-tiff")).on_press_maybe(
+                (!self.busy && !self.document.is_empty()).then_some(Message::ExportTiff),
+            ))
+            .push(
+                widget::button::standard(fl!("export-png")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::ExportImages(ImageExportFormat::Png)),
+                ),
+            )
+            .push(widget::button::standard(fl!("export-jpeg")).on_press_maybe(
+                (!self.busy && !self.document.is_empty()).then_some(Message::ExportImages(
+                    ImageExportFormat::Jpeg {
+                        quality: self.jpeg_quality,
+                    },
+                )),
+            ));
+        if self.djvu_available {
+            export_quick_row =
+                export_quick_row.push(widget::button::standard(fl!("export-djvu")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty()).then_some(Message::ExportDjvu),
+                ));
+        }
+        if self.ocr_available {
+            export_quick_row =
+                export_quick_row.push(widget::button::standard(fl!("export-text")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty()).then_some(Message::ExportText),
+                ));
+        }
+        let export_quick_row = export_quick_row.spacing(space_s).align_y(Alignment::Center);
+
+        // --- Top bar: scanner + profile settings, below the header toolbar
+        // --- (moved out of the right sidebar — this is one row per group
+        // now that the top bar has the full window width to work with,
+        // instead of one dropdown per line in a 300px-wide column).
+        let device_row = widget::row::with_capacity(9)
+            .push(resume_widget)
+            // `divider::vertical` defaults to `Length::Fill` height (it's
+            // meant to span a container someone else bounds, e.g. a
+            // sidebar) — inside a bare Row that made the *row* stretch to
+            // fill all available vertical space instead of staying one line
+            // tall, which is what actually blew up the top bar's height
+            // (confirmed via an interactive screenshot: a huge blank gap
+            // between rows). Capping it to the row's own line height fixes
+            // that without losing the visual separator.
+            .push(widget::divider::vertical::default().height(Length::Fixed(24.0)))
             .push(widget::dropdown(
                 device_names,
                 self.selected_device,
@@ -825,14 +913,11 @@ impl cosmic::Application for AppModel {
             ))
             .push_maybe((!paper_formats.is_empty()).then(|| {
                 widget::row::with_capacity(2)
-                    .push(
-                        widget::dropdown(
-                            paper_size_names,
-                            Some(self.selected_paper_size),
-                            Message::SelectPaperSize,
-                        )
-                        .width(Length::Fill),
-                    )
+                    .push(widget::dropdown(
+                        paper_size_names,
+                        Some(self.selected_paper_size),
+                        Message::SelectPaperSize,
+                    ))
                     .push(
                         widget::button::standard(fl!("paper-edit"))
                             .on_press(Message::EditPaperSizes),
@@ -840,9 +925,6 @@ impl cosmic::Application for AppModel {
                     .spacing(space_s)
                     .align_y(Alignment::Center)
             }))
-            .spacing(space_s);
-
-        let scan_row = widget::row::with_capacity(2)
             .push(
                 widget::button::standard(fl!("refresh-devices"))
                     .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
@@ -851,6 +933,8 @@ impl cosmic::Application for AppModel {
                 widget::button::suggested(fl!("scan-button"))
                     .on_press_maybe((!self.busy && self.can_scan()).then_some(Message::StartScan)),
             )
+            .push(widget::Space::new().width(Length::Fill))
+            .push(export_quick_row)
             .spacing(space_s)
             .align_y(Alignment::Center);
 
@@ -860,7 +944,7 @@ impl cosmic::Application for AppModel {
             .iter()
             .map(|p| p.name.clone())
             .collect();
-        let profile_column = widget::column::with_capacity(3)
+        let profile_row = widget::row::with_capacity(4)
             .push(widget::dropdown(
                 profile_names,
                 self.selected_profile,
@@ -871,24 +955,37 @@ impl cosmic::Application for AppModel {
                     .on_input(Message::SetProfileNameInput),
             )
             .push(
-                widget::row::with_capacity(2)
-                    .push(
-                        widget::button::destructive(fl!("delete-profile")).on_press_maybe(
-                            self.selected_profile
-                                .is_some()
-                                .then_some(Message::DeleteProfile),
-                        ),
-                    )
-                    .push(
-                        widget::button::suggested(fl!("save-profile")).on_press_maybe(
-                            (!self.profile_name_input.trim().is_empty()
-                                && self.selected_device.is_some())
-                            .then_some(Message::SaveProfile),
-                        ),
-                    )
-                    .spacing(space_s),
+                widget::button::destructive(fl!("delete-profile")).on_press_maybe(
+                    self.selected_profile
+                        .is_some()
+                        .then_some(Message::DeleteProfile),
+                ),
             )
-            .spacing(space_s);
+            .push(
+                widget::button::suggested(fl!("save-profile")).on_press_maybe(
+                    (!self.profile_name_input.trim().is_empty() && self.selected_device.is_some())
+                        .then_some(Message::SaveProfile),
+                ),
+            )
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
+        let mut top_bar = widget::column::with_capacity(3)
+            .spacing(space_s)
+            .padding(space_s);
+        if !self.missing_dependencies.is_empty() {
+            top_bar = top_bar.push(widget::text::body(fl!(
+                "missing-dependencies",
+                tools = self.missing_dependencies.join(", ")
+            )));
+        }
+        let top_bar = widget::container(
+            top_bar
+                .push(device_row)
+                .push(profile_row)
+                .push(widget::divider::horizontal::default()),
+        )
+        .width(Length::Fill);
 
         let tiff_compression_labels: Vec<String> = TIFF_COMPRESSIONS
             .iter()
@@ -911,43 +1008,12 @@ impl cosmic::Application for AppModel {
             )))
             .spacing(space_s);
 
-        // Export/session actions: a vertical list of full-width buttons,
-        // not a row — up to seven buttons plus the OCR controls would
-        // overflow a fixed-width sidebar as a single horizontal row.
-        let mut export_column = widget::column::with_capacity(8).push(filename_template_column);
-
-        if !self.resumable_sessions.is_empty() {
-            let session_labels: Vec<String> = self
-                .resumable_sessions
-                .iter()
-                .map(|dir| Document::session_label(dir))
-                .collect();
-            export_column = export_column.push(
-                widget::column::with_capacity(3)
-                    .push(widget::text::body(fl!("resume-session")))
-                    .push(widget::dropdown(
-                        session_labels,
-                        self.selected_resumable_session,
-                        Message::SelectResumableSession,
-                    ))
-                    .push(
-                        widget::button::standard(fl!("resume-session-button")).on_press_maybe(
-                            (!self.busy && self.selected_resumable_session.is_some())
-                                .then_some(Message::ResumeSession),
-                        ),
-                    )
-                    .spacing(space_s),
-            );
-        }
-
-        export_column = export_column
-            .push(
-                widget::button::standard(fl!("new-session"))
-                    .on_press_maybe((!self.busy).then_some(Message::NewSession)),
-            )
-            .push(widget::button::standard(fl!("export-pdf")).on_press_maybe(
-                (!self.busy && !self.document.is_empty()).then_some(Message::ExportPdf),
-            ))
+        // Export *settings* only — the export actions themselves are the
+        // quick-export cluster in the top bar now (`export_quick_row`); a
+        // button here for the same message would just be a duplicate one
+        // scroll away from the one that actually does something.
+        let mut export_column = widget::column::with_capacity(6)
+            .push(filename_template_column)
             .push(
                 widget::checkbox(self.pdf_downsample_enabled)
                     .label(fl!("pdf-downsample"))
@@ -981,27 +1047,7 @@ impl cosmic::Application for AppModel {
                 );
         }
 
-        if self.djvu_available {
-            export_column =
-                export_column.push(widget::button::standard(fl!("export-djvu")).on_press_maybe(
-                    (!self.busy && !self.document.is_empty()).then_some(Message::ExportDjvu),
-                ));
-        }
-
         export_column = export_column
-            .push(
-                widget::button::standard(fl!("export-png")).on_press_maybe(
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::ExportImages(ImageExportFormat::Png)),
-                ),
-            )
-            .push(widget::button::standard(fl!("export-jpeg")).on_press_maybe(
-                (!self.busy && !self.document.is_empty()).then_some(Message::ExportImages(
-                    ImageExportFormat::Jpeg {
-                        quality: self.jpeg_quality,
-                    },
-                )),
-            ))
             .push(
                 widget::row::with_capacity(2)
                     .push(widget::text::body(fl!("jpeg-quality")))
@@ -1017,9 +1063,6 @@ impl cosmic::Application for AppModel {
                     .spacing(space_s)
                     .align_y(Alignment::Center),
             )
-            .push(widget::button::standard(fl!("export-tiff")).on_press_maybe(
-                (!self.busy && !self.document.is_empty()).then_some(Message::ExportTiff),
-            ))
             .push(widget::dropdown(
                 tiff_compression_labels,
                 TIFF_COMPRESSIONS
@@ -1030,20 +1073,12 @@ impl cosmic::Application for AppModel {
                         TIFF_COMPRESSIONS.get(index).copied().unwrap_or_default(),
                     )
                 },
-            ));
-
-        if self.ocr_available {
-            export_column =
-                export_column.push(widget::button::standard(fl!("export-text")).on_press_maybe(
-                    (!self.busy && !self.document.is_empty()).then_some(Message::ExportText),
-                ));
-        }
-
-        export_column = export_column.push(
-            widget::checkbox(self.view_after_export)
-                .label(fl!("view-after-export"))
-                .on_toggle(Message::SetViewAfterExport),
-        );
+            ))
+            .push(
+                widget::checkbox(self.view_after_export)
+                    .label(fl!("view-after-export"))
+                    .on_toggle(Message::SetViewAfterExport),
+            );
 
         // Bottom padding matters here specifically: this column sits
         // inside a scrollable, so without it the last row (the unpaper
@@ -1054,18 +1089,7 @@ impl cosmic::Application for AppModel {
             .spacing(space_s)
             .padding(space_s);
 
-        if !self.missing_dependencies.is_empty() {
-            right_sidebar = right_sidebar.push(widget::text::body(fl!(
-                "missing-dependencies",
-                tools = self.missing_dependencies.join(", ")
-            )));
-        }
-
-        right_sidebar = right_sidebar
-            .push(device_column)
-            .push(scan_row)
-            .push(profile_column)
-            .push(export_column);
+        right_sidebar = right_sidebar.push(export_column);
 
         if self.ocr_available {
             right_sidebar = right_sidebar
@@ -1104,13 +1128,30 @@ impl cosmic::Application for AppModel {
             );
         }
 
-        let left_sidebar = widget::column::with_capacity(2)
+        // "New Session" at the very top of the sidebar — it starts a fresh
+        // page list, so it reads naturally above the list it's about to
+        // replace, rather than at the bottom next to the per-page tools.
+        let left_sidebar = widget::column::with_capacity(4)
+            .push(
+                widget::button::standard(fl!("new-session"))
+                    .width(Length::Fill)
+                    .on_press_maybe((!self.busy).then_some(Message::NewSession)),
+            )
             .push(widget::text::body(fl!(
                 "page-count",
                 count = self.document.pages().len()
             )))
             .push(widget::scrollable(thumbnail_list).height(Length::Fill))
             .spacing(space_s);
+
+        // Rotate/move/delete for the selected page live at the bottom, next
+        // to the list they act on, rather than in a header toolbar or above
+        // the preview.
+        let left_sidebar = left_sidebar.push(page_ops_row(
+            space_s,
+            self.selected_page,
+            self.document.pages().len(),
+        ));
 
         let left_sidebar = widget::container(left_sidebar)
             .width(Length::Fixed(180.0))
@@ -1122,44 +1163,8 @@ impl cosmic::Application for AppModel {
             .padding(space_s);
 
         if let Some(handle) = &self.preview {
-            let page_count = self.document.pages().len();
             let index = self.selected_page.unwrap_or(0);
-            let page_controls = widget::row::with_capacity(4)
-                .push(
-                    widget::button::standard(fl!("rotate-left"))
-                        .on_press(Message::RotatePage { clockwise: false }),
-                )
-                .push(
-                    widget::button::standard(fl!("rotate-right"))
-                        .on_press(Message::RotatePage { clockwise: true }),
-                )
-                .push(
-                    widget::button::standard(fl!("move-page-up"))
-                        .on_press_maybe((index > 0).then_some(Message::MovePageUp)),
-                )
-                .push(
-                    widget::button::standard(fl!("move-page-down"))
-                        .on_press_maybe((index + 1 < page_count).then_some(Message::MovePageDown)),
-                )
-                .push(widget::button::destructive(fl!("delete-page")).on_press(Message::DeletePage))
-                .spacing(space_s);
-
-            center = center.push(page_controls);
-
             let scale = self.zoom_scale();
-            let zoom_row = widget::row::with_capacity(5)
-                .push(widget::button::standard(fl!("zoom-out")).on_press(Message::ZoomOut))
-                .push(widget::text::body(format!("{:.0}%", scale * 100.0)))
-                .push(widget::button::standard(fl!("zoom-in")).on_press(Message::ZoomIn))
-                .push(widget::button::standard(fl!("zoom-fit")).on_press(Message::ZoomFit))
-                .push(
-                    widget::button::standard(fl!("zoom-actual-size"))
-                        .on_press(Message::ZoomActualSize),
-                )
-                .spacing(space_s)
-                .align_y(Alignment::Center);
-
-            center = center.push(zoom_row);
 
             // `.get(index)` rather than `[index]`: `self.preview`/
             // `selected_page` are normally kept in sync with
@@ -1177,6 +1182,26 @@ impl cosmic::Application for AppModel {
                 });
                 center = center.push(crop_overlay(handle, base_w, base_h, crop, scale));
             }
+
+            // Zoom controls at the bottom of the preview, not the top —
+            // centered under the page rather than left-aligned with it.
+            let zoom_row = widget::row::with_capacity(5)
+                .push(widget::button::standard(fl!("zoom-out")).on_press(Message::ZoomOut))
+                .push(widget::text::body(format!("{:.0}%", scale * 100.0)))
+                .push(widget::button::standard(fl!("zoom-in")).on_press(Message::ZoomIn))
+                .push(widget::button::standard(fl!("zoom-fit")).on_press(Message::ZoomFit))
+                .push(
+                    widget::button::standard(fl!("zoom-actual-size"))
+                        .on_press(Message::ZoomActualSize),
+                )
+                .spacing(space_s)
+                .align_y(Alignment::Center);
+
+            center = center.push(
+                widget::container(zoom_row)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center),
+            );
         } else {
             center = center.push(widget::text::body(fl!("no-page-selected")));
         }
@@ -1189,7 +1214,7 @@ impl cosmic::Application for AppModel {
                 })
                 .height(Length::Fill),
         )
-        .width(Length::Fill)
+        .width(Length::FillPortion(3))
         .align_x(Horizontal::Center)
         .align_y(Vertical::Top);
 
@@ -1206,9 +1231,23 @@ impl cosmic::Application for AppModel {
                     height: base_h,
                 });
 
-                right_sidebar = right_sidebar
-                    .push(crop_controls_row(space_s, base_w, base_h, crop))
-                    .push(adjustments_panel(space_s, page.adjustments));
+                right_sidebar = right_sidebar.push(section_toggle(
+                    fl!("crop-section"),
+                    Message::ToggleCropPanel,
+                ));
+                if self.show_crop_panel {
+                    right_sidebar =
+                        right_sidebar.push(crop_controls_row(space_s, base_w, base_h, crop));
+                }
+
+                right_sidebar = right_sidebar.push(section_toggle(
+                    fl!("adjustments-section"),
+                    Message::ToggleAdjustmentsPanel,
+                ));
+                if self.show_adjustments_panel {
+                    right_sidebar =
+                        right_sidebar.push(adjustments_panel(space_s, page.adjustments));
+                }
 
                 if self.unpaper_available {
                     right_sidebar = right_sidebar.push(unpaper_panel(
@@ -1221,22 +1260,47 @@ impl cosmic::Application for AppModel {
             }
         }
 
+        // Vertical-only, not `Direction::Both`: a scrollable with horizontal
+        // scrolling enabled hands its content an *unbounded* width limit
+        // (iced's `scrollable::layout` — horizontal scrolling means content
+        // may be wider than the viewport, so it can't also be width-clamped
+        // to it), which made every `Length::Fill` inside this sidebar
+        // collapse to its natural minimum width instead of stretching —
+        // the actual cause of the sidebar staying narrow after widening its
+        // container (confirmed via an interactive screenshot: labels were
+        // wrapping into a column a few characters wide despite a much wider
+        // window). Nothing in this sidebar needs to scroll sideways.
         let right_sidebar = widget::container(
-            widget::scrollable(right_sidebar)
-                .direction(cosmic::iced::widget::scrollable::Direction::Both {
-                    vertical: cosmic::iced::widget::scrollable::Scrollbar::new(),
-                    horizontal: cosmic::iced::widget::scrollable::Scrollbar::new(),
-                })
+            widget::scrollable(right_sidebar.width(Length::Fill))
+                .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
+                    cosmic::iced::widget::scrollable::Scrollbar::new(),
+                ))
+                .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .width(Length::Fixed(300.0))
+        .width(Length::FillPortion(2))
         .height(Length::Fill);
 
-        widget::row::with_capacity(3)
+        // Both of these need an explicit `Length::Fill`, not just their
+        // FillPortion/Fill children: a Row/Column's own default width is
+        // Shrink, and without this the whole `panes` row (and everything
+        // under it, including the right sidebar) sized itself to content
+        // instead of the window — the right sidebar looked pinned to a
+        // fixed width off to the side no matter how wide the window got,
+        // even though its own `Length::FillPortion(2)` was correct in
+        // isolation (confirmed via an interactive screenshot).
+        let panes = widget::row::with_capacity(3)
             .push(left_sidebar)
             .push(center)
             .push(right_sidebar)
             .spacing(space_s)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        widget::column::with_capacity(2)
+            .push(top_bar)
+            .push(panes)
+            .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
@@ -1878,6 +1942,14 @@ impl cosmic::Application for AppModel {
 
             Message::ToggleUnpaperPanel => {
                 self.show_unpaper_panel = !self.show_unpaper_panel;
+            }
+
+            Message::ToggleCropPanel => {
+                self.show_crop_panel = !self.show_crop_panel;
+            }
+
+            Message::ToggleAdjustmentsPanel => {
+                self.show_adjustments_panel = !self.show_adjustments_panel;
             }
 
             Message::SetUnpaperOptions(options) => {
@@ -2934,6 +3006,72 @@ mod export_djvu {
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A tooltipped icon button, shared by the header toolbar and the left
+/// sidebar's page-ops row.
+fn icon_button(
+    name: &'static str,
+    tooltip: String,
+) -> widget::button::IconButton<'static, Message> {
+    widget::button::icon(icon::from_name(name)).tooltip(tooltip)
+}
+
+/// Rotate/reorder/delete for the selected page — grouped with the page list
+/// and thumbnails at the bottom of the left sidebar, rather than a header
+/// toolbar or the center preview, since these act on whichever page is
+/// selected in that list. Disabled, not hidden, when nothing is selected,
+/// so the row doesn't jump around. Sized up from the old header toolbar's
+/// icon buttons — this is now the *only* place these actions live, so they
+/// need to read clearly at a glance.
+fn page_ops_row(
+    space_s: u16,
+    selected: Option<usize>,
+    page_count: usize,
+) -> Element<'static, Message> {
+    const ICON_SIZE: u16 = 22;
+
+    let sized =
+        |name: &'static str, tooltip: String| icon_button(name, tooltip).icon_size(ICON_SIZE);
+
+    widget::row::with_capacity(5)
+        .push(
+            sized("object-rotate-left-symbolic", fl!("rotate-left"))
+                .on_press_maybe(selected.map(|_| Message::RotatePage { clockwise: false })),
+        )
+        .push(
+            sized("object-rotate-right-symbolic", fl!("rotate-right"))
+                .on_press_maybe(selected.map(|_| Message::RotatePage { clockwise: true })),
+        )
+        .push(
+            sized("go-up-symbolic", fl!("move-page-up")).on_press_maybe(
+                selected
+                    .filter(|&index| index > 0)
+                    .map(|_| Message::MovePageUp),
+            ),
+        )
+        .push(
+            sized("go-down-symbolic", fl!("move-page-down")).on_press_maybe(
+                selected
+                    .filter(|&index| index + 1 < page_count)
+                    .map(|_| Message::MovePageDown),
+            ),
+        )
+        .push(
+            sized("edit-delete-symbolic", fl!("delete-page"))
+                .on_press_maybe(selected.map(|_| Message::DeletePage)),
+        )
+        .spacing(space_s)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// A standalone toggle button for one of the right sidebar's collapsible
+/// per-page tool sections (crop/adjustments/unpaper) — the button is always
+/// shown, its option panel only when expanded (see `Message::
+/// ToggleCropPanel`/`ToggleAdjustmentsPanel`/`ToggleUnpaperPanel`).
+fn section_toggle(label: String, message: Message) -> Element<'static, Message> {
+    widget::button::standard(label).on_press(message).into()
 }
 
 fn to_handle(image: &DynamicImage) -> widget::image::Handle {
