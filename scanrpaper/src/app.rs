@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::config::{Config, ScanProfile};
+use crate::config::{Config, CustomPaper, ScanProfile};
 use crate::djvu;
 use crate::document::{Adjustments, CropRect, Document, find_resumable_sessions};
 use crate::export::{self, ImageExportFormat};
@@ -32,11 +32,14 @@ const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_ICON: &[u8] = include_bytes!("../resources/icons/hicolor/scalable/apps/icon.svg");
 const THUMBNAIL_SIZE: u32 = 120;
 
-/// A selectable paper size for the scan-area geometry (`sane::PaperGeometry`).
-/// Always a top-left-anchored rectangle (no left/top offset) — matching
-/// scantpaper's own default `Paper` config (`config.py`), which is the
-/// behavioral spec this list is taken from; scanrpaper has no paper-size
-/// editor to customize offsets, unlike scantpaper's `dialog/paperlist.py`.
+/// A built-in, localized paper size — always a top-left-anchored rectangle
+/// (no left/top offset). Supplemented, not edited in place, by
+/// user-defined `config::CustomPaper` entries from the paper-size editor
+/// (`Message::EditPaperSizes`) — unlike scantpaper's `dialog/paperlist.py`,
+/// where the built-ins are just the default seed values of one fully
+/// user-editable list, keeping them as a separate `const` here avoids
+/// needing `fl!()`-key renaming/deletion UI for entries the user didn't
+/// create.
 struct PaperFormat {
     name_key: &'static str,
     width_mm: f64,
@@ -66,6 +69,62 @@ const PAPER_FORMATS: &[PaperFormat] = &[
     },
 ];
 
+/// One entry in the paper-size dropdown: a built-in (localized name, always
+/// anchored at `0, 0`) or a user-defined `CustomPaper` (raw name, arbitrary
+/// offset) from `Config::custom_papers`. Unifies the two into one type so
+/// `supported_paper_formats_for`/`paper_geometry_for` don't need to handle
+/// them separately.
+enum PaperFormatRef<'a> {
+    Builtin(&'static PaperFormat),
+    Custom(&'a CustomPaper),
+}
+
+impl PaperFormatRef<'_> {
+    fn width_mm(&self) -> f64 {
+        match self {
+            Self::Builtin(f) => f.width_mm,
+            Self::Custom(f) => f.width_mm,
+        }
+    }
+
+    fn height_mm(&self) -> f64 {
+        match self {
+            Self::Builtin(f) => f.height_mm,
+            Self::Custom(f) => f.height_mm,
+        }
+    }
+
+    fn left_mm(&self) -> f64 {
+        match self {
+            Self::Builtin(_) => 0.0,
+            Self::Custom(f) => f.left_mm,
+        }
+    }
+
+    fn top_mm(&self) -> f64 {
+        match self {
+            Self::Builtin(_) => 0.0,
+            Self::Custom(f) => f.top_mm,
+        }
+    }
+
+    /// `fl!()` requires a string literal, not `format.name_key`, so
+    /// built-ins are mapped to their literal `fl!()` call by hand; custom
+    /// papers use their raw user-typed name as-is.
+    fn label(&self) -> String {
+        match self {
+            Self::Builtin(f) => match f.name_key {
+                "paper-a3" => fl!("paper-a3"),
+                "paper-a4" => fl!("paper-a4"),
+                "paper-us-letter" => fl!("paper-us-letter"),
+                "paper-us-legal" => fl!("paper-us-legal"),
+                other => other.to_string(),
+            },
+            Self::Custom(f) => f.name.clone(),
+        }
+    }
+}
+
 /// Matches scantpaper's `PAPER_TOLERANCE` (`dialog/scan.py`) — millimeters
 /// of slack allowed when checking whether a device's scan-area bounds can
 /// fit a given paper size, absorbing rounding in the device's reported
@@ -82,56 +141,56 @@ const DEFAULT_DPI: i32 = 300;
 /// when picking a default on startup.
 const DEFAULT_OCR_LANGUAGE: &str = "eng";
 
-/// The `PAPER_FORMATS` entries that fit within `bounds` — matching
-/// scantpaper's `scanner/options.py`'s `supports_paper` (the
-/// no-`page-height`/`page-width` branch — see `sane::geometry_bounds_mm`'s
-/// doc comment for why scanrpaper only reads the four primitive geometry
-/// options, not those two redundant convenience ones). Returns empty if
-/// `bounds` is `None` (device doesn't expose millimeter geometry at all).
-fn supported_paper_formats_for(bounds: Option<GeometryBoundsMm>) -> Vec<&'static PaperFormat> {
+/// The `PAPER_FORMATS` + `custom_papers` entries that fit within
+/// `bounds` — matching scantpaper's `scanner/options.py`'s
+/// `supports_paper` (the no-`page-height`/`page-width` branch — see
+/// `sane::geometry_bounds_mm`'s doc comment for why scanrpaper only reads
+/// the four primitive geometry options, not those two redundant
+/// convenience ones), generalized to also check a nonzero `left_mm`/
+/// `top_mm` offset fits within `bounds`' top-left range (built-ins are
+/// always `0, 0`, so this is a no-op for them). Returns empty if `bounds`
+/// is `None` (device doesn't expose millimeter geometry at all).
+fn supported_paper_formats_for(
+    bounds: Option<GeometryBoundsMm>,
+    custom_papers: &[CustomPaper],
+) -> Vec<PaperFormatRef<'_>> {
     let Some(bounds) = bounds else {
         return Vec::new();
     };
     PAPER_FORMATS
         .iter()
+        .map(PaperFormatRef::Builtin)
+        .chain(custom_papers.iter().map(PaperFormatRef::Custom))
         .filter(|format| {
-            bounds.min_tl_x <= PAPER_TOLERANCE_MM
-                && bounds.min_tl_y <= PAPER_TOLERANCE_MM
-                && bounds.max_br_x + PAPER_TOLERANCE_MM >= format.width_mm
-                && bounds.max_br_y + PAPER_TOLERANCE_MM >= format.height_mm
+            bounds.min_tl_x <= format.left_mm() + PAPER_TOLERANCE_MM
+                && bounds.min_tl_y <= format.top_mm() + PAPER_TOLERANCE_MM
+                && bounds.max_br_x + PAPER_TOLERANCE_MM >= format.left_mm() + format.width_mm()
+                && bounds.max_br_y + PAPER_TOLERANCE_MM >= format.top_mm() + format.height_mm()
         })
         .collect()
 }
 
 /// Resolves the paper-size dropdown's selected index (`0` = "Manual",
-/// `i > 0` = the `i`-th entry of `supported_paper_formats_for(bounds)`)
-/// into the `PaperGeometry` a scan should request — `None` for "Manual"
-/// or an out-of-range index (e.g. stale after a device switch shrank the
-/// supported list). Always `l = t = 0`, matching `PAPER_FORMATS`'/
-/// scantpaper's own default paper definitions (`config.py`'s `Paper`) —
-/// scanrpaper has no paper-size editor to customize offsets.
-fn paper_geometry_for(selected: usize, bounds: Option<GeometryBoundsMm>) -> Option<PaperGeometry> {
-    let format = selected
-        .checked_sub(1)
-        .and_then(|i| supported_paper_formats_for(bounds).get(i).copied())?;
+/// `i > 0` = the `i`-th entry of `supported_paper_formats_for(bounds,
+/// custom_papers)`) into the `PaperGeometry` a scan should request —
+/// `None` for "Manual" or an out-of-range index (e.g. stale after a
+/// device switch shrank the supported list).
+fn paper_geometry_for(
+    selected: usize,
+    bounds: Option<GeometryBoundsMm>,
+    custom_papers: &[CustomPaper],
+) -> Option<PaperGeometry> {
+    let format = selected.checked_sub(1).and_then(|i| {
+        supported_paper_formats_for(bounds, custom_papers)
+            .into_iter()
+            .nth(i)
+    })?;
     Some(PaperGeometry {
-        left_mm: 0.0,
-        top_mm: 0.0,
-        width_mm: format.width_mm,
-        height_mm: format.height_mm,
+        left_mm: format.left_mm(),
+        top_mm: format.top_mm(),
+        width_mm: format.width_mm(),
+        height_mm: format.height_mm(),
     })
-}
-
-/// `fl!()` requires a string literal, not `format.name_key`, so this maps
-/// each `PaperFormat`'s key to its literal `fl!()` call by hand.
-fn paper_format_label(format: &PaperFormat) -> String {
-    match format.name_key {
-        "paper-a3" => fl!("paper-a3"),
-        "paper-a4" => fl!("paper-a4"),
-        "paper-us-letter" => fl!("paper-us-letter"),
-        "paper-us-legal" => fl!("paper-us-legal"),
-        other => other.to_string(),
-    }
 }
 
 /// Canonical ordering for the TIFF-compression dropdown — both the display
@@ -146,7 +205,7 @@ const TIFF_COMPRESSIONS: [export::TiffCompression; 3] = [
 
 /// `fl!()` requires a string literal, not a variable, so this maps each
 /// `TiffCompression` variant to its literal `fl!()` call by hand — same
-/// constraint as `paper_format_label`.
+/// constraint as `PaperFormatRef::label`.
 fn tiff_compression_label(compression: export::TiffCompression) -> String {
     match compression {
         export::TiffCompression::None => fl!("tiff-compression-none"),
@@ -255,14 +314,21 @@ pub struct AppModel {
     selected_mode: Option<usize>,
     selected_resolution: Option<usize>,
     /// Index into the paper-size dropdown (`0` = "Manual", the default —
-    /// resets the device's scan area to its full bounds; `i > 0` picks
-    /// `PAPER_FORMATS`' `i`-th entry that fits `capabilities.geometry_bounds_mm`,
-    /// see `paper_geometry_for`/`supported_paper_formats`). The dropdown
-    /// itself is only shown when at least one `PAPER_FORMATS` entry fits
-    /// the selected device's bounds — a device exposing millimeter
-    /// geometry too small for any of them (or none at all) never shows a
-    /// dropdown with only "Manual" in it.
+    /// resets the device's scan area to its full bounds; `i > 0` picks the
+    /// `i`-th entry of `PAPER_FORMATS` + `config.custom_papers` that fits
+    /// `capabilities.geometry_bounds_mm`, see `paper_geometry_for`/
+    /// `supported_paper_formats`). The dropdown itself is only shown when
+    /// at least one entry fits the selected device's bounds — a device
+    /// exposing millimeter geometry too small for any of them (or none at
+    /// all) never shows a dropdown with only "Manual" in it.
     selected_paper_size: usize,
+    /// Draft rows for the paper-size editor dialog (`Message::
+    /// EditPaperSizes` opens it, seeded from `config.custom_papers`;
+    /// `Message::ApplyPaperSizes`/`CancelPaperSizes` closes it, applying or
+    /// discarding the draft). `None` when the editor isn't open — doubles
+    /// as the `dialog()` visibility flag, same pattern as
+    /// `confirm_new_session`.
+    editing_paper_sizes: Option<Vec<CustomPaper>>,
     /// Whether a device listing, capability query, scan, or export is in flight.
     busy: bool,
     /// Running `0.0..=1.0` fraction of the in-flight scan, if any — drives
@@ -361,6 +427,16 @@ pub enum Message {
     SelectMode(usize),
     SelectResolution(usize),
     SelectPaperSize(usize),
+    EditPaperSizes,
+    AddCustomPaperSize,
+    RemoveCustomPaperSize(usize),
+    SetCustomPaperName(usize, String),
+    SetCustomPaperWidth(usize, u32),
+    SetCustomPaperHeight(usize, u32),
+    SetCustomPaperLeft(usize, u32),
+    SetCustomPaperTop(usize, u32),
+    ApplyPaperSizes,
+    CancelPaperSizes,
     StartScan,
     ScanProgress(f32),
     ScanFinished(Result<ScanOutcome, AppError>),
@@ -497,6 +573,7 @@ impl cosmic::Application for AppModel {
             selected_mode: None,
             selected_resolution: None,
             selected_paper_size: 0,
+            editing_paper_sizes: None,
             busy: false,
             scan_progress: None,
             status: fl!("status-idle"),
@@ -590,22 +667,106 @@ impl cosmic::Application for AppModel {
     }
 
     /// Display a confirmation dialog when `Message::NewSession` would
-    /// discard the current session's pages.
+    /// discard the current session's pages, or the paper-size editor
+    /// (`Message::EditPaperSizes`) when it's open — mutually exclusive,
+    /// each gated on its own model field.
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
-        if !self.confirm_new_session {
-            return None;
+        if self.confirm_new_session {
+            return Some(
+                widget::dialog()
+                    .title(fl!("new-session-confirm-title"))
+                    .body(fl!("new-session-confirm-body"))
+                    .primary_action(
+                        widget::button::destructive(fl!("new-session-confirm-discard"))
+                            .on_press(Message::ConfirmNewSession),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::CancelNewSession),
+                    )
+                    .into(),
+            );
         }
+
+        let editing = self.editing_paper_sizes.as_ref()?;
+        let space_s = cosmic::theme::spacing().space_s;
+
+        let mut rows = widget::column::with_capacity(editing.len() + 1).spacing(space_s);
+        for (index, paper) in editing.iter().enumerate() {
+            rows = rows.push(
+                widget::column::with_capacity(3)
+                    .push(
+                        widget::row::with_capacity(2)
+                            .push(
+                                widget::text_input(fl!("paper-name-placeholder"), &paper.name)
+                                    .on_input(move |text| Message::SetCustomPaperName(index, text))
+                                    .width(Length::Fill),
+                            )
+                            .push(
+                                widget::button::destructive(fl!("paper-remove"))
+                                    .on_press(Message::RemoveCustomPaperSize(index)),
+                            )
+                            .spacing(space_s)
+                            .align_y(Alignment::Center),
+                    )
+                    .push(
+                        widget::row::with_capacity(2)
+                            .push(widget::spin_button(
+                                paper.width_mm.round().to_string(),
+                                fl!("paper-width"),
+                                paper.width_mm.round() as u32,
+                                1,
+                                1,
+                                2000,
+                                move |value| Message::SetCustomPaperWidth(index, value),
+                            ))
+                            .push(widget::spin_button(
+                                paper.height_mm.round().to_string(),
+                                fl!("paper-height"),
+                                paper.height_mm.round() as u32,
+                                1,
+                                1,
+                                2000,
+                                move |value| Message::SetCustomPaperHeight(index, value),
+                            ))
+                            .spacing(space_s),
+                    )
+                    .push(
+                        widget::row::with_capacity(2)
+                            .push(widget::spin_button(
+                                paper.left_mm.round().to_string(),
+                                fl!("paper-left"),
+                                paper.left_mm.round() as u32,
+                                1,
+                                0,
+                                2000,
+                                move |value| Message::SetCustomPaperLeft(index, value),
+                            ))
+                            .push(widget::spin_button(
+                                paper.top_mm.round().to_string(),
+                                fl!("paper-top"),
+                                paper.top_mm.round() as u32,
+                                1,
+                                0,
+                                2000,
+                                move |value| Message::SetCustomPaperTop(index, value),
+                            ))
+                            .spacing(space_s),
+                    )
+                    .spacing(space_s),
+            );
+        }
+        rows = rows
+            .push(widget::button::standard(fl!("paper-add")).on_press(Message::AddCustomPaperSize));
 
         Some(
             widget::dialog()
-                .title(fl!("new-session-confirm-title"))
-                .body(fl!("new-session-confirm-body"))
+                .title(fl!("paper-editor-title"))
+                .control(widget::scrollable(rows).height(Length::Fixed(300.0)))
                 .primary_action(
-                    widget::button::destructive(fl!("new-session-confirm-discard"))
-                        .on_press(Message::ConfirmNewSession),
+                    widget::button::suggested(fl!("apply")).on_press(Message::ApplyPaperSizes),
                 )
                 .secondary_action(
-                    widget::button::standard(fl!("cancel")).on_press(Message::CancelNewSession),
+                    widget::button::standard(fl!("cancel")).on_press(Message::CancelPaperSizes),
                 )
                 .into(),
         )
@@ -628,11 +789,7 @@ impl cosmic::Application for AppModel {
             .collect();
         let paper_formats = self.supported_paper_formats();
         let paper_size_names: Vec<String> = std::iter::once(fl!("paper-manual"))
-            .chain(
-                paper_formats
-                    .iter()
-                    .map(|format| paper_format_label(format)),
-            )
+            .chain(paper_formats.iter().map(|format| format.label()))
             .collect();
 
         // Scan-device settings: one dropdown per line — three dropdowns
@@ -654,11 +811,21 @@ impl cosmic::Application for AppModel {
                 Message::SelectResolution,
             ))
             .push_maybe((!paper_formats.is_empty()).then(|| {
-                widget::dropdown(
-                    paper_size_names,
-                    Some(self.selected_paper_size),
-                    Message::SelectPaperSize,
-                )
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::dropdown(
+                            paper_size_names,
+                            Some(self.selected_paper_size),
+                            Message::SelectPaperSize,
+                        )
+                        .width(Length::Fill),
+                    )
+                    .push(
+                        widget::button::standard(fl!("paper-edit"))
+                            .on_press(Message::EditPaperSizes),
+                    )
+                    .spacing(space_s)
+                    .align_y(Alignment::Center)
             }))
             .spacing(space_s);
 
@@ -1195,6 +1362,106 @@ impl cosmic::Application for AppModel {
 
             Message::SelectPaperSize(index) => {
                 self.selected_paper_size = index;
+            }
+
+            Message::EditPaperSizes => {
+                self.editing_paper_sizes = Some(self.config.custom_papers.clone());
+            }
+
+            Message::AddCustomPaperSize => {
+                if let Some(editing) = self.editing_paper_sizes.as_mut() {
+                    let base_name = fl!("paper-default-name");
+                    let mut name = base_name.clone();
+                    let mut version = 2;
+                    while editing.iter().any(|paper| paper.name == name) {
+                        name = format!("{base_name} ({version})");
+                        version += 1;
+                    }
+                    editing.push(CustomPaper {
+                        name,
+                        width_mm: 210.0,
+                        height_mm: 297.0,
+                        left_mm: 0.0,
+                        top_mm: 0.0,
+                    });
+                }
+            }
+
+            Message::RemoveCustomPaperSize(index) => {
+                if let Some(editing) = self.editing_paper_sizes.as_mut()
+                    && index < editing.len()
+                {
+                    editing.remove(index);
+                }
+            }
+
+            Message::SetCustomPaperName(index, name) => {
+                if let Some(paper) = self
+                    .editing_paper_sizes
+                    .as_mut()
+                    .and_then(|editing| editing.get_mut(index))
+                {
+                    paper.name = name;
+                }
+            }
+
+            Message::SetCustomPaperWidth(index, value) => {
+                if let Some(paper) = self
+                    .editing_paper_sizes
+                    .as_mut()
+                    .and_then(|editing| editing.get_mut(index))
+                {
+                    paper.width_mm = f64::from(value);
+                }
+            }
+
+            Message::SetCustomPaperHeight(index, value) => {
+                if let Some(paper) = self
+                    .editing_paper_sizes
+                    .as_mut()
+                    .and_then(|editing| editing.get_mut(index))
+                {
+                    paper.height_mm = f64::from(value);
+                }
+            }
+
+            Message::SetCustomPaperLeft(index, value) => {
+                if let Some(paper) = self
+                    .editing_paper_sizes
+                    .as_mut()
+                    .and_then(|editing| editing.get_mut(index))
+                {
+                    paper.left_mm = f64::from(value);
+                }
+            }
+
+            Message::SetCustomPaperTop(index, value) => {
+                if let Some(paper) = self
+                    .editing_paper_sizes
+                    .as_mut()
+                    .and_then(|editing| editing.get_mut(index))
+                {
+                    paper.top_mm = f64::from(value);
+                }
+            }
+
+            Message::ApplyPaperSizes => {
+                if let Some(editing) = self.editing_paper_sizes.take() {
+                    self.config.custom_papers = editing;
+                    if let Some(handler) = &self.config_handler {
+                        let _ = self.config.write_entry(handler);
+                    }
+                    // The supported-format list this index was chosen
+                    // against may have just changed shape (sizes
+                    // added/removed/resized) — reset to Manual rather than
+                    // silently keeping a stale index pointed at a
+                    // different paper size than the user picked.
+                    self.selected_paper_size = 0;
+                }
+            }
+
+            Message::CancelPaperSizes => {
+                self.editing_paper_sizes = None;
             }
 
             Message::SetProfileNameInput(text) => {
@@ -1947,6 +2214,7 @@ impl AppModel {
         let geometry = paper_geometry_for(
             self.selected_paper_size,
             self.capabilities.geometry_bounds_mm,
+            &self.config.custom_papers,
         );
         Some(ScanRequest {
             device_name: device.name.clone(),
@@ -1956,11 +2224,15 @@ impl AppModel {
         })
     }
 
-    /// The `PAPER_FORMATS` entries that fit within the selected device's
-    /// scan-area bounds. See `supported_paper_formats_for` (the free
-    /// function this wraps) for the actual logic and its unit tests.
-    fn supported_paper_formats(&self) -> Vec<&'static PaperFormat> {
-        supported_paper_formats_for(self.capabilities.geometry_bounds_mm)
+    /// The `PAPER_FORMATS` + `config.custom_papers` entries that fit
+    /// within the selected device's scan-area bounds. See
+    /// `supported_paper_formats_for` (the free function this wraps) for
+    /// the actual logic and its unit tests.
+    fn supported_paper_formats(&self) -> Vec<PaperFormatRef<'_>> {
+        supported_paper_formats_for(
+            self.capabilities.geometry_bounds_mm,
+            &self.config.custom_papers,
+        )
     }
 
     /// Persists a completed scan as the document's next page. Runs on the
@@ -2177,11 +2449,21 @@ mod load_all_pages_probe {
 
 #[cfg(test)]
 mod paper_size_probe {
-    use super::{GeometryBoundsMm, PAPER_FORMATS, paper_geometry_for, supported_paper_formats_for};
+    use super::{
+        CustomPaper, GeometryBoundsMm, PAPER_FORMATS, PaperFormatRef, paper_geometry_for,
+        supported_paper_formats_for,
+    };
+
+    fn builtin_name_key(format: &PaperFormatRef) -> &'static str {
+        match format {
+            PaperFormatRef::Builtin(f) => f.name_key,
+            PaperFormatRef::Custom(_) => panic!("expected a builtin format"),
+        }
+    }
 
     #[test]
     fn no_bounds_supports_no_paper_sizes() {
-        assert!(supported_paper_formats_for(None).is_empty());
+        assert!(supported_paper_formats_for(None, &[]).is_empty());
     }
 
     #[test]
@@ -2194,9 +2476,9 @@ mod paper_size_probe {
             max_br_x: 210.0,
             max_br_y: 297.0,
         };
-        let names: Vec<&str> = supported_paper_formats_for(Some(bounds))
+        let names: Vec<&str> = supported_paper_formats_for(Some(bounds), &[])
             .iter()
-            .map(|format| format.name_key)
+            .map(builtin_name_key)
             .collect();
         assert_eq!(names, vec!["paper-a4"]);
     }
@@ -2212,9 +2494,9 @@ mod paper_size_probe {
             max_br_x: 209.5,
             max_br_y: 296.5,
         };
-        let names: Vec<&str> = supported_paper_formats_for(Some(bounds))
+        let names: Vec<&str> = supported_paper_formats_for(Some(bounds), &[])
             .iter()
-            .map(|format| format.name_key)
+            .map(builtin_name_key)
             .collect();
         assert_eq!(names, vec!["paper-a4"]);
     }
@@ -2228,7 +2510,7 @@ mod paper_size_probe {
             max_br_y: 420.0,
         };
         assert_eq!(
-            supported_paper_formats_for(Some(bounds)).len(),
+            supported_paper_formats_for(Some(bounds), &[]).len(),
             PAPER_FORMATS.len()
         );
     }
@@ -2236,15 +2518,15 @@ mod paper_size_probe {
     #[test]
     fn nonzero_minimum_top_left_offset_excludes_every_format() {
         // A device that can't scan flush to the top-left corner (min tl-x/y
-        // > 0) can't honor scanrpaper's fixed l=0,t=0 paper formats at all,
-        // even with a generous bottom-right bound.
+        // > 0) can't honor scanrpaper's fixed l=0,t=0 built-in paper
+        // formats at all, even with a generous bottom-right bound.
         let bounds = GeometryBoundsMm {
             min_tl_x: 5.0,
             min_tl_y: 5.0,
             max_br_x: 500.0,
             max_br_y: 500.0,
         };
-        assert!(supported_paper_formats_for(Some(bounds)).is_empty());
+        assert!(supported_paper_formats_for(Some(bounds), &[]).is_empty());
     }
 
     #[test]
@@ -2255,8 +2537,8 @@ mod paper_size_probe {
             max_br_x: 297.0,
             max_br_y: 420.0,
         };
-        assert!(paper_geometry_for(0, Some(bounds)).is_none());
-        assert!(paper_geometry_for(0, None).is_none());
+        assert!(paper_geometry_for(0, Some(bounds), &[]).is_none());
+        assert!(paper_geometry_for(0, None, &[]).is_none());
     }
 
     #[test]
@@ -2270,7 +2552,7 @@ mod paper_size_probe {
             max_br_x: 210.0,
             max_br_y: 297.0,
         };
-        let geometry = paper_geometry_for(1, Some(bounds)).expect("index 1 should resolve");
+        let geometry = paper_geometry_for(1, Some(bounds), &[]).expect("index 1 should resolve");
         assert_eq!(geometry.left_mm, 0.0);
         assert_eq!(geometry.top_mm, 0.0);
         assert_eq!(geometry.width_mm, 210.0);
@@ -2287,7 +2569,44 @@ mod paper_size_probe {
             max_br_x: 210.0,
             max_br_y: 297.0,
         };
-        assert!(paper_geometry_for(99, Some(bounds)).is_none());
+        assert!(paper_geometry_for(99, Some(bounds), &[]).is_none());
+    }
+
+    #[test]
+    fn custom_paper_with_offset_is_included_when_bounds_allow_it() {
+        // A 40x40mm custom size anchored at (20, 20) needs a device whose
+        // scan area reaches (60, 60), not just 40x40 from the origin —
+        // proves the fit check accounts for a nonzero left/top offset, not
+        // just width/height.
+        let custom = CustomPaper {
+            name: "Sticker".to_string(),
+            width_mm: 40.0,
+            height_mm: 40.0,
+            left_mm: 20.0,
+            top_mm: 20.0,
+        };
+        let too_small = GeometryBoundsMm {
+            min_tl_x: 0.0,
+            min_tl_y: 0.0,
+            max_br_x: 50.0,
+            max_br_y: 50.0,
+        };
+        assert!(
+            supported_paper_formats_for(Some(too_small), std::slice::from_ref(&custom)).is_empty()
+        );
+
+        let big_enough = GeometryBoundsMm {
+            min_tl_x: 0.0,
+            min_tl_y: 0.0,
+            max_br_x: 60.0,
+            max_br_y: 60.0,
+        };
+        let geometry = paper_geometry_for(1, Some(big_enough), std::slice::from_ref(&custom))
+            .expect("custom paper should resolve at index 1");
+        assert_eq!(geometry.left_mm, 20.0);
+        assert_eq!(geometry.top_mm, 20.0);
+        assert_eq!(geometry.width_mm, 40.0);
+        assert_eq!(geometry.height_mm, 40.0);
     }
 }
 

@@ -115,6 +115,12 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   real `page > para > line > word` zones instead of one flat `line`) —
   see `engineering-log.md` #27. Narrows `gaps.md` #2 to just the `cjb2`
   bitonal-compression half.
+- ✅ Paper-size editor: an "Edit paper sizes…" dialog (add/remove/edit
+  name + width/height/left/top mm) backed by a new persisted
+  `Config::custom_papers`, supplementing (not replacing) the fixed
+  built-in A3/A4/US Letter/US Legal set — see `engineering-log.md` #28.
+  Closes `gaps.md` #8. Not interactively click-verified (only a static
+  pre-scan screenshot); worth a hands-on pass next session.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/
