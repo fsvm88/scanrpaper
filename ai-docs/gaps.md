@@ -15,11 +15,11 @@ scanrpaper status: ...
 
 Closed items move verbatim to `engineering-log.md` so this file stays open-only.
 
-## 1. No OCR/export progress reporting
+## 1. Export progress reporting: `qpdf` encrypt step has no percent
 
-**Status:** open
-scantpaper/gscan2pdf behavior: progress indication during a scan/OCR pass.
-scanrpaper status: live scan progress is done (`sane::SaneContext::scan`'s `on_progress` callback, see `engineering-log.md` #7) — the status line now reads "Scanning… NN%", computed from bytes read against the frame's declared size. Export (`ocrmypdf`/`djvused`, both single subprocess calls with no incremental byte-progress hook) still shows a static "Exporting…"/"Cleaning up…" with no fraction. Not a correctness issue at a few seconds per page, but multi-page OCR exports will make it one.
+**Status:** open (narrowed — see `engineering-log.md` #29)
+scantpaper/gscan2pdf behavior: progress indication during a scan/OCR pass. scantpaper drives `ocrmypdf` as an imported Python library and hooks its `ProgressBar` plugin API (`savethread.py`'s `SaveThreadProgressBar`) for real per-page OCR progress.
+scanrpaper status: live scan progress was already done (`engineering-log.md` #7). Export progress landed in `engineering-log.md` #29: PDF/DjVu page-writing (`export::write_pdf`, `djvu::write_djvu`) and OCR (`ocr::add_text_layer`, scraping `ocrmypdf --verbose 1`'s stderr log for per-page markers — the best available signal when driving it as a subprocess rather than importing it as scantpaper does) now report real percentages via `Message::ExportProgress`. The one step still without incremental progress is `qpdf` PDF encryption (`export::encrypt_pdf`) — a single subprocess call with no progress hook of any kind, typically sub-second, left showing whatever the prior phase's status text was rather than its own indeterminate label. Plain image (`write_images`)/TIFF (`write_tiff`) export deliberately weren't instrumented (fast, fixed-size loops — a bar that jumps 0→100 was judged not worth the complexity, see that entry).
 
 ## 2. DjVu: no bitonal (`cjb2`) compression
 

@@ -10,8 +10,10 @@
 //! This does a blocking subprocess call — like `unpaper.rs`, must only run
 //! on a blocking-friendly thread.
 
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use image::DynamicImage;
 
@@ -75,21 +77,92 @@ pub fn list_languages() -> Result<Vec<String>, OcrError> {
 /// copy to `output`. `--output-type pdf` keeps the result a plain PDF
 /// rather than `ocrmypdf`'s default PDF/A, which pulls in color-profile
 /// embedding/validation we don't need.
-pub fn add_text_layer(input: &Path, output: &Path, language: &str) -> Result<(), OcrError> {
-    let result = Command::new("ocrmypdf")
+///
+/// `page_count` is `input`'s page count (callers already know it, since
+/// they just wrote it) and `on_progress` is called with the fraction of
+/// pages `ocrmypdf` has *started* OCR'ing so far — the only per-page
+/// signal it exposes when driven as a subprocess rather than scantpaper's
+/// approach of importing it as a library and hooking its Python
+/// `ProgressBar` plugin API (`savethread.py`'s `SaveThreadProgressBar`),
+/// which isn't reachable from outside a Python process. `--verbose 1`'s
+/// debug log is not a stable, documented interface — see
+/// `parse_ocrmypdf_progress_line`'s doc comment and its pinned-format
+/// test for how that risk is contained. Pass `&mut |_| {}` to ignore.
+pub fn add_text_layer(
+    input: &Path,
+    output: &Path,
+    language: &str,
+    page_count: usize,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), OcrError> {
+    let mut child = Command::new("ocrmypdf")
+        .arg("--verbose")
+        .arg("1")
         .arg("--language")
         .arg(language)
         .arg("--output-type")
         .arg("pdf")
         .arg(input)
         .arg(output)
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(OcrError::SpawnOcrmypdf)?;
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
-        return Err(OcrError::ToolFailed { stderr });
+
+    // ocrmypdf's own debug log is all it prints to stderr at `-v 1`
+    // (confirmed empirically, not assumed) — captured in full into
+    // `stderr_log` regardless of whether any line matches the progress
+    // pattern, so `ToolFailed`'s error message is unaffected by whether
+    // progress-tracking recognizes this ocrmypdf version's log format.
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let mut stderr_log = String::new();
+    let mut pages_started = HashSet::new();
+    for line in BufReader::new(stderr).lines() {
+        let Ok(line) = line else { break };
+        if page_count > 0
+            && let Some(page) = parse_ocrmypdf_progress_line(&line)
+            && pages_started.insert(page)
+        {
+            on_progress(pages_started.len() as f32 / page_count as f32);
+        }
+        stderr_log.push_str(&line);
+        stderr_log.push('\n');
+    }
+
+    let status = child.wait().map_err(OcrError::SpawnOcrmypdf)?;
+    if !status.success() {
+        return Err(OcrError::ToolFailed { stderr: stderr_log });
     }
     Ok(())
+}
+
+/// Recognizes ocrmypdf `--verbose 1`'s
+/// `"    <page> Running: ['tesseract', ...]"` log line, the point at
+/// which it starts OCR'ing one page, and extracts `<page>`. This is an
+/// internal debug log, not a documented/stable API — confirmed
+/// empirically (not assumed) that: it's the *only* per-page signal
+/// available when driving `ocrmypdf` as a subprocess (no progress bar is
+/// printed at default verbosity when stderr isn't a tty, and library-only
+/// hooks like scantpaper's `ProgressBar` plugin aren't reachable from a
+/// subprocess); pages can start out of order under `ocrmypdf`'s default
+/// concurrency (observed `1, 3, 2` for a 3-page document), so callers
+/// must track a *set* of seen page numbers, not assume monotonically
+/// increasing ones; and a later, unrelated `"Page <n>"` line (no
+/// `Running: ['tesseract'` suffix, printed once per page during a final
+/// Ghostscript PDF/A pass) does not match this pattern, so it can't
+/// double-count. If a future `ocrmypdf` version changes this log format,
+/// this simply stops matching — `add_text_layer`'s progress reporting
+/// stalls but the export itself is unaffected, since `stderr_log`
+/// capture and the exit-status check don't depend on parsing succeeding.
+/// `progress_line_probe` pins the exact format this was verified against.
+fn parse_ocrmypdf_progress_line(line: &str) -> Option<u32> {
+    let trimmed = line.trim_start();
+    let (number, rest) = trimmed.split_once(' ')?;
+    if rest.starts_with("Running: ['tesseract'") {
+        number.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// Extracts plain reading-order text from a single page image, for the
@@ -120,8 +193,14 @@ fn extract_text_inner(
     image_only: &Path,
     searchable: &Path,
 ) -> Result<String, OcrError> {
-    crate::export::write_pdf(std::slice::from_ref(image), dpi, None, image_only)?;
-    add_text_layer(image_only, searchable, language)?;
+    crate::export::write_pdf(
+        std::slice::from_ref(image),
+        dpi,
+        None,
+        image_only,
+        &mut |_| {},
+    )?;
+    add_text_layer(image_only, searchable, language, 1, &mut |_| {})?;
 
     let output = Command::new("pdftotext")
         .arg(searchable)
@@ -155,8 +234,17 @@ mod ocr_pipeline_probe {
         let image_only = temp_dir.join(format!("scanrpaper-ocr-test-{pid}-image.pdf"));
         let searchable = temp_dir.join(format!("scanrpaper-ocr-test-{pid}-searchable.pdf"));
 
-        write_pdf(&[image], 200.0, None, &image_only).expect("write_pdf");
-        add_text_layer(&image_only, &searchable, "eng").expect("add_text_layer");
+        write_pdf(&[image], 200.0, None, &image_only, &mut |_| {}).expect("write_pdf");
+        let mut progress_calls = Vec::new();
+        add_text_layer(&image_only, &searchable, "eng", 1, &mut |fraction| {
+            progress_calls.push(fraction);
+        })
+        .expect("add_text_layer");
+        assert_eq!(
+            progress_calls,
+            vec![1.0],
+            "single-page OCR should report exactly one progress update, at 100%"
+        );
 
         let output = Command::new("pdftotext")
             .arg(&searchable)
@@ -167,6 +255,56 @@ mod ocr_pipeline_probe {
         assert!(
             text.to_uppercase().contains("HELLO"),
             "expected extractable OCR text containing HELLO, got {text:?}"
+        );
+
+        let _ = std::fs::remove_file(&image_only);
+        let _ = std::fs::remove_file(&searchable);
+    }
+
+    /// Runs the real `ocrmypdf` subprocess over a genuine multi-page PDF
+    /// (default concurrency, not `--jobs 1`) — the case
+    /// `parse_ocrmypdf_progress_line`'s doc comment says arrives
+    /// out-of-order. Confirms `add_text_layer`'s progress reporting
+    /// survives that in practice, not just against a hand-captured log:
+    /// more than one distinct update fires (real per-page granularity,
+    /// not one lump 0->1 jump) and the final update is exactly 1.0.
+    #[test]
+    fn multi_page_ocr_reports_incremental_progress_under_real_concurrency() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture).expect("open fixture");
+        let pages = vec![image.clone(), image.clone(), image];
+
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let image_only = temp_dir.join(format!("scanrpaper-ocr-multi-test-{pid}-image.pdf"));
+        let searchable = temp_dir.join(format!("scanrpaper-ocr-multi-test-{pid}-searchable.pdf"));
+
+        write_pdf(&pages, 200.0, None, &image_only, &mut |_| {}).expect("write_pdf");
+        let mut progress_calls = Vec::new();
+        add_text_layer(
+            &image_only,
+            &searchable,
+            "eng",
+            pages.len(),
+            &mut |fraction| {
+                progress_calls.push(fraction);
+            },
+        )
+        .expect("add_text_layer");
+
+        assert!(
+            progress_calls.len() > 1,
+            "expected more than one progress update across 3 pages, got {progress_calls:?}"
+        );
+        assert_eq!(
+            progress_calls.last().copied(),
+            Some(1.0),
+            "the last progress update must reach 100%, got {progress_calls:?}"
+        );
+        assert!(
+            progress_calls.windows(2).all(|w| w[1] > w[0]),
+            "each update should move strictly forward (a HashSet-backed \
+             \"distinct pages seen\" count can't regress), got {progress_calls:?}"
         );
 
         let _ = std::fs::remove_file(&image_only);
@@ -184,6 +322,62 @@ mod ocr_pipeline_probe {
         assert!(
             text.to_uppercase().contains("HELLO"),
             "expected extracted text containing HELLO, got {text:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod progress_line_probe {
+    use super::parse_ocrmypdf_progress_line;
+
+    /// Pins the exact `ocrmypdf 17.10.0 --verbose 1` stderr lines captured
+    /// by hand-running it (default concurrency, 3 pages) against a real
+    /// multi-page PDF before this parser was written — see
+    /// `add_text_layer`'s doc comment. Real progress lines arrive
+    /// out of order under concurrency (`1, 3, 2` here) and each page's
+    /// number appears exactly once in this form.
+    const CAPTURED_LOG: &[&str] = &[
+        "ocrmypdf 17.10.0",
+        "Running: ['tesseract', '--version']",
+        "Gathering info with 1 thread workers",
+        "Using Tesseract OpenMP thread limit 3",
+        "    1 Running: ['tesseract', '-l', 'eng', '000001_ocr.png', '000001_ocr_hocr', 'hocr', 'txt']",
+        "    3 Running: ['tesseract', '-l', 'eng', '000003_ocr.png', '000003_ocr_hocr', 'hocr', 'txt']",
+        "    2 Running: ['tesseract', '-l', 'eng', '000002_ocr.png', '000002_ocr_hocr', 'hocr', 'txt']",
+        "Parsing 3 pages with HocrParser",
+        "Postprocessing...",
+        // The final Ghostscript PDF/A pass reprints bare "Page N" lines —
+        // same page numbers, unrelated format, must NOT match (or
+        // progress would double-count/overshoot 100%).
+        "Processing pages 1 through 3.",
+        "Page 1",
+        "Page 2",
+        "Page 3",
+        "Auto mode: produced PDF/A via Ghostscript",
+    ];
+
+    #[test]
+    fn extracts_page_numbers_only_from_the_per_page_ocr_invocation_line() {
+        let pages: Vec<u32> = CAPTURED_LOG
+            .iter()
+            .filter_map(|line| parse_ocrmypdf_progress_line(line))
+            .collect();
+        assert_eq!(
+            pages,
+            vec![1, 3, 2],
+            "must extract exactly the three real per-page lines, in the \
+             (possibly out-of-order) sequence they appear, and not the \
+             later bare \"Page N\" lines from the PDF/A pass"
+        );
+    }
+
+    #[test]
+    fn ignores_the_non_numbered_version_check_line() {
+        // No leading page number at all — must not panic on the missing
+        // number or misparse "Running:" itself as one.
+        assert_eq!(
+            parse_ocrmypdf_progress_line("Running: ['tesseract', '--version']"),
+            None
         );
     }
 }

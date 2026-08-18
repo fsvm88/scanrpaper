@@ -80,15 +80,25 @@ pub fn is_available() -> bool {
 /// Compresses each page (always via `c44`'s IW44 encoder — see
 /// `ai-docs/gaps.md` for why `cjb2`'s bitonal encoder isn't used even for
 /// already-thresholded pages) and merges them into one DjVu document.
-pub fn write_djvu(pages: &[DynamicImage], dpi: f32, path: &Path) -> Result<(), DjvuError> {
+/// `on_progress` is called with the fraction of pages compressed so far
+/// (real per-page progress, each page its own `c44` subprocess call) —
+/// pass `&mut |_| {}` to ignore.
+pub fn write_djvu(
+    pages: &[DynamicImage],
+    dpi: f32,
+    path: &Path,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), DjvuError> {
     if pages.is_empty() {
         return Err(DjvuError::NoPages);
     }
 
-    let mut page_files = Vec::with_capacity(pages.len());
+    let total = pages.len();
+    let mut page_files = Vec::with_capacity(total);
     let result = (|| {
-        for image in pages {
+        for (index, image) in pages.iter().enumerate() {
             page_files.push(compress_page(image, dpi)?);
+            on_progress((index + 1) as f32 / total as f32);
         }
         merge_pages(&page_files, path)
     })();
@@ -176,18 +186,36 @@ fn merge_pages(page_files: &[PathBuf], path: &Path) -> Result<(), DjvuError> {
 /// by running `pages` through the existing OCR-PDF pipeline and converting
 /// the resulting word boxes to DjVu's text sexp format. `pages`/`dpi` must
 /// be the same page images `djvu_path` was built from.
+///
+/// `on_progress` is called with the fraction complete across this
+/// function's two real per-page phases — OCR (`ocr::add_text_layer`,
+/// weighted 0.0..0.7, since it dominates wall-clock) and embedding each
+/// page's text zones via `djvused` (weighted 0.7..1.0) — skipping the
+/// fast internal image-only-PDF write in between, which isn't worth its
+/// own visible phase. Pass `&mut |_| {}` to ignore.
 pub fn add_text_layer(
     djvu_path: &Path,
     pages: &[DynamicImage],
     dpi: f32,
     language: &str,
+    on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), DjvuError> {
     let (image_pdf, ocr_pdf) = temp_pair("djvu-ocr", "pdf", "ocr.pdf");
-    let result = add_text_layer_inner(djvu_path, pages, dpi, language, &image_pdf, &ocr_pdf);
+    let result = add_text_layer_inner(
+        djvu_path,
+        pages,
+        dpi,
+        language,
+        &image_pdf,
+        &ocr_pdf,
+        on_progress,
+    );
     let _ = std::fs::remove_file(&image_pdf);
     let _ = std::fs::remove_file(&ocr_pdf);
     result
 }
+
+const OCR_PHASE_WEIGHT: f32 = 0.7;
 
 fn add_text_layer_inner(
     djvu_path: &Path,
@@ -196,9 +224,12 @@ fn add_text_layer_inner(
     language: &str,
     image_pdf: &Path,
     ocr_pdf: &Path,
+    on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), DjvuError> {
-    crate::export::write_pdf(pages, dpi, None, image_pdf)?;
-    crate::ocr::add_text_layer(image_pdf, ocr_pdf, language)?;
+    crate::export::write_pdf(pages, dpi, None, image_pdf, &mut |_| {})?;
+    crate::ocr::add_text_layer(image_pdf, ocr_pdf, language, pages.len(), &mut |fraction| {
+        on_progress(fraction * OCR_PHASE_WEIGHT);
+    })?;
 
     let output = Command::new("pdftotext")
         .arg("-bbox-layout")
@@ -218,6 +249,7 @@ fn add_text_layer_inner(
     // first page would otherwise both compute the exact same txt_path and
     // race each other's write/remove.
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let embed_total = text_pages.len();
     for (index, text_page) in text_pages.iter().enumerate() {
         let sexp = text_page.to_djvu_sexp(dpi);
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -243,6 +275,12 @@ fn add_text_layer_inner(
                 page: page_number,
                 stderr,
             });
+        }
+        if embed_total > 0 {
+            on_progress(
+                OCR_PHASE_WEIGHT
+                    + (1.0 - OCR_PHASE_WEIGHT) * (index + 1) as f32 / embed_total as f32,
+            );
         }
     }
     Ok(())
@@ -507,8 +545,30 @@ mod djvu_pipeline_probe {
         let pid = std::process::id();
         let djvu_path = temp_dir.join(format!("scanrpaper-djvu-test-{pid}.djvu"));
 
-        write_djvu(std::slice::from_ref(&image), 200.0, &djvu_path).expect("write_djvu");
-        add_text_layer(&djvu_path, &[image], 200.0, "eng").expect("add_text_layer");
+        let mut compress_progress = Vec::new();
+        write_djvu(
+            std::slice::from_ref(&image),
+            200.0,
+            &djvu_path,
+            &mut |fraction| compress_progress.push(fraction),
+        )
+        .expect("write_djvu");
+        assert_eq!(
+            compress_progress,
+            vec![1.0],
+            "single-page compress should report exactly one progress update, at 100%"
+        );
+
+        let mut text_layer_progress = Vec::new();
+        add_text_layer(&djvu_path, &[image], 200.0, "eng", &mut |fraction| {
+            text_layer_progress.push(fraction);
+        })
+        .expect("add_text_layer");
+        assert_eq!(
+            text_layer_progress.last().copied(),
+            Some(1.0),
+            "text-layer embedding should finish at 100% progress"
+        );
 
         let output = Command::new("djvutxt")
             .arg(&djvu_path)

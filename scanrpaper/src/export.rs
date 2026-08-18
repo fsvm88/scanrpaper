@@ -58,14 +58,21 @@ pub enum ExportError {
 /// ever shrinks, never upsamples, and keeps the *physical* page size
 /// unchanged by scaling pixels and DPI together). `None`, or a value that
 /// isn't lower than `dpi`, embeds pages at native resolution unchanged.
+///
+/// `on_progress` is called with the fraction of pages written so far
+/// (after each page, so `1/total` .. `1.0`) — real per-page progress,
+/// unlike the single-subprocess-call OCR/encrypt steps callers may chain
+/// after this. Pass `&mut |_| {}` to ignore.
 pub fn write_pdf(
     pages: &[DynamicImage],
     dpi: f32,
     downsample_dpi: Option<f32>,
     path: &Path,
+    on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), ExportError> {
-    let mut pages = pages.iter();
-    let first = pages.next().ok_or(ExportError::NoPages)?;
+    let total = pages.len();
+    let mut pages_iter = pages.iter();
+    let first = pages_iter.next().ok_or(ExportError::NoPages)?;
 
     let (first_image, first_dpi) = effective_image_and_dpi(first, dpi, downsample_dpi);
     let (page_w_mm, page_h_mm) = page_size_mm(&first_image, first_dpi);
@@ -76,12 +83,14 @@ pub fn write_pdf(
         "Layer 1",
     );
     place_image(&doc, page_id, layer_id, &first_image, first_dpi)?;
+    on_progress(1.0 / total as f32);
 
-    for image in pages {
+    for (index, image) in pages_iter.enumerate() {
         let (image, effective_dpi) = effective_image_and_dpi(image, dpi, downsample_dpi);
         let (page_w_mm, page_h_mm) = page_size_mm(&image, effective_dpi);
         let (page_id, layer_id) = doc.add_page(Mm(page_w_mm), Mm(page_h_mm), "Layer 1");
         place_image(&doc, page_id, layer_id, &image, effective_dpi)?;
+        on_progress((index + 2) as f32 / total as f32);
     }
 
     let mut writer = BufWriter::new(File::create(path).map_err(ExportError::CreateFile)?);
@@ -207,7 +216,7 @@ mod pdf_encrypt_probe {
         let plain_path = temp_path("plain.pdf");
         let encrypted_path = temp_path("encrypted.pdf");
 
-        write_pdf(&[image], 300.0, None, &plain_path).expect("write_pdf");
+        write_pdf(&[image], 300.0, None, &plain_path, &mut |_| {}).expect("write_pdf");
         encrypt_pdf(&plain_path, &encrypted_path, "s3cr3t-password").expect("encrypt_pdf");
 
         let without_password = Command::new("pdftotext")
@@ -281,9 +290,15 @@ mod pdf_downsample_probe {
         let native_path = temp_path("native.pdf");
         let downsampled_path = temp_path("downsampled.pdf");
 
-        write_pdf(&[fixture()], 300.0, None, &native_path).expect("write_pdf native");
-        write_pdf(&[fixture()], 300.0, Some(150.0), &downsampled_path)
-            .expect("write_pdf downsampled");
+        write_pdf(&[fixture()], 300.0, None, &native_path, &mut |_| {}).expect("write_pdf native");
+        write_pdf(
+            &[fixture()],
+            300.0,
+            Some(150.0),
+            &downsampled_path,
+            &mut |_| {},
+        )
+        .expect("write_pdf downsampled");
 
         let (native_w, native_h) = embedded_image_dimensions(&native_path);
         let (downsampled_w, downsampled_h) = embedded_image_dimensions(&downsampled_path);
@@ -325,7 +340,7 @@ mod pdf_downsample_probe {
     #[test]
     fn downsample_dpi_higher_than_native_is_a_no_op() {
         let path = temp_path("no-op.pdf");
-        write_pdf(&[fixture()], 150.0, Some(300.0), &path).expect("write_pdf");
+        write_pdf(&[fixture()], 150.0, Some(300.0), &path, &mut |_| {}).expect("write_pdf");
 
         let (width, height) = embedded_image_dimensions(&path);
         assert_eq!((width, height), (fixture().width(), fixture().height()));

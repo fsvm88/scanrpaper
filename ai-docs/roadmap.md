@@ -121,6 +121,12 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   built-in A3/A4/US Letter/US Legal set — see `engineering-log.md` #28.
   Closes `gaps.md` #8. Not interactively click-verified (only a static
   pre-scan screenshot); worth a hands-on pass next session.
+- ✅ Export progress reporting: real per-page percentages for PDF/DjVu
+  page-writing and OCR (scraping `ocrmypdf --verbose 1`'s stderr for a
+  per-page signal, verified against real out-of-order concurrency, not
+  just a captured static log) — see `engineering-log.md` #29. Narrows
+  `gaps.md` #1 to just the `qpdf` encrypt step, which has no progress
+  hook of any kind.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/

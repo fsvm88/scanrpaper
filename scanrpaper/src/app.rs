@@ -250,6 +250,18 @@ pub enum AppError {
     TaskPanicked(String),
 }
 
+/// Which sub-step of a multi-page PDF/DjVu export `Message::ExportProgress`
+/// reports on — see `export_with_optional_ocr`/`export_djvu_with_optional_ocr`.
+/// Only steps with a real per-page signal get a variant here (writing
+/// pages, OCR); the single-subprocess-call `qpdf` encrypt step has none
+/// and isn't represented — its status text is left as whatever the
+/// previous phase last set, matching `gaps.md` #1's own framing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExportPhase {
+    WritingPages,
+    RunningOcr,
+}
+
 /// Loads every page's fully-processed image (rotation/crop/adjustments
 /// applied) from `document`, for export. Unlike thumbnail refreshing (a
 /// soft, purely visual degradation if one thumbnail can't be built), a
@@ -450,6 +462,7 @@ pub enum Message {
     CancelNewSession,
     ExportPdf,
     ExportPathChosen(Option<f32>, Option<String>, Option<PathBuf>),
+    ExportProgress(ExportPhase, f32),
     ExportFinished(Result<PathBuf, AppError>),
     SetCrop(CropRect),
     ClearCrop,
@@ -1783,24 +1796,44 @@ impl cosmic::Application for AppModel {
                     })
                     .flatten();
 
-                return cosmic::task::future(async move {
-                    let result = match tokio::task::spawn_blocking(move || {
-                        export_with_optional_ocr(
-                            &pages,
-                            dpi,
-                            downsample_dpi,
-                            &path,
-                            ocr_language.as_deref(),
-                            encrypt_password.as_deref(),
-                        )
-                    })
-                    .await
-                    {
+                // Same progress-then-result channel shape as `StartScan`
+                // (see its comment) — `export_with_optional_ocr`'s
+                // `on_progress` pushes `ExportProgress` from inside
+                // `spawn_blocking` as each phase advances.
+                let (tx, rx) = futures::channel::mpsc::unbounded();
+                let handle = tokio::task::spawn_blocking(move || {
+                    export_with_optional_ocr(
+                        &pages,
+                        dpi,
+                        downsample_dpi,
+                        &path,
+                        ocr_language.as_deref(),
+                        encrypt_password.as_deref(),
+                        &mut |phase, fraction| {
+                            let _ = tx.unbounded_send(Message::ExportProgress(phase, fraction));
+                        },
+                    )
+                });
+                let finished = futures::stream::once(async move {
+                    let result = match handle.await {
                         Ok(inner) => inner,
                         Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
                     };
                     Message::ExportFinished(result)
                 });
+                return cosmic::task::stream(futures::stream::StreamExt::chain(rx, finished));
+            }
+
+            Message::ExportProgress(phase, fraction) => {
+                let percent = (fraction * 100.0).round() as i32;
+                self.status = match phase {
+                    ExportPhase::WritingPages => {
+                        fl!("status-export-writing-progress", percent = percent)
+                    }
+                    ExportPhase::RunningOcr => {
+                        fl!("status-export-ocr-progress", percent = percent)
+                    }
+                };
             }
 
             Message::ExportFinished(result) => {
@@ -1943,17 +1976,26 @@ impl cosmic::Application for AppModel {
                     })
                     .flatten();
 
-                return cosmic::task::future(async move {
-                    let result = match tokio::task::spawn_blocking(move || {
-                        export_djvu_with_optional_ocr(&pages, dpi, &path, ocr_language.as_deref())
-                    })
-                    .await
-                    {
+                let (tx, rx) = futures::channel::mpsc::unbounded();
+                let handle = tokio::task::spawn_blocking(move || {
+                    export_djvu_with_optional_ocr(
+                        &pages,
+                        dpi,
+                        &path,
+                        ocr_language.as_deref(),
+                        &mut |phase, fraction| {
+                            let _ = tx.unbounded_send(Message::ExportProgress(phase, fraction));
+                        },
+                    )
+                });
+                let finished = futures::stream::once(async move {
+                    let result = match handle.await {
                         Ok(inner) => inner,
                         Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
                     };
                     Message::ExportDjvuFinished(result)
                 });
+                return cosmic::task::stream(futures::stream::StreamExt::chain(rx, finished));
             }
 
             Message::ExportDjvuFinished(result) => {
@@ -2315,14 +2357,23 @@ fn export_with_optional_ocr(
     path: &Path,
     ocr_language: Option<&str>,
     encrypt_password: Option<&str>,
+    on_progress: &mut dyn FnMut(ExportPhase, f32),
 ) -> Result<PathBuf, AppError> {
     let image_only = temp_sibling_path(path, "image");
-    crate::export::write_pdf(pages, dpi, downsample_dpi, &image_only)
-        .map_err(|err| AppError::Export(Arc::new(err)))?;
+    crate::export::write_pdf(pages, dpi, downsample_dpi, &image_only, &mut |fraction| {
+        on_progress(ExportPhase::WritingPages, fraction);
+    })
+    .map_err(|err| AppError::Export(Arc::new(err)))?;
 
     let unencrypted = if let Some(language) = ocr_language {
         let searchable = temp_sibling_path(path, "searchable");
-        let ocr_result = ocr::add_text_layer(&image_only, &searchable, language);
+        let ocr_result = ocr::add_text_layer(
+            &image_only,
+            &searchable,
+            language,
+            pages.len(),
+            &mut |fraction| on_progress(ExportPhase::RunningOcr, fraction),
+        );
         let _ = std::fs::remove_file(&image_only);
         ocr_result.map_err(|err| AppError::Ocr(Arc::new(err)))?;
         searchable
@@ -2353,12 +2404,23 @@ fn export_djvu_with_optional_ocr(
     dpi: f32,
     path: &Path,
     ocr_language: Option<&str>,
+    on_progress: &mut dyn FnMut(ExportPhase, f32),
 ) -> Result<PathBuf, AppError> {
     let temp = temp_sibling_path(path, "djvu");
-    djvu::write_djvu(pages, dpi, &temp).map_err(|err| AppError::Djvu(Arc::new(err)))?;
+    djvu::write_djvu(pages, dpi, &temp, &mut |fraction| {
+        on_progress(ExportPhase::WritingPages, fraction);
+    })
+    .map_err(|err| AppError::Djvu(Arc::new(err)))?;
 
+    // `djvu::add_text_layer`'s own progress already blends its internal
+    // OCR + per-page djvused-embed phases into one 0..1 fraction (see its
+    // doc comment) — reported here under one `RunningOcr` label rather
+    // than a third UI phase, since OCR dominates that fraction's wall
+    // clock and the embed tail is fast.
     if let Some(language) = ocr_language
-        && let Err(err) = djvu::add_text_layer(&temp, pages, dpi, language)
+        && let Err(err) = djvu::add_text_layer(&temp, pages, dpi, language, &mut |fraction| {
+            on_progress(ExportPhase::RunningOcr, fraction);
+        })
     {
         let _ = std::fs::remove_file(&temp);
         return Err(AppError::Djvu(Arc::new(err)));
@@ -2728,6 +2790,7 @@ mod export_ocr {
             &target,
             Some("eng"),
             None,
+            &mut |_, _| {},
         );
         assert!(result.is_ok(), "{result:?}");
         assert!(target.exists());
@@ -2749,6 +2812,7 @@ mod export_ocr {
             &target2,
             Some("not-a-real-lang"),
             None,
+            &mut |_, _| {},
         );
         assert!(result.is_err());
         assert!(
@@ -2778,6 +2842,7 @@ mod export_ocr {
             &target3,
             None,
             Some("s3cr3t"),
+            &mut |_, _| {},
         );
         assert!(result.is_ok(), "{result:?}");
         assert!(target3.exists());
@@ -2828,6 +2893,7 @@ mod export_djvu {
             200.0,
             &target,
             Some("eng"),
+            &mut |_, _| {},
         );
         assert!(result.is_ok(), "{result:?}");
         assert!(target.exists());
@@ -2842,8 +2908,13 @@ mod export_djvu {
         // Failure path: bogus language code should make the OCR step
         // fail, and the target must not exist (never written).
         let target2 = dir.join("fail.djvu");
-        let result =
-            export_djvu_with_optional_ocr(&[image], 200.0, &target2, Some("not-a-real-lang"));
+        let result = export_djvu_with_optional_ocr(
+            &[image],
+            200.0,
+            &target2,
+            Some("not-a-real-lang"),
+            &mut |_, _| {},
+        );
         assert!(result.is_err());
         assert!(
             !target2.exists(),
