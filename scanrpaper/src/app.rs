@@ -450,6 +450,7 @@ pub struct AppModel {
 /// Messages emitted by the application and its widgets.
 #[derive(Debug, Clone)]
 pub enum Message {
+    Surface(cosmic::surface::Action),
     LaunchUrl(String),
     ToggleContextPage(ContextPage),
     UpdateConfig(Config),
@@ -882,10 +883,13 @@ impl cosmic::Application for AppModel {
                 fl!("crashed-sessions-detected", count = session_labels.len());
             widget::row::with_capacity(3)
                 .push(
-                    widget::dropdown(
+                    widget::dropdown::popup_dropdown(
                         session_labels,
                         self.selected_resumable_session,
                         Message::SelectResumableSession,
+                        cosmic::iced::window::Id::RESERVED,
+                        Message::Surface,
+                        |message| message,
                     )
                     .placeholder(sessions_placeholder),
                 )
@@ -982,10 +986,13 @@ impl cosmic::Application for AppModel {
             }))
             .push_maybe((!paper_formats.is_empty()).then(|| {
                 widget::row::with_capacity(2)
-                    .push(widget::dropdown(
+                    .push(widget::dropdown::popup_dropdown(
                         paper_size_names,
                         Some(self.selected_paper_size),
                         Message::SelectPaperSize,
+                        cosmic::iced::window::Id::RESERVED,
+                        Message::Surface,
+                        |message| message,
                     ))
                     .push(
                         widget::button::standard(fl!("paper-edit"))
@@ -1133,7 +1140,7 @@ impl cosmic::Application for AppModel {
                     .spacing(space_s)
                     .align_y(Alignment::Center),
             )
-            .push(widget::dropdown(
+            .push(widget::dropdown::popup_dropdown(
                 tiff_compression_labels,
                 TIFF_COMPRESSIONS
                     .iter()
@@ -1143,6 +1150,9 @@ impl cosmic::Application for AppModel {
                         TIFF_COMPRESSIONS.get(index).copied().unwrap_or_default(),
                     )
                 },
+                cosmic::iced::window::Id::RESERVED,
+                Message::Surface,
+                |message| message,
             ))
             .push(
                 widget::checkbox(self.view_after_export)
@@ -2389,6 +2399,11 @@ impl cosmic::Application for AppModel {
                     }
                 }
             }
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Cosmic(
+                    cosmic::app::Action::Surface(action),
+                ));
+            }
         }
         Task::none()
     }
@@ -3233,7 +3248,24 @@ fn dropdown_or_placeholder(
     if items.is_empty() {
         widget::text::body(placeholder).into()
     } else {
-        widget::dropdown(items, selected, on_selected).into()
+        // `widget::dropdown`'s in-scene iced overlay is unreliable under
+        // Wayland (needed several clicks to open, closed inconsistently —
+        // confirmed interactively). cosmic-settings never uses it; every
+        // dropdown there goes through `popup_dropdown`, which opens a real
+        // layer-shell popup surface instead of an iced overlay, so input
+        // routes through the compositor like any other window. `parent_id`
+        // is accepted but unused by every cosmic-settings call site either
+        // (always passed as `Id::RESERVED`), and since `Message` here is
+        // already the app's top-level message there's nothing to map.
+        widget::dropdown::popup_dropdown(
+            items,
+            selected,
+            on_selected,
+            cosmic::iced::window::Id::RESERVED,
+            Message::Surface,
+            |message| message,
+        )
+        .into()
     }
 }
 
