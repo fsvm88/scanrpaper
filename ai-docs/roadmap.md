@@ -132,6 +132,10 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   via `cjb2` instead of `c44`, detected from actual pixel data rather
   than a threaded-through flag — see `engineering-log.md` #30. Closes
   `gaps.md` #2 entirely.
+- ✅ UI rework toward gscan2pdf's own layout: top bar for scanner/profile
+  settings + resume/quick-export clusters, dedup'd right sidebar with
+  collapsed-by-default Crop…/Adjust… panels — see `engineering-log.md`
+  #31. Not a parity-gap item; an ergonomics pass, not yet click-verified.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/
