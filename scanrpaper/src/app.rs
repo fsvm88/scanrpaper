@@ -954,23 +954,27 @@ impl cosmic::Application for AppModel {
             // that without losing the visual separator.
             .push(widget::divider::vertical::default().height(Length::Fixed(24.0)))
             .push(dropdown_or_placeholder(
-                device_names,
+                device_names.clone(),
                 self.selected_device,
                 fl!("no-devices"),
                 Message::SelectDevice,
             ))
-            .push(dropdown_or_placeholder(
-                self.capabilities.modes.clone(),
-                self.selected_mode,
-                fl!("no-scan-mode"),
-                Message::SelectMode,
-            ))
-            .push(dropdown_or_placeholder(
-                resolution_names,
-                self.selected_resolution,
-                fl!("no-resolution"),
-                Message::SelectResolution,
-            ))
+            .push_maybe((!device_names.is_empty()).then(|| {
+                dropdown_or_placeholder(
+                    self.capabilities.modes.clone(),
+                    self.selected_mode,
+                    fl!("no-scan-mode"),
+                    Message::SelectMode,
+                )
+            }))
+            .push_maybe((!device_names.is_empty()).then(|| {
+                dropdown_or_placeholder(
+                    resolution_names,
+                    self.selected_resolution,
+                    fl!("no-resolution"),
+                    Message::SelectResolution,
+                )
+            }))
             .push_maybe((!paper_formats.is_empty()).then(|| {
                 widget::row::with_capacity(2)
                     .push(widget::dropdown(
