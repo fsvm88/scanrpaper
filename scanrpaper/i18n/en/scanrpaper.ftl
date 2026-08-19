@@ -91,7 +91,11 @@ delete-session-button = Delete
 delete-session-confirm-title = Delete this session?
 delete-session-confirm-body = This permanently removes "{ $session }" and its scanned pages from disk. This cannot be undone.
 delete-session-confirm-delete = Delete Session
-no-crashed-session = No crashed session
+no-crashed-session = No previous sessions
+crashed-sessions-detected = { $count } previous { $count ->
+    [one] session
+   *[other] sessions
+} detected
 no-scan-mode = No scan mode detected
 no-resolution = No resolution detected
 no-profiles = No profiles exist

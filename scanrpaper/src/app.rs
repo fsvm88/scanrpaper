@@ -878,12 +878,17 @@ impl cosmic::Application for AppModel {
                 .iter()
                 .map(|dir| Document::session_label(dir))
                 .collect();
+            let sessions_placeholder =
+                fl!("crashed-sessions-detected", count = session_labels.len());
             widget::row::with_capacity(3)
-                .push(widget::dropdown(
-                    session_labels,
-                    self.selected_resumable_session,
-                    Message::SelectResumableSession,
-                ))
+                .push(
+                    widget::dropdown(
+                        session_labels,
+                        self.selected_resumable_session,
+                        Message::SelectResumableSession,
+                    )
+                    .placeholder(sessions_placeholder),
+                )
                 .push(
                     widget::button::standard(fl!("resume-session-button")).on_press_maybe(
                         (!self.busy && self.selected_resumable_session.is_some())
