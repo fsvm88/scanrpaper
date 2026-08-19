@@ -16,6 +16,18 @@ use printpdf::{Image, ImageTransform, Mm, PdfDocument, PdfLayerIndex, PdfPageInd
 use tiff::encoder::compression::{Deflate, Lzw, Uncompressed};
 use tiff::encoder::{TiffEncoder, colortype};
 
+/// PDF/DjVu document metadata (Title/Author/Subject/Keywords) — set by the
+/// export settings modal (`app.rs`'s `dialog()`), sticky across sessions
+/// via `Config`. Shared between `write_pdf` and `djvu::set_metadata` since
+/// both formats expose the same fields.
+#[derive(Debug, Clone, Default)]
+pub struct DocumentMetadata {
+    pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub keywords: Vec<String>,
+}
+
 /// Everything that can go wrong writing a PDF/image/TIFF export or
 /// encrypting a PDF. Two distinct "decode/encode image" error sources
 /// appear here, not one: `image::ImageError` (our own `image = "0.25"`,
@@ -68,6 +80,7 @@ pub fn write_pdf(
     dpi: f32,
     downsample_dpi: Option<f32>,
     path: &Path,
+    metadata: &DocumentMetadata,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), ExportError> {
     let total = pages.len();
@@ -76,12 +89,16 @@ pub fn write_pdf(
 
     let (first_image, first_dpi) = effective_image_and_dpi(first, dpi, downsample_dpi);
     let (page_w_mm, page_h_mm) = page_size_mm(&first_image, first_dpi);
-    let (doc, page_id, layer_id) = PdfDocument::new(
-        "scanrpaper document",
-        Mm(page_w_mm),
-        Mm(page_h_mm),
-        "Layer 1",
-    );
+    let title = if metadata.title.is_empty() {
+        "scanrpaper document"
+    } else {
+        &metadata.title
+    };
+    let (doc, page_id, layer_id) = PdfDocument::new(title, Mm(page_w_mm), Mm(page_h_mm), "Layer 1");
+    let doc = doc
+        .with_author(&metadata.author)
+        .with_subject(&metadata.subject)
+        .with_keywords(metadata.keywords.clone());
     place_image(&doc, page_id, layer_id, &first_image, first_dpi)?;
     on_progress(1.0 / total as f32);
 
@@ -199,7 +216,7 @@ fn place_image(
 
 #[cfg(test)]
 mod pdf_encrypt_probe {
-    use super::{encrypt_pdf, write_pdf};
+    use super::{DocumentMetadata, encrypt_pdf, write_pdf};
     use std::process::Command;
 
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -216,7 +233,15 @@ mod pdf_encrypt_probe {
         let plain_path = temp_path("plain.pdf");
         let encrypted_path = temp_path("encrypted.pdf");
 
-        write_pdf(&[image], 300.0, None, &plain_path, &mut |_| {}).expect("write_pdf");
+        write_pdf(
+            &[image],
+            300.0,
+            None,
+            &plain_path,
+            &DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_pdf");
         encrypt_pdf(&plain_path, &encrypted_path, "s3cr3t-password").expect("encrypt_pdf");
 
         let without_password = Command::new("pdftotext")
@@ -249,7 +274,7 @@ mod pdf_encrypt_probe {
 
 #[cfg(test)]
 mod pdf_downsample_probe {
-    use super::write_pdf;
+    use super::{DocumentMetadata, write_pdf};
     use std::process::Command;
 
     fn fixture() -> image::DynamicImage {
@@ -290,12 +315,21 @@ mod pdf_downsample_probe {
         let native_path = temp_path("native.pdf");
         let downsampled_path = temp_path("downsampled.pdf");
 
-        write_pdf(&[fixture()], 300.0, None, &native_path, &mut |_| {}).expect("write_pdf native");
+        write_pdf(
+            &[fixture()],
+            300.0,
+            None,
+            &native_path,
+            &DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_pdf native");
         write_pdf(
             &[fixture()],
             300.0,
             Some(150.0),
             &downsampled_path,
+            &DocumentMetadata::default(),
             &mut |_| {},
         )
         .expect("write_pdf downsampled");
@@ -340,7 +374,15 @@ mod pdf_downsample_probe {
     #[test]
     fn downsample_dpi_higher_than_native_is_a_no_op() {
         let path = temp_path("no-op.pdf");
-        write_pdf(&[fixture()], 150.0, Some(300.0), &path, &mut |_| {}).expect("write_pdf");
+        write_pdf(
+            &[fixture()],
+            150.0,
+            Some(300.0),
+            &path,
+            &DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_pdf");
 
         let (width, height) = embedded_image_dimensions(&path);
         assert_eq!((width, height), (fixture().width(), fixture().height()));
@@ -445,7 +487,7 @@ fn page_paths(count: usize, format: ImageExportFormat, base_path: &Path) -> Vec<
 /// used directly here since it doesn't implement the `Compression` trait
 /// itself (each concrete algorithm has its own associated `COMPRESSION_METHOD`
 /// tag) — hence the explicit match per color type/compression pair below.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TiffCompression {
     #[default]
     None,

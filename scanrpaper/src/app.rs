@@ -376,26 +376,6 @@ pub struct AppModel {
     /// means "fit to `PREVIEW_WIDTH`", the default — matches scantpaper's
     /// zoom-to-fit-by-default behavior.
     zoom: Option<f32>,
-    /// JPEG export quality (1-100), applied by `Message::ExportImages` with
-    /// `ImageExportFormat::Jpeg`.
-    jpeg_quality: u8,
-    /// TIFF compression scheme, applied by `Message::ExportTiff`.
-    tiff_compression: export::TiffCompression,
-    /// Whether to auto-launch the default viewer/file-manager on the
-    /// exported file (or containing folder, for multi-file image export)
-    /// once an export finishes successfully.
-    view_after_export: bool,
-    /// `chrono` strftime template for each export's default filename
-    /// (extension appended separately, per format). A plain string with no
-    /// `%` codes round-trips unchanged, so the default ("scan") reproduces
-    /// the prior hardcoded `scan.<ext>` behavior.
-    filename_template: String,
-    /// Whether PDF export should downsample pages to `pdf_downsample_dpi`
-    /// (only when that's lower than the scan's native resolution — see
-    /// `export::write_pdf`).
-    pdf_downsample_enabled: bool,
-    /// Target DPI for PDF downsampling, when enabled.
-    pdf_downsample_dpi: u32,
     /// Non-empty session directories found under `sessions_base_dir` at
     /// startup, other than the fresh one just created for this launch —
     /// see `document::find_resumable_sessions`. Most-recent first.
@@ -424,10 +404,12 @@ pub struct AppModel {
     djvu_available: bool,
     /// Whether `qpdf` was found on `$PATH` at startup.
     qpdf_available: bool,
-    /// Whether PDF export should encrypt the result via `qpdf`, and the
-    /// password to use — session-only, never persisted to `Config`/disk.
-    pdf_encrypt_enabled: bool,
+    /// PDF encrypt password — session-only, deliberately never persisted to
+    /// `Config`/disk, unlike `Config::pdf_encrypt_enabled`.
     pdf_encrypt_password: String,
+    /// Which per-format export-settings modal (`dialog()`) is currently
+    /// open, if any.
+    export_dialog: Option<ExportDialogKind>,
     /// Human-readable names of optional external tools not found at
     /// startup (`unpaper`, `ocrmypdf`, `djvulibre`) — drives a small
     /// warning banner explaining why the corresponding UI is greyed out,
@@ -531,6 +513,27 @@ pub enum Message {
     SetPdfDownsampleDpi(u32),
     SetPdfEncryptEnabled(bool),
     SetPdfEncryptPassword(String),
+    OpenExportDialog(ExportDialogKind),
+    CloseExportDialog,
+    SetDocTitle(String),
+    SetDocAuthor(String),
+    SetDocSubject(String),
+    SetDocKeywords(String),
+}
+
+/// Which per-format export-settings modal (`dialog()`) is open, if any —
+/// set by the export-quick-row buttons, which no longer export directly
+/// (see `Message::OpenExportDialog`). `Document` covers both PDF and DjVu:
+/// they share the same metadata fields, so pressing either button opens
+/// one modal with both "Export as PDF"/"Export as DjVu" actions rather
+/// than duplicating the metadata inputs across two near-identical dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportDialogKind {
+    Png,
+    Jpeg,
+    Tiff,
+    Document,
+    Text,
 }
 
 /// Create a COSMIC application from the app model
@@ -624,12 +627,6 @@ impl cosmic::Application for AppModel {
             preview: None,
             preview_size: None,
             zoom: None,
-            jpeg_quality: 85,
-            tiff_compression: export::TiffCompression::default(),
-            view_after_export: false,
-            filename_template: "scan".to_string(),
-            pdf_downsample_enabled: false,
-            pdf_downsample_dpi: 150,
             resumable_sessions,
             selected_resumable_session: None,
             unpaper_available: unpaper::is_available(),
@@ -643,8 +640,8 @@ impl cosmic::Application for AppModel {
             ocr_enabled: false,
             djvu_available: djvu::is_available(),
             qpdf_available: export::qpdf_available(),
-            pdf_encrypt_enabled: false,
             pdf_encrypt_password: String::new(),
+            export_dialog: None,
             missing_dependencies: Vec::new(),
             confirm_new_session: false,
             confirm_delete_session: false,
@@ -760,6 +757,10 @@ impl cosmic::Application for AppModel {
                     )
                     .into(),
             );
+        }
+
+        if let Some(kind) = self.export_dialog {
+            return Some(self.export_dialog_view(kind));
         }
 
         let editing = self.editing_paper_sizes.as_ref()?;
@@ -911,39 +912,50 @@ impl cosmic::Application for AppModel {
         };
 
         // Quick-export cluster at the far right of the top bar — one button
-        // per format, using whatever the right sidebar's export settings
-        // (downsample/encrypt/JPEG quality/TIFF compression) currently say.
+        // per format. Each just opens that format's settings modal
+        // (`dialog()`'s `export_dialog` branches) rather than exporting
+        // immediately; the modal's own "Export" action does what these
+        // used to do directly.
         let mut export_quick_row = widget::row::with_capacity(6)
-            .push(widget::button::standard(fl!("export-pdf")).on_press_maybe(
-                (!self.busy && !self.document.is_empty()).then_some(Message::ExportPdf),
-            ))
-            .push(widget::button::standard(fl!("export-tiff")).on_press_maybe(
-                (!self.busy && !self.document.is_empty()).then_some(Message::ExportTiff),
-            ))
+            .push(
+                widget::button::standard(fl!("export-pdf")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
+                ),
+            )
+            .push(
+                widget::button::standard(fl!("export-tiff")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::OpenExportDialog(ExportDialogKind::Tiff)),
+                ),
+            )
             .push(
                 widget::button::standard(fl!("export-png")).on_press_maybe(
                     (!self.busy && !self.document.is_empty())
-                        .then_some(Message::ExportImages(ImageExportFormat::Png)),
+                        .then_some(Message::OpenExportDialog(ExportDialogKind::Png)),
                 ),
             )
-            .push(widget::button::standard(fl!("export-jpeg")).on_press_maybe(
-                (!self.busy && !self.document.is_empty()).then_some(Message::ExportImages(
-                    ImageExportFormat::Jpeg {
-                        quality: self.jpeg_quality,
-                    },
-                )),
-            ));
+            .push(
+                widget::button::standard(fl!("export-jpeg")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::OpenExportDialog(ExportDialogKind::Jpeg)),
+                ),
+            );
         if self.djvu_available {
-            export_quick_row =
-                export_quick_row.push(widget::button::standard(fl!("export-djvu")).on_press_maybe(
-                    (!self.busy && !self.document.is_empty()).then_some(Message::ExportDjvu),
-                ));
+            export_quick_row = export_quick_row.push(
+                widget::button::standard(fl!("export-djvu")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
+                ),
+            );
         }
         if self.ocr_available {
-            export_quick_row =
-                export_quick_row.push(widget::button::standard(fl!("export-text")).on_press_maybe(
-                    (!self.busy && !self.document.is_empty()).then_some(Message::ExportText),
-                ));
+            export_quick_row = export_quick_row.push(
+                widget::button::standard(fl!("export-text")).on_press_maybe(
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::OpenExportDialog(ExportDialogKind::Text)),
+                ),
+            );
         }
         let export_quick_row = export_quick_row.spacing(space_s).align_y(Alignment::Center);
 
@@ -1065,102 +1077,6 @@ impl cosmic::Application for AppModel {
         )
         .width(Length::Fill);
 
-        let tiff_compression_labels: Vec<String> = TIFF_COMPRESSIONS
-            .iter()
-            .map(|compression| tiff_compression_label(*compression))
-            .collect();
-
-        let filename_preview = self.default_file_name("pdf");
-        let filename_template_column = widget::column::with_capacity(3)
-            .push(widget::text::body(fl!("filename-template")))
-            .push(
-                widget::text_input(
-                    fl!("filename-template-placeholder"),
-                    &self.filename_template,
-                )
-                .on_input(Message::SetFilenameTemplate),
-            )
-            .push(widget::text::caption(fl!(
-                "filename-template-preview",
-                example = filename_preview
-            )))
-            .spacing(space_s);
-
-        // Export *settings* only — the export actions themselves are the
-        // quick-export cluster in the top bar now (`export_quick_row`); a
-        // button here for the same message would just be a duplicate one
-        // scroll away from the one that actually does something.
-        let mut export_column = widget::column::with_capacity(6)
-            .push(filename_template_column)
-            .push(
-                widget::checkbox(self.pdf_downsample_enabled)
-                    .label(fl!("pdf-downsample"))
-                    .on_toggle(Message::SetPdfDownsampleEnabled),
-            )
-            .push(widget::spin_button(
-                self.pdf_downsample_dpi.to_string(),
-                "pdf downsample dpi",
-                self.pdf_downsample_dpi,
-                25,
-                1,
-                1200,
-                Message::SetPdfDownsampleDpi,
-            ))
-            .spacing(space_s);
-
-        if self.qpdf_available {
-            export_column = export_column
-                .push(
-                    widget::checkbox(self.pdf_encrypt_enabled)
-                        .label(fl!("pdf-encrypt"))
-                        .on_toggle(Message::SetPdfEncryptEnabled),
-                )
-                .push(
-                    widget::text_input(
-                        fl!("pdf-encrypt-password-placeholder"),
-                        &self.pdf_encrypt_password,
-                    )
-                    .password()
-                    .on_input(Message::SetPdfEncryptPassword),
-                );
-        }
-
-        export_column = export_column
-            .push(
-                widget::row::with_capacity(2)
-                    .push(widget::text::body(fl!("jpeg-quality")))
-                    .push(widget::spin_button(
-                        self.jpeg_quality.to_string(),
-                        "jpeg quality",
-                        self.jpeg_quality,
-                        5,
-                        1,
-                        100,
-                        Message::SetJpegQuality,
-                    ))
-                    .spacing(space_s)
-                    .align_y(Alignment::Center),
-            )
-            .push(widget::dropdown::popup_dropdown(
-                tiff_compression_labels,
-                TIFF_COMPRESSIONS
-                    .iter()
-                    .position(|compression| *compression == self.tiff_compression),
-                |index| {
-                    Message::SetTiffCompression(
-                        TIFF_COMPRESSIONS.get(index).copied().unwrap_or_default(),
-                    )
-                },
-                cosmic::iced::window::Id::RESERVED,
-                Message::Surface,
-                |message| message,
-            ))
-            .push(
-                widget::checkbox(self.view_after_export)
-                    .label(fl!("view-after-export"))
-                    .on_toggle(Message::SetViewAfterExport),
-            );
-
         // Bottom padding matters here specifically: this column sits
         // inside a scrollable, so without it the last row (the unpaper
         // "Clean up…" toggle) sits flush against the scroll viewport's
@@ -1169,8 +1085,6 @@ impl cosmic::Application for AppModel {
         let mut right_sidebar = widget::column::with_capacity(8)
             .spacing(space_s)
             .padding(space_s);
-
-        right_sidebar = right_sidebar.push(export_column);
 
         if self.ocr_available {
             right_sidebar = right_sidebar
@@ -1721,28 +1635,57 @@ impl cosmic::Application for AppModel {
                 self.zoom = Some(1.0);
             }
             Message::SetJpegQuality(quality) => {
-                self.jpeg_quality = quality.clamp(1, 100);
+                self.config.jpeg_quality = quality.clamp(1, 100);
+                self.persist_config();
             }
             Message::SetTiffCompression(compression) => {
-                self.tiff_compression = compression;
+                self.config.tiff_compression = compression;
+                self.persist_config();
             }
             Message::SetViewAfterExport(enabled) => {
-                self.view_after_export = enabled;
+                self.config.view_after_export = enabled;
+                self.persist_config();
             }
             Message::SetFilenameTemplate(template) => {
-                self.filename_template = template;
+                self.config.filename_template = template;
+                self.persist_config();
             }
             Message::SetPdfDownsampleEnabled(enabled) => {
-                self.pdf_downsample_enabled = enabled;
+                self.config.pdf_downsample_enabled = enabled;
+                self.persist_config();
             }
             Message::SetPdfDownsampleDpi(dpi) => {
-                self.pdf_downsample_dpi = dpi.max(1);
+                self.config.pdf_downsample_dpi = dpi.max(1);
+                self.persist_config();
             }
             Message::SetPdfEncryptEnabled(enabled) => {
-                self.pdf_encrypt_enabled = enabled;
+                self.config.pdf_encrypt_enabled = enabled;
+                self.persist_config();
             }
             Message::SetPdfEncryptPassword(password) => {
                 self.pdf_encrypt_password = password;
+            }
+            Message::OpenExportDialog(kind) => {
+                self.export_dialog = Some(kind);
+            }
+            Message::CloseExportDialog => {
+                self.export_dialog = None;
+            }
+            Message::SetDocTitle(title) => {
+                self.config.doc_title = title;
+                self.persist_config();
+            }
+            Message::SetDocAuthor(author) => {
+                self.config.doc_author = author;
+                self.persist_config();
+            }
+            Message::SetDocSubject(subject) => {
+                self.config.doc_subject = subject;
+                self.persist_config();
+            }
+            Message::SetDocKeywords(keywords) => {
+                self.config.doc_keywords = keywords;
+                self.persist_config();
             }
 
             Message::StartScan => {
@@ -1942,14 +1885,16 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ExportPdf => {
+                self.export_dialog = None;
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let file_name = self.default_file_name("pdf");
                 let downsample_dpi = self
+                    .config
                     .pdf_downsample_enabled
-                    .then_some(self.pdf_downsample_dpi as f32);
+                    .then_some(self.config.pdf_downsample_dpi as f32);
                 let encrypt_password = (self.qpdf_available
-                    && self.pdf_encrypt_enabled
+                    && self.config.pdf_encrypt_enabled
                     && !self.pdf_encrypt_password.is_empty())
                 .then(|| self.pdf_encrypt_password.clone());
                 return cosmic::task::future(async move {
@@ -1989,6 +1934,7 @@ impl cosmic::Application for AppModel {
                             .and_then(|index| self.ocr_languages.get(index).cloned())
                     })
                     .flatten();
+                let metadata = self.document_metadata();
 
                 // Same progress-then-result channel shape as `StartScan`
                 // (see its comment) — `export_with_optional_ocr`'s
@@ -1996,13 +1942,17 @@ impl cosmic::Application for AppModel {
                 // `spawn_blocking` as each phase advances.
                 let (tx, rx) = futures::channel::mpsc::unbounded();
                 let handle = tokio::task::spawn_blocking(move || {
+                    let options = PdfExportOptions {
+                        downsample_dpi,
+                        metadata: &metadata,
+                        ocr_language: ocr_language.as_deref(),
+                        encrypt_password: encrypt_password.as_deref(),
+                    };
                     export_with_optional_ocr(
                         &pages,
                         dpi,
-                        downsample_dpi,
                         &path,
-                        ocr_language.as_deref(),
-                        encrypt_password.as_deref(),
+                        &options,
                         &mut |phase, fraction| {
                             let _ = tx.unbounded_send(Message::ExportProgress(phase, fraction));
                         },
@@ -2137,6 +2087,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ExportDjvu => {
+                self.export_dialog = None;
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let file_name = self.default_file_name("djvu");
@@ -2177,6 +2128,7 @@ impl cosmic::Application for AppModel {
                             .and_then(|index| self.ocr_languages.get(index).cloned())
                     })
                     .flatten();
+                let metadata = self.document_metadata();
 
                 let (tx, rx) = futures::channel::mpsc::unbounded();
                 let handle = tokio::task::spawn_blocking(move || {
@@ -2184,6 +2136,7 @@ impl cosmic::Application for AppModel {
                         &pages,
                         dpi,
                         &path,
+                        &metadata,
                         ocr_language.as_deref(),
                         &mut |phase, fraction| {
                             let _ = tx.unbounded_send(Message::ExportProgress(phase, fraction));
@@ -2214,6 +2167,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ExportImages(format) => {
+                self.export_dialog = None;
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let extension = match format {
@@ -2279,9 +2233,10 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ExportTiff => {
+                self.export_dialog = None;
                 self.busy = true;
                 self.status = fl!("status-exporting");
-                let compression = self.tiff_compression;
+                let compression = self.config.tiff_compression;
                 let file_name = self.default_file_name("tiff");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
@@ -2336,6 +2291,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ExportText => {
+                self.export_dialog = None;
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let file_name = self.default_file_name("txt");
@@ -2420,6 +2376,36 @@ const ZOOM_MIN: f32 = 0.1;
 const ZOOM_MAX: f32 = 2.0;
 
 impl AppModel {
+    /// The PDF/DjVu metadata (Title/Author/Subject/Keywords) currently set
+    /// in `Config`, as a `DocumentMetadata` ready to hand to `write_pdf`/
+    /// `djvu::set_metadata` — `doc_keywords` is comma-separated in storage
+    /// (a plain text field in the export modal), split and trimmed here.
+    fn document_metadata(&self) -> export::DocumentMetadata {
+        export::DocumentMetadata {
+            title: self.config.doc_title.clone(),
+            author: self.config.doc_author.clone(),
+            subject: self.config.doc_subject.clone(),
+            keywords: self
+                .config
+                .doc_keywords
+                .split(',')
+                .map(str::trim)
+                .filter(|keyword| !keyword.is_empty())
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+
+    /// Writes the sticky export/scan settings (`Config`) to disk —
+    /// best-effort, same as every other `write_entry` call site (e.g.
+    /// `Message::ApplyPaperSizes`): a save failure here shouldn't block the
+    /// setting from taking effect for the rest of the session.
+    fn persist_config(&self) {
+        if let Some(handler) = &self.config_handler {
+            let _ = self.config.write_entry(handler);
+        }
+    }
+
     /// The scale factor the preview/crop-overlay is currently rendered at:
     /// the explicit `zoom` factor if set, otherwise whatever fits the page
     /// to `PREVIEW_WIDTH`.
@@ -2432,7 +2418,7 @@ impl AppModel {
     /// enabled "view after export" — best-effort, errors are ignored since
     /// this is a convenience on top of an export that already succeeded.
     fn open_after_export(&self, path: &Path) {
-        if self.view_after_export {
+        if self.config.view_after_export {
             let _ = open::that_detached(path);
         }
     }
@@ -2443,7 +2429,7 @@ impl AppModel {
     fn default_file_name(&self, extension: &str) -> String {
         format!(
             "{}.{extension}",
-            expand_filename_template(&self.filename_template, chrono::Local::now())
+            expand_filename_template(&self.config.filename_template, chrono::Local::now())
         )
     }
 
@@ -2471,6 +2457,217 @@ impl AppModel {
             resolution,
             geometry,
         })
+    }
+
+    /// Builds the per-format export-settings modal for `dialog()`'s
+    /// `export_dialog` branch. `Document` covers both PDF and DjVu (see
+    /// `ExportDialogKind`'s doc comment) — its two format buttons stand in
+    /// for the usual single `primary_action`, with Cancel alongside them
+    /// in `.control()` rather than `.secondary_action()`, since the dialog
+    /// widget only exposes one slot for each.
+    fn export_dialog_view(&self, kind: ExportDialogKind) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+        let filename_field = |extension: &str| {
+            let preview = self.default_file_name(extension);
+            widget::column::with_capacity(3)
+                .push(widget::text::body(fl!("filename-template")))
+                .push(
+                    widget::text_input(
+                        fl!("filename-template-placeholder"),
+                        &self.config.filename_template,
+                    )
+                    .on_input(Message::SetFilenameTemplate),
+                )
+                .push(widget::text::caption(fl!(
+                    "filename-template-preview",
+                    example = preview
+                )))
+                .spacing(space_s)
+        };
+        let view_after_export_checkbox = || {
+            widget::checkbox(self.config.view_after_export)
+                .label(fl!("view-after-export"))
+                .on_toggle(Message::SetViewAfterExport)
+        };
+        let cancel_button =
+            || widget::button::standard(fl!("cancel")).on_press(Message::CloseExportDialog);
+
+        match kind {
+            ExportDialogKind::Png => widget::dialog()
+                .title(fl!("export-dialog-png-title"))
+                .control(
+                    widget::column::with_capacity(2)
+                        .push(filename_field("png"))
+                        .push(view_after_export_checkbox())
+                        .spacing(space_s),
+                )
+                .primary_action(
+                    widget::button::suggested(fl!("export-action"))
+                        .on_press(Message::ExportImages(ImageExportFormat::Png)),
+                )
+                .secondary_action(cancel_button())
+                .into(),
+
+            ExportDialogKind::Jpeg => widget::dialog()
+                .title(fl!("export-dialog-jpeg-title"))
+                .control(
+                    widget::column::with_capacity(3)
+                        .push(filename_field("jpg"))
+                        .push(
+                            widget::row::with_capacity(2)
+                                .push(widget::text::body(fl!("jpeg-quality")))
+                                .push(widget::spin_button(
+                                    self.config.jpeg_quality.to_string(),
+                                    "jpeg quality",
+                                    self.config.jpeg_quality,
+                                    5,
+                                    1,
+                                    100,
+                                    Message::SetJpegQuality,
+                                ))
+                                .spacing(space_s)
+                                .align_y(Alignment::Center),
+                        )
+                        .push(view_after_export_checkbox())
+                        .spacing(space_s),
+                )
+                .primary_action(widget::button::suggested(fl!("export-action")).on_press(
+                    Message::ExportImages(ImageExportFormat::Jpeg {
+                        quality: self.config.jpeg_quality,
+                    }),
+                ))
+                .secondary_action(cancel_button())
+                .into(),
+
+            ExportDialogKind::Tiff => {
+                let tiff_compression_labels: Vec<String> = TIFF_COMPRESSIONS
+                    .iter()
+                    .map(|compression| tiff_compression_label(*compression))
+                    .collect();
+                widget::dialog()
+                    .title(fl!("export-dialog-tiff-title"))
+                    .control(
+                        widget::column::with_capacity(3)
+                            .push(filename_field("tiff"))
+                            .push(widget::dropdown::popup_dropdown(
+                                tiff_compression_labels,
+                                TIFF_COMPRESSIONS.iter().position(|compression| {
+                                    *compression == self.config.tiff_compression
+                                }),
+                                |index| {
+                                    Message::SetTiffCompression(
+                                        TIFF_COMPRESSIONS.get(index).copied().unwrap_or_default(),
+                                    )
+                                },
+                                cosmic::iced::window::Id::RESERVED,
+                                Message::Surface,
+                                |message| message,
+                            ))
+                            .push(view_after_export_checkbox())
+                            .spacing(space_s),
+                    )
+                    .primary_action(
+                        widget::button::suggested(fl!("export-action"))
+                            .on_press(Message::ExportTiff),
+                    )
+                    .secondary_action(cancel_button())
+                    .into()
+            }
+
+            ExportDialogKind::Text => widget::dialog()
+                .title(fl!("export-dialog-text-title"))
+                .control(
+                    widget::column::with_capacity(2)
+                        .push(filename_field("txt"))
+                        .push(view_after_export_checkbox())
+                        .spacing(space_s),
+                )
+                .primary_action(
+                    widget::button::suggested(fl!("export-action")).on_press(Message::ExportText),
+                )
+                .secondary_action(cancel_button())
+                .into(),
+
+            ExportDialogKind::Document => {
+                let mut fields = widget::column::with_capacity(9)
+                    .push(filename_field("pdf"))
+                    .push(
+                        widget::text_input(fl!("doc-title-placeholder"), &self.config.doc_title)
+                            .on_input(Message::SetDocTitle),
+                    )
+                    .push(
+                        widget::text_input(fl!("doc-author-placeholder"), &self.config.doc_author)
+                            .on_input(Message::SetDocAuthor),
+                    )
+                    .push(
+                        widget::text_input(
+                            fl!("doc-subject-placeholder"),
+                            &self.config.doc_subject,
+                        )
+                        .on_input(Message::SetDocSubject),
+                    )
+                    .push(
+                        widget::text_input(
+                            fl!("doc-keywords-placeholder"),
+                            &self.config.doc_keywords,
+                        )
+                        .on_input(Message::SetDocKeywords),
+                    )
+                    .push(
+                        widget::checkbox(self.config.pdf_downsample_enabled)
+                            .label(fl!("pdf-downsample"))
+                            .on_toggle(Message::SetPdfDownsampleEnabled),
+                    )
+                    .push(widget::spin_button(
+                        self.config.pdf_downsample_dpi.to_string(),
+                        "pdf downsample dpi",
+                        self.config.pdf_downsample_dpi,
+                        25,
+                        1,
+                        1200,
+                        Message::SetPdfDownsampleDpi,
+                    ))
+                    .spacing(space_s);
+
+                if self.qpdf_available {
+                    fields = fields
+                        .push(
+                            widget::checkbox(self.config.pdf_encrypt_enabled)
+                                .label(fl!("pdf-encrypt"))
+                                .on_toggle(Message::SetPdfEncryptEnabled),
+                        )
+                        .push(
+                            widget::text_input(
+                                fl!("pdf-encrypt-password-placeholder"),
+                                &self.pdf_encrypt_password,
+                            )
+                            .password()
+                            .on_input(Message::SetPdfEncryptPassword),
+                        );
+                }
+
+                fields = fields.push(view_after_export_checkbox());
+
+                let mut actions = widget::row::with_capacity(3)
+                    .push(
+                        widget::button::suggested(fl!("export-as-pdf"))
+                            .on_press(Message::ExportPdf),
+                    )
+                    .spacing(space_s);
+                if self.djvu_available {
+                    actions = actions.push(
+                        widget::button::suggested(fl!("export-as-djvu"))
+                            .on_press(Message::ExportDjvu),
+                    );
+                }
+                actions = actions.push(cancel_button());
+
+                widget::dialog()
+                    .title(fl!("export-dialog-document-title"))
+                    .control(fields.push(actions))
+                    .into()
+            }
+        }
     }
 
     /// The `PAPER_FORMATS` + `config.custom_papers` entries that fit
@@ -2551,6 +2748,17 @@ impl AppModel {
     }
 }
 
+/// The "how to export this PDF" knobs read from the export-settings modal
+/// — bundled since `export_with_optional_ocr` threading them as five
+/// separate parameters alongside `pages`/`dpi`/`path` tripped clippy's
+/// `too_many_arguments`.
+struct PdfExportOptions<'a> {
+    downsample_dpi: Option<f32>,
+    metadata: &'a export::DocumentMetadata,
+    ocr_language: Option<&'a str>,
+    encrypt_password: Option<&'a str>,
+}
+
 /// Writes the image-only PDF, then optionally runs it through
 /// `ocr::add_text_layer`. Either way `path` (the user's chosen export
 /// target) is only ever written once, atomically, via a same-directory
@@ -2560,19 +2768,24 @@ impl AppModel {
 fn export_with_optional_ocr(
     pages: &[DynamicImage],
     dpi: f32,
-    downsample_dpi: Option<f32>,
     path: &Path,
-    ocr_language: Option<&str>,
-    encrypt_password: Option<&str>,
+    options: &PdfExportOptions<'_>,
     on_progress: &mut dyn FnMut(ExportPhase, f32),
 ) -> Result<PathBuf, AppError> {
     let image_only = temp_sibling_path(path, "image");
-    crate::export::write_pdf(pages, dpi, downsample_dpi, &image_only, &mut |fraction| {
-        on_progress(ExportPhase::WritingPages, fraction);
-    })
+    crate::export::write_pdf(
+        pages,
+        dpi,
+        options.downsample_dpi,
+        &image_only,
+        options.metadata,
+        &mut |fraction| {
+            on_progress(ExportPhase::WritingPages, fraction);
+        },
+    )
     .map_err(|err| AppError::Export(Arc::new(err)))?;
 
-    let unencrypted = if let Some(language) = ocr_language {
+    let unencrypted = if let Some(language) = options.ocr_language {
         let searchable = temp_sibling_path(path, "searchable");
         let ocr_result = ocr::add_text_layer(
             &image_only,
@@ -2588,7 +2801,7 @@ fn export_with_optional_ocr(
         image_only
     };
 
-    let Some(password) = encrypt_password else {
+    let Some(password) = options.encrypt_password else {
         std::fs::rename(&unencrypted, path).map_err(|err| AppError::Io(Arc::new(err)))?;
         return Ok(path.to_path_buf());
     };
@@ -2610,11 +2823,12 @@ fn export_djvu_with_optional_ocr(
     pages: &[DynamicImage],
     dpi: f32,
     path: &Path,
+    metadata: &export::DocumentMetadata,
     ocr_language: Option<&str>,
     on_progress: &mut dyn FnMut(ExportPhase, f32),
 ) -> Result<PathBuf, AppError> {
     let temp = temp_sibling_path(path, "djvu");
-    djvu::write_djvu(pages, dpi, &temp, &mut |fraction| {
+    djvu::write_djvu(pages, dpi, &temp, metadata, &mut |fraction| {
         on_progress(ExportPhase::WritingPages, fraction);
     })
     .map_err(|err| AppError::Djvu(Arc::new(err)))?;
@@ -2995,7 +3209,8 @@ fn export_text(
 
 #[cfg(test)]
 mod export_ocr {
-    use super::export_with_optional_ocr;
+    use super::{PdfExportOptions, export_with_optional_ocr};
+    use crate::export;
 
     /// Confirms `export_with_optional_ocr` never leaves a partial file at
     /// the destination when OCR fails, and that the happy path produces a
@@ -3012,13 +3227,17 @@ mod export_ocr {
 
         // Happy path with OCR.
         let target = dir.join("out.pdf");
+        let options = PdfExportOptions {
+            downsample_dpi: None,
+            metadata: &export::DocumentMetadata::default(),
+            ocr_language: Some("eng"),
+            encrypt_password: None,
+        };
         let result = export_with_optional_ocr(
             std::slice::from_ref(&image),
             200.0,
-            None,
             &target,
-            Some("eng"),
-            None,
+            &options,
             &mut |_, _| {},
         );
         assert!(result.is_ok(), "{result:?}");
@@ -3034,15 +3253,13 @@ mod export_ocr {
         // Failure path: bogus language code should make ocrmypdf fail, and
         // the target must not exist (never written) or be corrupted.
         let target2 = dir.join("fail.pdf");
-        let result = export_with_optional_ocr(
-            &[image],
-            200.0,
-            None,
-            &target2,
-            Some("not-a-real-lang"),
-            None,
-            &mut |_, _| {},
-        );
+        let options = PdfExportOptions {
+            downsample_dpi: None,
+            metadata: &export::DocumentMetadata::default(),
+            ocr_language: Some("not-a-real-lang"),
+            encrypt_password: None,
+        };
+        let result = export_with_optional_ocr(&[image], 200.0, &target2, &options, &mut |_, _| {});
         assert!(result.is_err());
         assert!(
             !target2.exists(),
@@ -3064,13 +3281,17 @@ mod export_ocr {
         // guarantee must hold for the encrypt-then-rename step too.
         let image_for_encrypt = image::open(fixture).unwrap();
         let target3 = dir.join("encrypted.pdf");
+        let options = PdfExportOptions {
+            downsample_dpi: None,
+            metadata: &export::DocumentMetadata::default(),
+            ocr_language: None,
+            encrypt_password: Some("s3cr3t"),
+        };
         let result = export_with_optional_ocr(
             std::slice::from_ref(&image_for_encrypt),
             200.0,
-            None,
             &target3,
-            None,
-            Some("s3cr3t"),
+            &options,
             &mut |_, _| {},
         );
         assert!(result.is_ok(), "{result:?}");
@@ -3099,6 +3320,7 @@ mod export_ocr {
 #[cfg(test)]
 mod export_djvu {
     use super::export_djvu_with_optional_ocr;
+    use crate::export;
 
     /// Same crash-safety property as `export_ocr`'s test, for the DjVu
     /// path: `export_djvu_with_optional_ocr` never leaves a partial file
@@ -3121,6 +3343,7 @@ mod export_djvu {
             std::slice::from_ref(&image),
             200.0,
             &target,
+            &export::DocumentMetadata::default(),
             Some("eng"),
             &mut |_, _| {},
         );
@@ -3141,6 +3364,7 @@ mod export_djvu {
             &[image],
             200.0,
             &target2,
+            &export::DocumentMetadata::default(),
             Some("not-a-real-lang"),
             &mut |_, _| {},
         );

@@ -30,9 +30,50 @@ pub struct CustomPaper {
     pub top_mm: f64,
 }
 
-#[derive(Debug, Default, Clone, CosmicConfigEntry, PartialEq)]
+#[derive(Debug, Clone, CosmicConfigEntry, PartialEq)]
 #[version = 1]
 pub struct Config {
     pub profiles: Vec<ScanProfile>,
     pub custom_papers: Vec<CustomPaper>,
+    /// Sticky export settings — everything shown in the per-format export
+    /// dialogs (`app.rs`'s `dialog()`) except the PDF encrypt password,
+    /// which is deliberately session-only (see `AppModel::
+    /// pdf_encrypt_password`) and never lands here.
+    pub filename_template: String,
+    pub pdf_downsample_enabled: bool,
+    pub pdf_downsample_dpi: u32,
+    pub pdf_encrypt_enabled: bool,
+    pub jpeg_quality: u8,
+    pub tiff_compression: crate::export::TiffCompression,
+    pub view_after_export: bool,
+    pub doc_title: String,
+    pub doc_author: String,
+    pub doc_subject: String,
+    /// Comma-separated; split and trimmed at export time.
+    pub doc_keywords: String,
+}
+
+// `#[derive(Default)]` would zero every field, but `CosmicConfigEntry::
+// get_entry` seeds missing keys (fresh install, or an existing config from
+// before a field was added) from `Config::default()` — so the export
+// settings' actual defaults have to live here, not just in `AppModel`'s
+// former field initializers.
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            custom_papers: Vec::new(),
+            filename_template: "scan".to_string(),
+            pdf_downsample_enabled: false,
+            pdf_downsample_dpi: 150,
+            pdf_encrypt_enabled: false,
+            jpeg_quality: 85,
+            tiff_compression: crate::export::TiffCompression::default(),
+            view_after_export: false,
+            doc_title: String::new(),
+            doc_author: String::new(),
+            doc_subject: String::new(),
+            doc_keywords: String::new(),
+        }
+    }
 }

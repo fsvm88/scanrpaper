@@ -62,6 +62,8 @@ pub enum DjvuError {
     PdftotextFailed { stderr: String },
     #[error("failed to write temp hidden-text file: {0}")]
     WriteText(#[source] std::io::Error),
+    #[error("failed to write temp metadata file: {0}")]
+    WriteMetadata(#[source] std::io::Error),
     #[error("failed to run djvused: {0}")]
     SpawnDjvused(#[source] std::io::Error),
     #[error("djvused failed on page {page}: {stderr}")]
@@ -94,6 +96,7 @@ pub fn write_djvu(
     pages: &[DynamicImage],
     dpi: f32,
     path: &Path,
+    metadata: &crate::export::DocumentMetadata,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), DjvuError> {
     if pages.is_empty() {
@@ -107,13 +110,66 @@ pub fn write_djvu(
             page_files.push(compress_page(image, dpi)?);
             on_progress((index + 1) as f32 / total as f32);
         }
-        merge_pages(&page_files, path)
+        merge_pages(&page_files, path)?;
+        set_metadata(path, metadata)
     })();
 
     for file in &page_files {
         let _ = std::fs::remove_file(file);
     }
     result
+}
+
+/// Sets the document's Title/Author/Subject/Keywords via `djvused`'s
+/// `set-meta`, applied to page 1 of the merged document (same `select N;
+/// <command> <tmpfile>` shell-out shape as the per-page `set-txt` calls in
+/// `add_text_layer_inner` — DjVu has no separate document-level metadata
+/// slot distinct from a component page's). Fields left empty are simply
+/// omitted from the metadata file rather than written as empty strings.
+fn set_metadata(path: &Path, metadata: &crate::export::DocumentMetadata) -> Result<(), DjvuError> {
+    let fields = [
+        ("title", metadata.title.as_str()),
+        ("author", metadata.author.as_str()),
+        ("subject", metadata.subject.as_str()),
+    ];
+    let keywords = metadata.keywords.join(", ");
+    let mut contents = String::new();
+    for (key, value) in fields
+        .into_iter()
+        .chain(std::iter::once(("keywords", keywords.as_str())))
+    {
+        if value.is_empty() {
+            continue;
+        }
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(contents, "{key}\t\"{escaped}\"");
+    }
+    if contents.is_empty() {
+        return Ok(());
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let meta_path = std::env::temp_dir().join(format!(
+        "scanrpaper-djvu-meta-{}-{unique}.djvused",
+        std::process::id(),
+    ));
+    std::fs::write(&meta_path, contents).map_err(DjvuError::WriteMetadata)?;
+
+    let script = format!("select 1; set-meta {}", meta_path.display());
+    let output = Command::new("djvused")
+        .arg(path)
+        .arg("-e")
+        .arg(&script)
+        .arg("-s")
+        .output();
+    let _ = std::fs::remove_file(&meta_path);
+    let output = output.map_err(DjvuError::SpawnDjvused)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(DjvuError::DjvusedFailed { page: 1, stderr });
+    }
+    Ok(())
 }
 
 /// Writes `image` as a classic binary PGM/PPM (`P5`/`P6`), the only PNM
@@ -313,7 +369,14 @@ fn add_text_layer_inner(
     ocr_pdf: &Path,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), DjvuError> {
-    crate::export::write_pdf(pages, dpi, None, image_pdf, &mut |_| {})?;
+    crate::export::write_pdf(
+        pages,
+        dpi,
+        None,
+        image_pdf,
+        &crate::export::DocumentMetadata::default(),
+        &mut |_| {},
+    )?;
     crate::ocr::add_text_layer(image_pdf, ocr_pdf, language, pages.len(), &mut |fraction| {
         on_progress(fraction * OCR_PHASE_WEIGHT);
     })?;
@@ -690,7 +753,14 @@ mod bitonal_compression_probe {
         let pid = std::process::id();
         let djvu_path = temp_dir.join(format!("scanrpaper-djvu-bitonal-test-{pid}.djvu"));
 
-        write_djvu(&[bitonal, grayscale], 200.0, &djvu_path, &mut |_| {}).expect("write_djvu");
+        write_djvu(
+            &[bitonal, grayscale],
+            200.0,
+            &djvu_path,
+            &crate::export::DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_djvu");
 
         let output = Command::new("djvudump")
             .arg(&djvu_path)
@@ -734,6 +804,7 @@ mod djvu_pipeline_probe {
             std::slice::from_ref(&image),
             200.0,
             &djvu_path,
+            &crate::export::DocumentMetadata::default(),
             &mut |fraction| compress_progress.push(fraction),
         )
         .expect("write_djvu");

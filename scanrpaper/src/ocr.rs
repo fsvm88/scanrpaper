@@ -198,6 +198,7 @@ fn extract_text_inner(
         dpi,
         None,
         image_only,
+        &crate::export::DocumentMetadata::default(),
         &mut |_| {},
     )?;
     add_text_layer(image_only, searchable, language, 1, &mut |_| {})?;
@@ -217,7 +218,7 @@ fn extract_text_inner(
 #[cfg(test)]
 mod ocr_pipeline_probe {
     use super::add_text_layer;
-    use crate::export::write_pdf;
+    use crate::export::{DocumentMetadata, write_pdf};
     use std::process::Command;
 
     /// CI/local smoke test — no real scanner needed. Exercises the full
@@ -234,7 +235,15 @@ mod ocr_pipeline_probe {
         let image_only = temp_dir.join(format!("scanrpaper-ocr-test-{pid}-image.pdf"));
         let searchable = temp_dir.join(format!("scanrpaper-ocr-test-{pid}-searchable.pdf"));
 
-        write_pdf(&[image], 200.0, None, &image_only, &mut |_| {}).expect("write_pdf");
+        write_pdf(
+            &[image],
+            200.0,
+            None,
+            &image_only,
+            &DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_pdf");
         let mut progress_calls = Vec::new();
         add_text_layer(&image_only, &searchable, "eng", 1, &mut |fraction| {
             progress_calls.push(fraction);
@@ -279,7 +288,15 @@ mod ocr_pipeline_probe {
         let image_only = temp_dir.join(format!("scanrpaper-ocr-multi-test-{pid}-image.pdf"));
         let searchable = temp_dir.join(format!("scanrpaper-ocr-multi-test-{pid}-searchable.pdf"));
 
-        write_pdf(&pages, 200.0, None, &image_only, &mut |_| {}).expect("write_pdf");
+        write_pdf(
+            &pages,
+            200.0,
+            None,
+            &image_only,
+            &DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_pdf");
         let mut progress_calls = Vec::new();
         add_text_layer(
             &image_only,
