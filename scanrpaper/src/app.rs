@@ -15,7 +15,7 @@ use cosmic::app::context_drawer;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::widget::Stack;
-use cosmic::iced::{Alignment, Border, Color, Length, Subscription};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, icon, menu};
 use image::DynamicImage;
@@ -952,6 +952,10 @@ impl cosmic::Application for AppModel {
         // now that the top bar has the full window width to work with,
         // instead of one dropdown per line in a 300px-wide column).
         let device_row = widget::row::with_capacity(9)
+            .push(
+                widget::button::suggested(fl!("new-session"))
+                    .on_press_maybe((!self.busy).then_some(Message::NewSession)),
+            )
             .push(resume_widget)
             // `divider::vertical` defaults to `Length::Fill` height (it's
             // meant to span a container someone else bounds, e.g. a
@@ -1002,12 +1006,9 @@ impl cosmic::Application for AppModel {
                     .align_y(Alignment::Center)
             }))
             .push(
-                widget::button::standard(fl!("refresh-devices"))
+                widget::button::text(fl!("refresh-devices"))
+                    .class(warning_button_style())
                     .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
-            )
-            .push(
-                widget::button::suggested(fl!("scan-button"))
-                    .on_press_maybe((!self.busy && self.can_scan()).then_some(Message::StartScan)),
             )
             .push(widget::Space::new().width(Length::Fill))
             .push(export_quick_row)
@@ -1209,14 +1210,14 @@ impl cosmic::Application for AppModel {
             );
         }
 
-        // "New Session" at the very top of the sidebar — it starts a fresh
-        // page list, so it reads naturally above the list it's about to
-        // replace, rather than at the bottom next to the per-page tools.
+        // "Scan" at the very top of the sidebar — it's what builds the page
+        // list, so it reads naturally above the list it's about to fill,
+        // rather than at the bottom next to the per-page tools.
         let left_sidebar = widget::column::with_capacity(4)
             .push(
-                widget::button::standard(fl!("new-session"))
+                widget::button::suggested(fl!("scan-button"))
                     .width(Length::Fill)
-                    .on_press_maybe((!self.busy).then_some(Message::NewSession)),
+                    .on_press_maybe((!self.busy && self.can_scan()).then_some(Message::StartScan)),
             )
             .push(widget::text::body(fl!(
                 "page-count",
@@ -3228,6 +3229,42 @@ fn page_ops_row(
 /// ToggleCropPanel`/`ToggleAdjustmentsPanel`/`ToggleUnpaperPanel`).
 fn section_toggle(label: String, message: Message) -> Element<'static, Message> {
     widget::button::standard(label).on_press(message).into()
+}
+
+/// "Refresh" isn't destructive (red) or a primary action (blue) — it's a
+/// heads-up that the device list is about to change — so it gets cosmic's
+/// dedicated `warning_button` palette instead, which no `theme::Button`
+/// variant exposes directly (only Standard/Suggested/Destructive/Text/
+/// Link/Transparent do); `Button::Custom` is the fleet's own way to reach
+/// a theme component the enum doesn't cover (see e.g. cosmic-files'
+/// `tab::button_style`).
+fn warning_button_style() -> cosmic::theme::Button {
+    fn style(cosmic: &cosmic::cosmic_theme::Theme, color: Color) -> widget::button::Style {
+        let mut style = widget::button::Style::new();
+        style.background = Some(Background::Color(color));
+        style.text_color = Some(cosmic.warning_button.on.into());
+        style.border_radius = cosmic.corner_radii.radius_xl.into();
+        style
+    }
+
+    cosmic::theme::Button::Custom {
+        active: Box::new(|_focused, theme| {
+            let cosmic = theme.cosmic();
+            style(cosmic, cosmic.warning_button.base.into())
+        }),
+        disabled: Box::new(|theme| {
+            let cosmic = theme.cosmic();
+            style(cosmic, cosmic.warning_button.base.into())
+        }),
+        hovered: Box::new(|_focused, theme| {
+            let cosmic = theme.cosmic();
+            style(cosmic, cosmic.warning_button.hover.into())
+        }),
+        pressed: Box::new(|_focused, theme| {
+            let cosmic = theme.cosmic();
+            style(cosmic, cosmic.warning_button.pressed.into())
+        }),
+    }
 }
 
 /// A `widget::dropdown` when `items` is non-empty, otherwise a plain body
