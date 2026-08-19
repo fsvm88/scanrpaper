@@ -1886,6 +1886,7 @@ impl cosmic::Application for AppModel {
 
             Message::ExportPdf => {
                 self.export_dialog = None;
+                self.record_metadata_history();
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let file_name = self.default_file_name("pdf");
@@ -2088,6 +2089,7 @@ impl cosmic::Application for AppModel {
 
             Message::ExportDjvu => {
                 self.export_dialog = None;
+                self.record_metadata_history();
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let file_name = self.default_file_name("djvu");
@@ -2396,6 +2398,35 @@ impl AppModel {
         }
     }
 
+    /// Records the current non-empty `doc_*` field values into their
+    /// matching `_history` list (most-recent first, deduplicated, capped)
+    /// — called once an export actually fires (`Message::ExportPdf`/
+    /// `ExportDjvu`), not on every keystroke, matching when scantpaper's
+    /// own suggestion lists grow (`dialog/save.py`'s `add_to_suggestions`,
+    /// called from the same setters the save action itself uses).
+    fn record_metadata_history(&mut self) {
+        const MAX_HISTORY: usize = 10;
+        fn record(history: &mut Vec<String>, value: &str) {
+            if value.is_empty() {
+                return;
+            }
+            history.retain(|past| past != value);
+            history.insert(0, value.to_string());
+            history.truncate(MAX_HISTORY);
+        }
+        let (title, author, subject, keywords) = (
+            self.config.doc_title.clone(),
+            self.config.doc_author.clone(),
+            self.config.doc_subject.clone(),
+            self.config.doc_keywords.clone(),
+        );
+        record(&mut self.config.doc_title_history, &title);
+        record(&mut self.config.doc_author_history, &author);
+        record(&mut self.config.doc_subject_history, &subject);
+        record(&mut self.config.doc_keywords_history, &keywords);
+        self.persist_config();
+    }
+
     /// Writes the sticky export/scan settings (`Config`) to disk —
     /// best-effort, same as every other `write_entry` call site (e.g.
     /// `Message::ApplyPaperSizes`): a save failure here shouldn't block the
@@ -2591,28 +2622,30 @@ impl AppModel {
             ExportDialogKind::Document => {
                 let mut fields = widget::column::with_capacity(9)
                     .push(filename_field("pdf"))
-                    .push(
-                        widget::text_input(fl!("doc-title-placeholder"), &self.config.doc_title)
-                            .on_input(Message::SetDocTitle),
-                    )
-                    .push(
-                        widget::text_input(fl!("doc-author-placeholder"), &self.config.doc_author)
-                            .on_input(Message::SetDocAuthor),
-                    )
-                    .push(
-                        widget::text_input(
-                            fl!("doc-subject-placeholder"),
-                            &self.config.doc_subject,
-                        )
-                        .on_input(Message::SetDocSubject),
-                    )
-                    .push(
-                        widget::text_input(
-                            fl!("doc-keywords-placeholder"),
-                            &self.config.doc_keywords,
-                        )
-                        .on_input(Message::SetDocKeywords),
-                    )
+                    .push(text_input_with_suggestions(
+                        fl!("doc-title-placeholder"),
+                        &self.config.doc_title,
+                        &self.config.doc_title_history,
+                        Message::SetDocTitle,
+                    ))
+                    .push(text_input_with_suggestions(
+                        fl!("doc-author-placeholder"),
+                        &self.config.doc_author,
+                        &self.config.doc_author_history,
+                        Message::SetDocAuthor,
+                    ))
+                    .push(text_input_with_suggestions(
+                        fl!("doc-subject-placeholder"),
+                        &self.config.doc_subject,
+                        &self.config.doc_subject_history,
+                        Message::SetDocSubject,
+                    ))
+                    .push(text_input_with_suggestions(
+                        fl!("doc-keywords-placeholder"),
+                        &self.config.doc_keywords,
+                        &self.config.doc_keywords_history,
+                        Message::SetDocKeywords,
+                    ))
                     .push(
                         widget::checkbox(self.config.pdf_downsample_enabled)
                             .label(fl!("pdf-downsample"))
@@ -3489,6 +3522,56 @@ fn warning_button_style() -> cosmic::theme::Button {
             style(cosmic, cosmic.warning_button.pressed.into())
         }),
     }
+}
+
+/// A text input for a metadata field (`ExportDialogKind::Document`'s
+/// Title/Author/Subject/Keywords), with a filtered-as-you-type dropdown of
+/// `history` entries underneath — scantpaper's own save dialog offers the
+/// same per-field entry-completion (`dialog/save.py`'s `_meta_*_widget`s).
+/// No standalone "autocomplete text input" widget exists in libcosmic, so
+/// this composes the two widgets already proven reliable this session:
+/// `text_input` for typing, and the layer-shell-backed `popup_dropdown`
+/// (not the in-scene `dropdown()` — see this session's Wayland fix) for
+/// picking a suggestion, which fires the same `make_message` the text
+/// input's own `on_input` uses. The dropdown only appears once there's a
+/// non-empty match, so an empty/fresh field or one with no history stays a
+/// plain single-line input.
+fn text_input_with_suggestions<'a>(
+    placeholder: String,
+    value: &'a str,
+    history: &'a [String],
+    make_message: fn(String) -> Message,
+) -> Element<'a, Message> {
+    let input = widget::text_input(placeholder, value).on_input(make_message);
+    if value.is_empty() {
+        return input.into();
+    }
+    let needle = value.to_lowercase();
+    let matches: Vec<String> = history
+        .iter()
+        .filter(|past| past.as_str() != value && past.to_lowercase().contains(&needle))
+        .take(8)
+        .cloned()
+        .collect();
+    if matches.is_empty() {
+        return input.into();
+    }
+    let space_s = cosmic::theme::spacing().space_s;
+    widget::column::with_capacity(2)
+        .push(input)
+        .push(
+            widget::dropdown::popup_dropdown(
+                matches.clone(),
+                None,
+                move |index| make_message(matches.get(index).cloned().unwrap_or_default()),
+                cosmic::iced::window::Id::RESERVED,
+                Message::Surface,
+                |message| message,
+            )
+            .placeholder(fl!("suggestions-placeholder")),
+        )
+        .spacing(space_s)
+        .into()
 }
 
 /// A `widget::dropdown` when `items` is non-empty, otherwise a plain body

@@ -51,6 +51,15 @@ pub struct Config {
     pub doc_subject: String,
     /// Comma-separated; split and trimmed at export time.
     pub doc_keywords: String,
+    /// Previously-used values for the matching `doc_*` field, most-recent
+    /// first — offered as filtered suggestions while typing (`app.rs`'s
+    /// `text_input_with_suggestions`), same idea as scantpaper's per-field
+    /// entry-completion history. Recorded on actual export, not on every
+    /// keystroke — see `AppModel::record_metadata_history`.
+    pub doc_title_history: Vec<String>,
+    pub doc_author_history: Vec<String>,
+    pub doc_subject_history: Vec<String>,
+    pub doc_keywords_history: Vec<String>,
 }
 
 // `#[derive(Default)]` would zero every field, but `CosmicConfigEntry::
@@ -74,6 +83,10 @@ impl Default for Config {
             doc_author: String::new(),
             doc_subject: String::new(),
             doc_keywords: String::new(),
+            doc_title_history: Vec::new(),
+            doc_author_history: Vec::new(),
+            doc_subject_history: Vec::new(),
+            doc_keywords_history: Vec::new(),
         }
     }
 }

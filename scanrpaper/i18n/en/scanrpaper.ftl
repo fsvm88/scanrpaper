@@ -130,3 +130,4 @@ doc-title-placeholder = Title
 doc-author-placeholder = Author
 doc-subject-placeholder = Subject
 doc-keywords-placeholder = Keywords (comma-separated)
+suggestions-placeholder = Suggestions…
