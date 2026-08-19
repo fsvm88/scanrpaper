@@ -141,6 +141,16 @@ const DEFAULT_DPI: i32 = 300;
 /// when picking a default on startup.
 const DEFAULT_OCR_LANGUAGE: &str = "eng";
 
+/// Which entry in a freshly (re)loaded `ocr_languages` list should be
+/// selected by default: `DEFAULT_OCR_LANGUAGE` if installed, otherwise the
+/// first available language, or none at all if the list is empty.
+fn default_ocr_language_index(languages: &[String]) -> Option<usize> {
+    languages
+        .iter()
+        .position(|lang| lang == DEFAULT_OCR_LANGUAGE)
+        .or(if languages.is_empty() { None } else { Some(0) })
+}
+
 /// The `PAPER_FORMATS` + `custom_papers` entries that fit within
 /// `bounds` — matching scantpaper's `scanner/options.py`'s
 /// `supports_paper` (the no-`page-height`/`page-width` branch — see
@@ -430,6 +440,11 @@ pub struct AppModel {
     /// instead of clearing it immediately — drives a confirmation dialog
     /// (`dialog()`) so an accidental click can't discard scanned pages.
     confirm_new_session: bool,
+    /// Set by `Message::DeleteResumableSession` instead of deleting
+    /// immediately — same confirmation-dialog pattern as
+    /// `confirm_new_session`, since this permanently removes a session's
+    /// scanned pages from disk rather than just leaving them unreferenced.
+    confirm_delete_session: bool,
 }
 
 /// Messages emitted by the application and its widgets.
@@ -440,6 +455,7 @@ pub enum Message {
     UpdateConfig(Config),
     RefreshDevices,
     DevicesLoaded(Result<Vec<DeviceInfo>, AppError>),
+    OcrLanguagesLoaded(Result<Vec<String>, AppError>),
     SelectDevice(usize),
     CapabilitiesLoaded(Result<ScanCapabilities, AppError>),
     SelectMode(usize),
@@ -507,6 +523,9 @@ pub enum Message {
     SetFilenameTemplate(String),
     SelectResumableSession(usize),
     ResumeSession,
+    DeleteResumableSession,
+    ConfirmDeleteResumableSession,
+    CancelDeleteResumableSession,
     SetPdfDownsampleEnabled(bool),
     SetPdfDownsampleDpi(u32),
     SetPdfEncryptEnabled(bool),
@@ -627,6 +646,7 @@ impl cosmic::Application for AppModel {
             pdf_encrypt_password: String::new(),
             missing_dependencies: Vec::new(),
             confirm_new_session: false,
+            confirm_delete_session: false,
         };
         if !app.unpaper_available {
             app.missing_dependencies.push("unpaper".to_string());
@@ -641,24 +661,31 @@ impl cosmic::Application for AppModel {
         if !app.qpdf_available {
             app.missing_dependencies.push("qpdf".to_string());
         }
-        if app.ocr_available {
-            app.ocr_languages = ocr::list_languages().unwrap_or_default();
-            app.selected_ocr_language = app
-                .ocr_languages
-                .iter()
-                .position(|lang| lang == DEFAULT_OCR_LANGUAGE)
-                .or(if app.ocr_languages.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                });
-        }
-
         // Create a startup command that sets the window title.
         let title_command = app.update_title();
         let refresh_command = app.update(Message::RefreshDevices);
+        // `tesseract --list-langs` is a subprocess call — shelling out
+        // synchronously here (as an earlier version of this code did)
+        // blocks the whole window from appearing until it returns, on top
+        // of whatever else is holding up startup. Loaded the same
+        // spawn_blocking-then-message way `RefreshDevices` already is,
+        // rather than blocking `init` on it.
+        let ocr_languages_command = if app.ocr_available {
+            cosmic::task::future(async move {
+                let result = match tokio::task::spawn_blocking(ocr::list_languages).await {
+                    Ok(inner) => inner.map_err(|err| AppError::Ocr(Arc::new(err))),
+                    Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                };
+                Message::OcrLanguagesLoaded(result)
+            })
+        } else {
+            Task::none()
+        };
 
-        (app, Task::batch([title_command, refresh_command]))
+        (
+            app,
+            Task::batch([title_command, refresh_command, ocr_languages_command]),
+        )
     }
 
     /// Elements to pack at the start of the header bar.
@@ -690,7 +717,9 @@ impl cosmic::Application for AppModel {
     }
 
     /// Display a confirmation dialog when `Message::NewSession` would
-    /// discard the current session's pages, or the paper-size editor
+    /// discard the current session's pages, when
+    /// `Message::DeleteResumableSession` would permanently remove a
+    /// session's files from disk, or the paper-size editor
     /// (`Message::EditPaperSizes`) when it's open — mutually exclusive,
     /// each gated on its own model field.
     fn dialog(&self) -> Option<Element<'_, Self::Message>> {
@@ -705,6 +734,28 @@ impl cosmic::Application for AppModel {
                     )
                     .secondary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::CancelNewSession),
+                    )
+                    .into(),
+            );
+        }
+
+        if self.confirm_delete_session {
+            let label = self
+                .selected_resumable_session
+                .and_then(|index| self.resumable_sessions.get(index))
+                .map(|dir| Document::session_label(dir))
+                .unwrap_or_default();
+            return Some(
+                widget::dialog()
+                    .title(fl!("delete-session-confirm-title"))
+                    .body(fl!("delete-session-confirm-body", session = label))
+                    .primary_action(
+                        widget::button::destructive(fl!("delete-session-confirm-delete"))
+                            .on_press(Message::ConfirmDeleteResumableSession),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel"))
+                            .on_press(Message::CancelDeleteResumableSession),
                     )
                     .into(),
             );
@@ -827,7 +878,7 @@ impl cosmic::Application for AppModel {
                 .iter()
                 .map(|dir| Document::session_label(dir))
                 .collect();
-            widget::row::with_capacity(2)
+            widget::row::with_capacity(3)
                 .push(widget::dropdown(
                     session_labels,
                     self.selected_resumable_session,
@@ -837,6 +888,12 @@ impl cosmic::Application for AppModel {
                     widget::button::standard(fl!("resume-session-button")).on_press_maybe(
                         (!self.busy && self.selected_resumable_session.is_some())
                             .then_some(Message::ResumeSession),
+                    ),
+                )
+                .push(
+                    widget::button::destructive(fl!("delete-session-button")).on_press_maybe(
+                        (!self.busy && self.selected_resumable_session.is_some())
+                            .then_some(Message::DeleteResumableSession),
                     ),
                 )
                 .spacing(space_s)
@@ -896,19 +953,22 @@ impl cosmic::Application for AppModel {
             // between rows). Capping it to the row's own line height fixes
             // that without losing the visual separator.
             .push(widget::divider::vertical::default().height(Length::Fixed(24.0)))
-            .push(widget::dropdown(
+            .push(dropdown_or_placeholder(
                 device_names,
                 self.selected_device,
+                fl!("no-devices"),
                 Message::SelectDevice,
             ))
-            .push(widget::dropdown(
+            .push(dropdown_or_placeholder(
                 self.capabilities.modes.clone(),
                 self.selected_mode,
+                fl!("no-scan-mode"),
                 Message::SelectMode,
             ))
-            .push(widget::dropdown(
+            .push(dropdown_or_placeholder(
                 resolution_names,
                 self.selected_resolution,
+                fl!("no-resolution"),
                 Message::SelectResolution,
             ))
             .push_maybe((!paper_formats.is_empty()).then(|| {
@@ -945,9 +1005,10 @@ impl cosmic::Application for AppModel {
             .map(|p| p.name.clone())
             .collect();
         let profile_row = widget::row::with_capacity(4)
-            .push(widget::dropdown(
+            .push(dropdown_or_placeholder(
                 profile_names,
                 self.selected_profile,
+                fl!("no-profiles"),
                 Message::SelectProfile,
             ))
             .push(
@@ -1098,9 +1159,10 @@ impl cosmic::Application for AppModel {
                         .label(fl!("ocr-enable"))
                         .on_toggle(Message::SetOcrEnabled),
                 )
-                .push(widget::dropdown(
-                    &self.ocr_languages,
+                .push(dropdown_or_placeholder(
+                    self.ocr_languages.clone(),
                     self.selected_ocr_language,
+                    fl!("no-ocr-languages"),
                     Message::SelectOcrLanguage,
                 ));
         }
@@ -1369,6 +1431,24 @@ impl cosmic::Application for AppModel {
                     }
                     Err(err) => {
                         self.status = fl!("status-error", message = err.to_string());
+                    }
+                }
+            }
+
+            Message::OcrLanguagesLoaded(result) => {
+                match result {
+                    Ok(languages) => {
+                        self.selected_ocr_language = default_ocr_language_index(&languages);
+                        self.ocr_languages = languages;
+                    }
+                    Err(_) => {
+                        // Non-fatal: OCR export just has no language to pick
+                        // from until the next successful refresh — same
+                        // "degrade the feature, don't derail the whole
+                        // startup" treatment `DevicesLoaded`'s error arm
+                        // gives a failed device listing.
+                        self.ocr_languages = Vec::new();
+                        self.selected_ocr_language = None;
                     }
                 }
             }
@@ -1809,6 +1889,36 @@ impl cosmic::Application for AppModel {
                         }
                     }
                 }
+            }
+
+            Message::DeleteResumableSession => {
+                if self.selected_resumable_session.is_some() {
+                    self.confirm_delete_session = true;
+                }
+            }
+
+            Message::ConfirmDeleteResumableSession => {
+                self.confirm_delete_session = false;
+                if let Some(session_dir) = self
+                    .selected_resumable_session
+                    .and_then(|index| self.resumable_sessions.get(index))
+                    .cloned()
+                {
+                    match crate::document::delete_session(&session_dir) {
+                        Ok(()) => {
+                            self.resumable_sessions.retain(|dir| *dir != session_dir);
+                            self.selected_resumable_session = None;
+                            self.status = fl!("status-idle");
+                        }
+                        Err(err) => {
+                            self.status = fl!("status-error", message = err.to_string());
+                        }
+                    }
+                }
+            }
+
+            Message::CancelDeleteResumableSession => {
+                self.confirm_delete_session = false;
             }
 
             Message::ExportPdf => {
@@ -2785,6 +2895,28 @@ mod filename_template_probe {
     }
 }
 
+#[cfg(test)]
+mod ocr_language_selection_probe {
+    use super::default_ocr_language_index;
+
+    #[test]
+    fn prefers_the_default_language_even_when_not_first_in_the_list() {
+        let languages = vec!["deu".to_string(), "eng".to_string(), "spa".to_string()];
+        assert_eq!(default_ocr_language_index(&languages), Some(1));
+    }
+
+    #[test]
+    fn falls_back_to_the_first_language_when_the_default_is_not_installed() {
+        let languages = vec!["deu".to_string(), "spa".to_string()];
+        assert_eq!(default_ocr_language_index(&languages), Some(0));
+    }
+
+    #[test]
+    fn selects_nothing_when_no_languages_are_installed() {
+        assert_eq!(default_ocr_language_index(&[]), None);
+    }
+}
+
 /// A hidden, PID-unique temp path next to `path` (same directory, so the
 /// later `rename` is atomic on the same filesystem).
 fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
@@ -3072,6 +3204,28 @@ fn page_ops_row(
 /// ToggleCropPanel`/`ToggleAdjustmentsPanel`/`ToggleUnpaperPanel`).
 fn section_toggle(label: String, message: Message) -> Element<'static, Message> {
     widget::button::standard(label).on_press(message).into()
+}
+
+/// A `widget::dropdown` when `items` is non-empty, otherwise a plain body
+/// label naming why it's empty (e.g. "No scanner detected") — an empty
+/// `widget::dropdown` renders as a blank, unlabeled chevron stub with no
+/// indication of what's missing (confirmed via a real screenshot in
+/// `engineering-log.md` #22). Same pattern the resume-session dropdown
+/// (`view()`'s `resume_widget`) already used; generalized here so every
+/// dropdown that can legitimately be empty (device/mode/resolution,
+/// profile, OCR language) gets the same treatment instead of duplicating
+/// the if/else at each call site.
+fn dropdown_or_placeholder(
+    items: Vec<String>,
+    selected: Option<usize>,
+    placeholder: String,
+    on_selected: impl Fn(usize) -> Message + Send + Sync + 'static,
+) -> Element<'static, Message> {
+    if items.is_empty() {
+        widget::text::body(placeholder).into()
+    } else {
+        widget::dropdown(items, selected, on_selected).into()
+    }
 }
 
 fn to_handle(image: &DynamicImage) -> widget::image::Handle {

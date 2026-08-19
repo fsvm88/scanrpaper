@@ -394,9 +394,18 @@ pub fn find_resumable_sessions(base_dir: &Path, exclude: &Path) -> Vec<PathBuf> 
     sessions
 }
 
+/// Permanently removes a resumable session's directory (manifest and every
+/// page file in it) from disk. Used by `app.rs`'s `Message::
+/// ConfirmDeleteResumableSession`, which gates this behind a confirmation
+/// dialog since it's unrecoverable — unlike `Message::NewSession`, which
+/// only stops referencing a session's directory, never deletes it.
+pub fn delete_session(session_dir: &Path) -> io::Result<()> {
+    fs::remove_dir_all(session_dir)
+}
+
 #[cfg(test)]
 mod resumable_sessions_probe {
-    use super::{Document, Manifest, Page, Rotation, find_resumable_sessions};
+    use super::{Document, Manifest, Page, Rotation, delete_session, find_resumable_sessions};
     use std::path::PathBuf;
 
     #[test]
@@ -468,5 +477,25 @@ mod resumable_sessions_probe {
         let _ = std::fs::remove_dir_all(&base_dir);
 
         assert!(find_resumable_sessions(&base_dir, &base_dir.join("session-x")).is_empty());
+    }
+
+    #[test]
+    fn delete_session_removes_the_directory_and_its_contents() {
+        let base_dir = temp_base_dir("delete");
+        let _ = std::fs::remove_dir_all(&base_dir);
+
+        let session_dir = write_session(&base_dir, "session-1", 2);
+        std::fs::write(
+            session_dir.join("0000.png"),
+            b"not a real png, just a probe file",
+        )
+        .expect("write page file");
+        assert!(session_dir.is_dir());
+
+        delete_session(&session_dir).expect("delete session");
+
+        assert!(!session_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
