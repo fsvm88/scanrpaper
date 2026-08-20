@@ -3,7 +3,7 @@
 use crate::config::{Config, CustomPaper, ScanProfile};
 use crate::djvu;
 use crate::document::{
-    Adjustments, CropRect, Document, Page, SplitDirection, TextWord, find_resumable_sessions,
+    Adjustments, CropRect, Document, SplitDirection, TextWord, find_resumable_sessions,
 };
 use crate::export::{self, ImageExportFormat};
 use crate::fl;
@@ -151,6 +151,23 @@ fn default_ocr_language_index(languages: &[String]) -> Option<usize> {
         .iter()
         .position(|lang| lang == DEFAULT_OCR_LANGUAGE)
         .or(if languages.is_empty() { None } else { Some(0) })
+}
+
+/// The `tesseract`/`ocrmypdf` `-l`/`--language` value for a set of selected
+/// `languages` indices — both accept `+`-joined multi-language codes (e.g.
+/// `eng+deu`, confirmed by running each directly against `ocr-sample.png`),
+/// so this sorts the selected indices (giving a deterministic,
+/// `languages`-list-ordered join) and joins their codes. `None` when
+/// nothing is selected or resolves to a valid language, matching the old
+/// single-`Option<usize>` field's behavior.
+fn join_ocr_languages(languages: &[String], selected: &HashSet<usize>) -> Option<String> {
+    let mut indices: Vec<usize> = selected.iter().copied().collect();
+    indices.sort_unstable();
+    let codes: Vec<&str> = indices
+        .into_iter()
+        .filter_map(|index| languages.get(index).map(String::as_str))
+        .collect();
+    (!codes.is_empty()).then(|| codes.join("+"))
 }
 
 /// Indices of the odd-numbered pages in a `page_count`-page document,
@@ -408,14 +425,6 @@ pub struct AppModel {
     /// equally-discoverable alternative for this first pass (see
     /// `gaps.md` #9).
     selected_pages: HashSet<usize>,
-    /// In-app cut/copy/paste clipboard (not the OS clipboard), matching
-    /// scantpaper's own `slist.clipboard`. Cloned `document::Page`
-    /// structs, not file copies — safe because nothing ever mutates a
-    /// page's PNG in place (see `Document::paste_pages`'s doc comment).
-    /// Same-session only: cleared on `NewSession`/`ResumeSession` rather
-    /// than kept around with `file_name`s pointing at a session directory
-    /// that's no longer the active one.
-    clipboard: Vec<Page>,
     /// Cached small previews, one per page, kept in sync with `document`.
     /// Reflects the full pipeline (rotation + crop + adjustments).
     thumbnails: Vec<widget::image::Handle>,
@@ -458,7 +467,12 @@ pub struct AppModel {
     ocr_available: bool,
     /// Installed tesseract language codes (`ocr::list_languages`).
     ocr_languages: Vec<String>,
-    selected_ocr_language: Option<usize>,
+    /// Indices into `ocr_languages` currently selected — tesseract and
+    /// ocrmypdf both accept multiple languages joined with `+` (e.g.
+    /// `eng+deu`, confirmed against both invocations directly), so this is
+    /// a set rather than the single `Option<usize>` it used to be. See
+    /// `selected_ocr_language_string`.
+    selected_ocr_languages: HashSet<usize>,
     ocr_enabled: bool,
     /// Whether the per-page text-layer editor (`gaps.md` #10) is expanded
     /// — same collapsed-by-default pattern as the other per-page tool
@@ -554,9 +568,6 @@ pub enum Message {
     SetBlankThreshold(f32),
     SetDarkThreshold(f32),
     DeleteSelectedPages,
-    CopySelection,
-    CutSelection,
-    PasteSelection,
     ToggleTextLayerPanel,
     RunPageOcr,
     PageOcrFinished(Result<Vec<TextWord>, AppError>),
@@ -566,7 +577,7 @@ pub enum Message {
     RunUnpaper,
     UnpaperFinished(Result<DynamicImage, AppError>),
     SetOcrEnabled(bool),
-    SelectOcrLanguage(usize),
+    ToggleOcrLanguage(usize),
     ExportDjvu,
     ExportDjvuPathChosen(Option<PathBuf>),
     ExportDjvuFinished(Result<PathBuf, AppError>),
@@ -711,7 +722,6 @@ impl cosmic::Application for AppModel {
             document,
             selected_page: None,
             selected_pages: HashSet::new(),
-            clipboard: Vec::new(),
             thumbnails: Vec::new(),
             preview: None,
             preview_size: None,
@@ -728,7 +738,7 @@ impl cosmic::Application for AppModel {
             show_adjustments_panel: false,
             ocr_available: ocr::is_available(),
             ocr_languages: Vec::new(),
-            selected_ocr_language: None,
+            selected_ocr_languages: HashSet::new(),
             ocr_enabled: false,
             show_text_layer_panel: false,
             djvu_available: djvu::is_available(),
@@ -1017,13 +1027,22 @@ impl cosmic::Application for AppModel {
         // `flex_row`, not a fixed `row`, for the same reason as the left
         // sidebar's bulk-selection buttons: six buttons don't fit the
         // sidebar's width on one line.
+        // PDF and DjVu share one button/dialog (`ExportDialogKind::Document`
+        // already offered both "Export as PDF"/"Export as DjVu" actions in
+        // one modal — see its doc comment) — labeling the launcher button
+        // "PDF" while it also produced DjVu was the actual mismatch this
+        // fixes, not a functional change to the dialog itself.
         let mut export_buttons: Vec<Element<'static, Message>> = vec![
-            widget::button::standard(fl!("export-pdf"))
-                .on_press_maybe(
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
-                )
-                .into(),
+            widget::button::standard(if self.djvu_available {
+                fl!("export-pdf-djvu")
+            } else {
+                fl!("export-pdf")
+            })
+            .on_press_maybe(
+                (!self.busy && !self.document.is_empty())
+                    .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
+            )
+            .into(),
             widget::button::standard(fl!("export-tiff"))
                 .on_press_maybe(
                     (!self.busy && !self.document.is_empty())
@@ -1043,16 +1062,6 @@ impl cosmic::Application for AppModel {
                 )
                 .into(),
         ];
-        if self.djvu_available {
-            export_buttons.push(
-                widget::button::standard(fl!("export-djvu"))
-                    .on_press_maybe(
-                        (!self.busy && !self.document.is_empty())
-                            .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
-                    )
-                    .into(),
-            );
-        }
         if self.ocr_available {
             export_buttons.push(
                 widget::button::standard(fl!("export-text"))
@@ -1200,11 +1209,10 @@ impl cosmic::Application for AppModel {
                         .label(fl!("ocr-enable"))
                         .on_toggle(Message::SetOcrEnabled),
                 )
-                .push(dropdown_or_placeholder(
-                    self.ocr_languages.clone(),
-                    self.selected_ocr_language,
-                    fl!("no-ocr-languages"),
-                    Message::SelectOcrLanguage,
+                .push(ocr_language_toggle_row(
+                    space_s,
+                    &self.ocr_languages,
+                    &self.selected_ocr_languages,
                 ));
         }
 
@@ -1248,6 +1256,12 @@ impl cosmic::Application for AppModel {
         // "Scan" at the very top of the sidebar — it's what builds the page
         // list, so it reads naturally above the list it's about to fill,
         // rather than at the bottom next to the per-page tools.
+        // The column's own width defaults to `Shrink` — without an explicit
+        // `Length::Fill` here, the Scan button's own `.width(Length::Fill)`
+        // had nothing to fill (confirmed via an interactive screenshot: it
+        // rendered as a small pill sized to its label, not the sidebar's
+        // width), same root cause this file's `right_sidebar`/`panes`
+        // comments already document for this widget set.
         let left_sidebar = widget::column::with_capacity(5)
             .push(
                 widget::button::suggested(fl!("scan-button"))
@@ -1261,11 +1275,11 @@ impl cosmic::Application for AppModel {
             .push(selection_row(
                 space_s,
                 self.selected_pages.len(),
-                self.clipboard.len(),
                 self.config.blank_threshold,
                 self.config.dark_threshold,
             ))
             .push(widget::scrollable(thumbnail_list).height(Length::Fill))
+            .width(Length::Fill)
             .spacing(space_s);
 
         // Rotate/move/delete for the selected page live at the bottom, next
@@ -1370,24 +1384,28 @@ impl cosmic::Application for AppModel {
 
                 right_sidebar = right_sidebar.push(section_toggle(
                     fl!("crop-section"),
+                    self.show_crop_panel,
                     Message::ToggleCropPanel,
                 ));
                 if self.show_crop_panel {
-                    right_sidebar =
-                        right_sidebar.push(crop_controls_row(space_s, base_w, base_h, crop));
+                    right_sidebar = right_sidebar.push(panel_frame(crop_controls_row(
+                        space_s, base_w, base_h, crop,
+                    )));
                 }
 
                 right_sidebar = right_sidebar.push(section_toggle(
                     fl!("adjustments-section"),
+                    self.show_adjustments_panel,
                     Message::ToggleAdjustmentsPanel,
                 ));
                 if self.show_adjustments_panel {
-                    right_sidebar =
-                        right_sidebar.push(adjustments_panel(space_s, page.adjustments));
+                    right_sidebar = right_sidebar
+                        .push(panel_frame(adjustments_panel(space_s, page.adjustments)));
                 }
 
                 right_sidebar = right_sidebar.push(section_toggle(
                     fl!("split-section"),
+                    self.show_split_panel,
                     Message::ToggleSplitPanel,
                 ));
                 if self.show_split_panel
@@ -1401,12 +1419,12 @@ impl cosmic::Application for AppModel {
                         .split_position
                         .unwrap_or(max / 2)
                         .min(max.saturating_sub(1).max(1));
-                    right_sidebar = right_sidebar.push(split_controls_row(
+                    right_sidebar = right_sidebar.push(panel_frame(split_controls_row(
                         space_s,
                         self.split_direction,
                         position,
                         max,
-                    ));
+                    )));
                 }
 
                 if self.unpaper_available {
@@ -1421,14 +1439,15 @@ impl cosmic::Application for AppModel {
                 if self.ocr_available {
                     right_sidebar = right_sidebar.push(section_toggle(
                         fl!("text-layer-section"),
+                        self.show_text_layer_panel,
                         Message::ToggleTextLayerPanel,
                     ));
                     if self.show_text_layer_panel {
-                        right_sidebar = right_sidebar.push(text_layer_panel(
+                        right_sidebar = right_sidebar.push(panel_frame(text_layer_panel(
                             space_s,
                             self.busy,
                             page.text_layer.clone(),
-                        ));
+                        )));
                     }
                 }
             }
@@ -1557,7 +1576,8 @@ impl cosmic::Application for AppModel {
             Message::OcrLanguagesLoaded(result) => {
                 match result {
                     Ok(languages) => {
-                        self.selected_ocr_language = default_ocr_language_index(&languages);
+                        self.selected_ocr_languages =
+                            default_ocr_language_index(&languages).into_iter().collect();
                         self.ocr_languages = languages;
                     }
                     Err(_) => {
@@ -1567,7 +1587,7 @@ impl cosmic::Application for AppModel {
                         // startup" treatment `DevicesLoaded`'s error arm
                         // gives a failed device listing.
                         self.ocr_languages = Vec::new();
-                        self.selected_ocr_language = None;
+                        self.selected_ocr_languages = HashSet::new();
                     }
                 }
             }
@@ -1856,21 +1876,25 @@ impl cosmic::Application for AppModel {
             Message::CloseExportDialog => {
                 self.export_dialog = None;
             }
+            // No `persist_config()` here, deliberately — these fire on
+            // every keystroke, and a synchronous full-config disk write
+            // per character made the Title/Author/Subject/Keywords fields
+            // noticeably laggy to type in (confirmed interactively: >300ms
+            // per character). `record_metadata_history` already persists
+            // once an export actually fires (see its doc comment) — these
+            // setters piling on their own eager write on top of that
+            // defeated the whole point of deferring it.
             Message::SetDocTitle(title) => {
                 self.config.doc_title = title;
-                self.persist_config();
             }
             Message::SetDocAuthor(author) => {
                 self.config.doc_author = author;
-                self.persist_config();
             }
             Message::SetDocSubject(subject) => {
                 self.config.doc_subject = subject;
-                self.persist_config();
             }
             Message::SetDocKeywords(keywords) => {
                 self.config.doc_keywords = keywords;
-                self.persist_config();
             }
 
             Message::StartScan => {
@@ -2005,7 +2029,6 @@ impl cosmic::Application for AppModel {
                         self.document = document;
                         self.selected_page = None;
                         self.selected_pages.clear();
-                        self.clipboard.clear();
                         self.thumbnails.clear();
                         self.preview = None;
                         self.preview_size = None;
@@ -2038,7 +2061,6 @@ impl cosmic::Application for AppModel {
                             self.selected_resumable_session = None;
                             self.selected_page = Some(0);
                             self.selected_pages.clear();
-                            self.clipboard.clear();
                             self.refresh_thumbnails();
                             self.refresh_preview();
                             self.status = fl!("status-idle");
@@ -2085,7 +2107,7 @@ impl cosmic::Application for AppModel {
                 self.record_metadata_history();
                 self.busy = true;
                 self.status = fl!("status-exporting");
-                let file_name = self.default_file_name("pdf");
+                let file_name = self.document_file_name("pdf");
                 let downsample_dpi = self
                     .config
                     .pdf_downsample_enabled
@@ -2126,10 +2148,7 @@ impl cosmic::Application for AppModel {
                     .copied()
                     .unwrap_or(DEFAULT_DPI) as f32;
                 let ocr_language = (self.ocr_available && self.ocr_enabled)
-                    .then(|| {
-                        self.selected_ocr_language
-                            .and_then(|index| self.ocr_languages.get(index).cloned())
-                    })
+                    .then(|| self.selected_ocr_language_string())
                     .flatten();
                 let metadata = self.document_metadata();
                 let stored_text_layers: Vec<Option<Vec<TextWord>>> = self
@@ -2362,58 +2381,6 @@ impl cosmic::Application for AppModel {
                 }
             }
 
-            Message::CopySelection => {
-                let mut indices: Vec<usize> = self.selected_pages.iter().copied().collect();
-                indices.sort_unstable();
-                self.clipboard = indices
-                    .into_iter()
-                    .filter_map(|index| self.document.pages().get(index).cloned())
-                    .collect();
-            }
-
-            Message::CutSelection => {
-                let mut indices: Vec<usize> = self.selected_pages.iter().copied().collect();
-                indices.sort_unstable();
-                self.clipboard = indices
-                    .iter()
-                    .filter_map(|&index| self.document.pages().get(index).cloned())
-                    .collect();
-                if !indices.is_empty() {
-                    if let Err(err) = self.document.remove_many(&indices) {
-                        self.status = fl!("status-error", message = err.to_string());
-                    }
-                    self.selected_pages.clear();
-                    let page_count = self.document.pages().len();
-                    self.selected_page = self
-                        .selected_page
-                        .filter(|_| page_count > 0)
-                        .map(|index| index.min(page_count - 1));
-                    self.refresh_thumbnails();
-                    self.refresh_preview();
-                }
-            }
-
-            Message::PasteSelection => {
-                if !self.clipboard.is_empty() {
-                    let dest = self
-                        .selected_pages
-                        .iter()
-                        .copied()
-                        .max()
-                        .map_or(self.document.pages().len(), |index| index + 1);
-                    match self.document.paste_pages(&self.clipboard, dest) {
-                        Ok(()) => {
-                            self.selected_pages = (dest..dest + self.clipboard.len()).collect();
-                        }
-                        Err(err) => {
-                            self.status = fl!("status-error", message = err.to_string());
-                        }
-                    }
-                    self.refresh_thumbnails();
-                    self.refresh_preview();
-                }
-            }
-
             Message::ToggleTextLayerPanel => {
                 self.show_text_layer_panel = !self.show_text_layer_panel;
             }
@@ -2426,8 +2393,7 @@ impl cosmic::Application for AppModel {
                     return Task::none();
                 };
                 let language = self
-                    .selected_ocr_language
-                    .and_then(|index| self.ocr_languages.get(index).cloned())
+                    .selected_ocr_language_string()
                     .unwrap_or_else(|| DEFAULT_OCR_LANGUAGE.to_string());
                 self.busy = true;
                 self.status = fl!("status-ocr-running");
@@ -2528,8 +2494,10 @@ impl cosmic::Application for AppModel {
                 self.ocr_enabled = enabled;
             }
 
-            Message::SelectOcrLanguage(index) => {
-                self.selected_ocr_language = Some(index);
+            Message::ToggleOcrLanguage(index) => {
+                if !self.selected_ocr_languages.remove(&index) {
+                    self.selected_ocr_languages.insert(index);
+                }
             }
 
             Message::ExportDjvu => {
@@ -2537,7 +2505,7 @@ impl cosmic::Application for AppModel {
                 self.record_metadata_history();
                 self.busy = true;
                 self.status = fl!("status-exporting");
-                let file_name = self.default_file_name("djvu");
+                let file_name = self.document_file_name("djvu");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
@@ -2570,10 +2538,7 @@ impl cosmic::Application for AppModel {
                     .copied()
                     .unwrap_or(DEFAULT_DPI) as f32;
                 let ocr_language = (self.ocr_available && self.ocr_enabled)
-                    .then(|| {
-                        self.selected_ocr_language
-                            .and_then(|index| self.ocr_languages.get(index).cloned())
-                    })
+                    .then(|| self.selected_ocr_language_string())
                     .flatten();
                 let metadata = self.document_metadata();
                 let stored_text_layers: Vec<Option<Vec<TextWord>>> = self
@@ -2781,8 +2746,7 @@ impl cosmic::Application for AppModel {
                     .copied()
                     .unwrap_or(DEFAULT_DPI) as f32;
                 let language = self
-                    .selected_ocr_language
-                    .and_then(|index| self.ocr_languages.get(index).cloned())
+                    .selected_ocr_language_string()
                     .unwrap_or_else(|| DEFAULT_OCR_LANGUAGE.to_string());
 
                 return cosmic::task::future(async move {
@@ -2834,11 +2798,15 @@ impl AppModel {
     /// in `Config`, as a `DocumentMetadata` ready to hand to `write_pdf`/
     /// `djvu::set_metadata` — `doc_keywords` is comma-separated in storage
     /// (a plain text field in the export modal), split and trimmed here.
+    /// Subject falls back to Title when left empty (see
+    /// `doc-subject-placeholder`, "Subject (= Title if empty)") — most
+    /// scans don't need a distinct subject, and an empty one otherwise
+    /// looked like the field was simply ignored by the exported file.
     fn document_metadata(&self) -> export::DocumentMetadata {
         export::DocumentMetadata {
             title: self.config.doc_title.clone(),
             author: self.config.doc_author.clone(),
-            subject: self.config.doc_subject.clone(),
+            subject: effective_subject(&self.config.doc_subject, &self.config.doc_title),
             keywords: self
                 .config
                 .doc_keywords
@@ -2914,6 +2882,24 @@ impl AppModel {
             "{}.{extension}",
             expand_filename_template(&self.config.filename_template, chrono::Local::now())
         )
+    }
+
+    /// The default filename offered in the PDF/DjVu export's save dialog:
+    /// the Title field (`doc-title-placeholder`, "Title (also default
+    /// filename)"), sanitized for filesystem-unsafe characters — see
+    /// `sanitize_title_for_file_name`. Falls back to `default_file_name`'s
+    /// template-based name when the title is empty or sanitizes down to
+    /// nothing, so an untitled export still gets a sensible name.
+    fn document_file_name(&self, extension: &str) -> String {
+        sanitize_title_for_file_name(&self.config.doc_title)
+            .map(|stem| format!("{stem}.{extension}"))
+            .unwrap_or_else(|| self.default_file_name(extension))
+    }
+
+    /// The `tesseract`/`ocrmypdf` `-l`/`--language` value for the current
+    /// `selected_ocr_languages` selection. See `join_ocr_languages`.
+    fn selected_ocr_language_string(&self) -> Option<String> {
+        join_ocr_languages(&self.ocr_languages, &self.selected_ocr_languages)
     }
 
     fn can_scan(&self) -> bool {
@@ -3072,8 +3058,12 @@ impl AppModel {
                 .into(),
 
             ExportDialogKind::Document => {
-                let mut fields = widget::column::with_capacity(9)
-                    .push(filename_field("pdf"))
+                // No `filename_field` here, unlike the other dialogs: the
+                // Title field below doubles as the filename source (see
+                // `document_file_name`) instead of the free-standing
+                // template field, since a PDF/DjVu's title is almost
+                // always what the file should be named too.
+                let mut fields = widget::column::with_capacity(8)
                     .push(text_input_with_suggestions(
                         fl!("doc-title-placeholder"),
                         &self.config.doc_title,
@@ -3365,6 +3355,46 @@ fn expand_filename_template(template: &str, now: chrono::DateTime<chrono::Local>
     now.format(template).to_string()
 }
 
+/// The PDF/DjVu Subject metadata value to actually export: `subject` if
+/// set, otherwise `title` (see `doc-subject-placeholder`, "Subject (=
+/// Title if empty)").
+fn effective_subject(subject: &str, title: &str) -> String {
+    if subject.is_empty() {
+        title.to_string()
+    } else {
+        subject.to_string()
+    }
+}
+
+/// Sanitizes a document title into a filesystem-safe filename stem for
+/// `AppModel::document_file_name` — strips `/ \ : * ? " < > |` and control
+/// characters (the union of what POSIX and Windows/exFAT both reject,
+/// since an exported file may end up copied across filesystems),
+/// collapsing each run of stripped/whitespace characters to a single
+/// space, then trims leading/trailing whitespace and dots (a bare
+/// trailing dot is itself invalid on some filesystems). Returns `None`
+/// when nothing usable is left, so the caller can fall back to a
+/// template-based name instead of an empty one.
+fn sanitize_title_for_file_name(title: &str) -> Option<String> {
+    let mut result = String::with_capacity(title.len());
+    let mut last_was_space = false;
+    for c in title.chars() {
+        let is_unsafe =
+            matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control();
+        if is_unsafe || c.is_whitespace() {
+            if !last_was_space {
+                result.push(' ');
+            }
+            last_was_space = true;
+        } else {
+            result.push(c);
+            last_was_space = false;
+        }
+    }
+    let trimmed = result.trim().trim_matches('.').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 #[cfg(test)]
 mod load_all_pages_probe {
     use super::{Document, load_all_pages};
@@ -3631,6 +3661,62 @@ mod filename_template_probe {
 }
 
 #[cfg(test)]
+mod effective_subject_probe {
+    use super::effective_subject;
+
+    #[test]
+    fn empty_subject_falls_back_to_title() {
+        assert_eq!(effective_subject("", "My Title"), "My Title");
+    }
+
+    #[test]
+    fn non_empty_subject_is_used_as_is() {
+        assert_eq!(effective_subject("My Subject", "My Title"), "My Subject");
+    }
+
+    #[test]
+    fn both_empty_yields_empty() {
+        assert_eq!(effective_subject("", ""), "");
+    }
+}
+
+#[cfg(test)]
+mod sanitize_title_for_file_name_probe {
+    use super::sanitize_title_for_file_name;
+
+    #[test]
+    fn plain_title_passes_through_unchanged() {
+        assert_eq!(
+            sanitize_title_for_file_name("2026 Tax Return"),
+            Some("2026 Tax Return".to_string())
+        );
+    }
+
+    #[test]
+    fn unsafe_characters_collapse_to_a_single_space() {
+        assert_eq!(
+            sanitize_title_for_file_name("Invoice: \"Q1/Q2\" <final>?"),
+            Some("Invoice Q1 Q2 final".to_string())
+        );
+    }
+
+    #[test]
+    fn leading_trailing_whitespace_and_dots_are_trimmed() {
+        assert_eq!(
+            sanitize_title_for_file_name("  .Report.  "),
+            Some("Report".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_or_all_unsafe_title_returns_none() {
+        assert_eq!(sanitize_title_for_file_name(""), None);
+        assert_eq!(sanitize_title_for_file_name("   "), None);
+        assert_eq!(sanitize_title_for_file_name("///:::"), None);
+    }
+}
+
+#[cfg(test)]
 mod ocr_language_selection_probe {
     use super::default_ocr_language_index;
 
@@ -3649,6 +3735,46 @@ mod ocr_language_selection_probe {
     #[test]
     fn selects_nothing_when_no_languages_are_installed() {
         assert_eq!(default_ocr_language_index(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod join_ocr_languages_probe {
+    use super::join_ocr_languages;
+    use std::collections::HashSet;
+
+    #[test]
+    fn no_selection_is_none() {
+        let languages = vec!["eng".to_string(), "deu".to_string()];
+        assert_eq!(join_ocr_languages(&languages, &HashSet::new()), None);
+    }
+
+    #[test]
+    fn single_selection_is_just_that_code() {
+        let languages = vec!["eng".to_string(), "deu".to_string()];
+        assert_eq!(
+            join_ocr_languages(&languages, &HashSet::from([0])),
+            Some("eng".to_string())
+        );
+    }
+
+    #[test]
+    fn multiple_selections_join_in_list_order_regardless_of_selection_order() {
+        let languages = vec!["eng".to_string(), "deu".to_string(), "spa".to_string()];
+        assert_eq!(
+            join_ocr_languages(&languages, &HashSet::from([2, 0])),
+            Some("eng+spa".to_string())
+        );
+    }
+
+    #[test]
+    fn out_of_range_indices_are_silently_dropped() {
+        let languages = vec!["eng".to_string()];
+        assert_eq!(
+            join_ocr_languages(&languages, &HashSet::from([0, 99])),
+            Some("eng".to_string())
+        );
+        assert_eq!(join_ocr_languages(&languages, &HashSet::from([99])), None);
     }
 }
 
@@ -4025,7 +4151,6 @@ fn icon_button(
 fn selection_row(
     space_s: u16,
     selected_count: usize,
-    clipboard_count: usize,
     blank_threshold: f32,
     dark_threshold: f32,
 ) -> Element<'static, Message> {
@@ -4066,61 +4191,47 @@ fn selection_row(
     // Blank/dark thresholds, 0.0..=1.0 — same scale and defaults as
     // scantpaper's own "Blank threshold"/"Dark threshold" preferences
     // (see `Document::page_statistics`'s doc comment for why this is
-    // normalized rather than a literal 0-255 port).
-    let thresholds_row: Element<'static, Message> = widget::flex_row(vec![
-        widget::text::body(fl!("blank-threshold")).into(),
-        widget::spin_button(
-            format!("{blank_threshold:.3}"),
-            "blank threshold",
-            blank_threshold,
-            0.005,
-            0.0,
-            1.0,
-            Message::SetBlankThreshold,
+    // normalized rather than a literal 0-255 port). Each on its own row
+    // — a `flex_row` sharing one line for both wrapped its label onto a
+    // line by itself at the sidebar's actual width, reading as more
+    // broken than a deliberate two-row layout.
+    let thresholds_row: Element<'static, Message> = widget::column::with_capacity(2)
+        .push(
+            widget::row::with_capacity(2)
+                .push(widget::text::body(fl!("blank-threshold")))
+                .push(widget::spin_button(
+                    format!("{blank_threshold:.3}"),
+                    "blank threshold",
+                    blank_threshold,
+                    0.005,
+                    0.0,
+                    1.0,
+                    Message::SetBlankThreshold,
+                ))
+                .spacing(space_s)
+                .align_y(Alignment::Center),
         )
-        .into(),
-        widget::text::body(fl!("dark-threshold")).into(),
-        widget::spin_button(
-            format!("{dark_threshold:.3}"),
-            "dark threshold",
-            dark_threshold,
-            0.01,
-            0.0,
-            1.0,
-            Message::SetDarkThreshold,
+        .push(
+            widget::row::with_capacity(2)
+                .push(widget::text::body(fl!("dark-threshold")))
+                .push(widget::spin_button(
+                    format!("{dark_threshold:.3}"),
+                    "dark threshold",
+                    dark_threshold,
+                    0.01,
+                    0.0,
+                    1.0,
+                    Message::SetDarkThreshold,
+                ))
+                .spacing(space_s)
+                .align_y(Alignment::Center),
         )
-        .into(),
-    ])
-    .row_spacing(space_s)
-    .column_spacing(space_s)
-    .width(Length::Fill)
-    .into();
+        .spacing(space_s)
+        .into();
 
-    // In-app clipboard (not the OS clipboard) — see `AppModel::clipboard`.
-    // Cut/Copy act on the bulk selection above; Paste works standalone
-    // (inserts after the highest-indexed selected page, or at the end
-    // when nothing's selected — matches scantpaper's own
-    // `paste_selection`).
-    let clipboard_row: Element<'static, Message> = widget::flex_row(vec![
-        widget::button::standard(fl!("cut-selection"))
-            .on_press_maybe((selected_count > 0).then_some(Message::CutSelection))
-            .into(),
-        widget::button::standard(fl!("copy-selection"))
-            .on_press_maybe((selected_count > 0).then_some(Message::CopySelection))
-            .into(),
-        widget::button::standard(fl!("paste-selection"))
-            .on_press_maybe((clipboard_count > 0).then_some(Message::PasteSelection))
-            .into(),
-    ])
-    .row_spacing(space_s)
-    .column_spacing(space_s)
-    .width(Length::Fill)
-    .into();
-
-    widget::column::with_capacity(4)
+    widget::column::with_capacity(3)
         .push(helpers_row)
         .push(thresholds_row)
-        .push(clipboard_row)
         .push(
             widget::button::destructive(fl!("delete-selected", count = selected_count))
                 .width(Length::Fill)
@@ -4180,11 +4291,54 @@ fn page_ops_row(
 }
 
 /// A standalone toggle button for one of the right sidebar's collapsible
-/// per-page tool sections (crop/adjustments/unpaper) — the button is always
-/// shown, its option panel only when expanded (see `Message::
-/// ToggleCropPanel`/`ToggleAdjustmentsPanel`/`ToggleUnpaperPanel`).
-fn section_toggle(label: String, message: Message) -> Element<'static, Message> {
-    widget::button::standard(label).on_press(message).into()
+/// per-page tool sections (crop/adjustments/split/unpaper/text-layer) — the
+/// button is always shown, its option panel only when expanded (see
+/// `Message::ToggleCropPanel`/`ToggleAdjustmentsPanel`/`ToggleUnpaperPanel`).
+/// Carries an open/closed glyph (▸/▾) so a collapsed section reads as
+/// collapsed rather than looking like a plain action button with no
+/// indication anything is hidden underneath.
+fn section_toggle(label: String, is_open: bool, message: Message) -> Element<'static, Message> {
+    let glyph = if is_open { "▾" } else { "▸" };
+    widget::button::standard(format!("{label} {glyph}"))
+        .on_press(message)
+        .into()
+}
+
+/// Right-aligns a panel's "execute" action (Split/Apply/Run OCR) — the
+/// control that actually does something to the page, as opposed to the
+/// live-updating fields above it — so it reads as a distinct, deliberate
+/// step at the end of the panel rather than just another left-aligned
+/// row blending into the option list.
+fn panel_action_row<'a>(action: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::container(action.into())
+        .width(Length::Fill)
+        .align_x(Horizontal::Right)
+        .into()
+}
+
+/// Wraps an expanded right-sidebar panel's content in a visible border —
+/// the open/closed glyph on its `section_toggle` says a section is open,
+/// but gave no visual grouping to *which* controls belong to it once
+/// several sections were open at once (confirmed via an interactive
+/// screenshot: crop/adjustments/split all open at once read as one
+/// undifferentiated list). No background fill, just a 1px border in the
+/// theme's divider color, so it groups the panel without fighting the
+/// sidebar's own background.
+fn panel_frame<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::container(content.into())
+        .padding(cosmic::theme::spacing().space_s)
+        .class(cosmic::theme::Container::custom(|theme| {
+            let cosmic = theme.cosmic();
+            widget::container::Style {
+                border: Border {
+                    color: cosmic.bg_component_divider().into(),
+                    width: 1.0,
+                    radius: cosmic.corner_radii.radius_s.into(),
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
 }
 
 /// "Refresh" isn't destructive (red) or a primary action (blue) — it's a
@@ -4482,6 +4636,42 @@ fn crop_controls_row(
         .into()
 }
 
+/// One toggle button per installed OCR language — libcosmic has no
+/// multi-select dropdown widget, and tesseract/ocrmypdf both accept
+/// `+`-joined multi-language codes (confirmed directly against both), so
+/// multiple languages are just multiple buttons in the `Suggested` state
+/// at once, the same visual pattern already used for the split panel's
+/// Vertical/Horizontal direction buttons. Falls back to the
+/// `no-ocr-languages` placeholder text when nothing is installed.
+fn ocr_language_toggle_row(
+    space_s: u16,
+    languages: &[String],
+    selected: &HashSet<usize>,
+) -> Element<'static, Message> {
+    if languages.is_empty() {
+        return widget::text::body(fl!("no-ocr-languages")).into();
+    }
+    let buttons: Vec<Element<'static, Message>> = languages
+        .iter()
+        .enumerate()
+        .map(|(index, language)| {
+            widget::button::standard(language.clone())
+                .class(if selected.contains(&index) {
+                    cosmic::theme::Button::Suggested
+                } else {
+                    cosmic::theme::Button::Standard
+                })
+                .on_press(Message::ToggleOcrLanguage(index))
+                .into()
+        })
+        .collect();
+    widget::flex_row(buttons)
+        .row_spacing(space_s)
+        .column_spacing(space_s)
+        .width(Length::Fill)
+        .into()
+}
+
 /// Direction toggle + position `spin_button` for the split panel, mirroring
 /// `crop_controls_row`'s numeric-field-first approach (see `gaps.md` #8) —
 /// no draggable divider yet, just the live `page_overlay` line plus this.
@@ -4532,7 +4722,9 @@ fn split_controls_row(
     widget::column::with_capacity(3)
         .push(direction_row)
         .push(position_row)
-        .push(widget::button::standard(fl!("split-apply")).on_press(Message::SplitPage))
+        .push(panel_action_row(
+            widget::button::suggested(fl!("split-apply")).on_press(Message::SplitPage),
+        ))
         .spacing(space_s)
         .into()
 }
@@ -4766,17 +4958,17 @@ fn text_layer_panel(
 ) -> Element<'static, Message> {
     let mut column = widget::column::with_capacity(2).spacing(space_s);
 
-    column = column.push(
+    column = column.push(panel_action_row(
         widget::row::with_capacity(2)
-            .push(
-                widget::button::standard(fl!("run-page-ocr"))
-                    .on_press_maybe((!busy).then_some(Message::RunPageOcr)),
-            )
             .push_maybe(text_layer.is_some().then(|| {
                 widget::button::standard(fl!("clear-text-layer")).on_press(Message::ClearTextLayer)
             }))
+            .push(
+                widget::button::suggested(fl!("run-page-ocr"))
+                    .on_press_maybe((!busy).then_some(Message::RunPageOcr)),
+            )
             .spacing(space_s),
-    );
+    ));
 
     if busy {
         column = column.push(widget::text::body(fl!("status-ocr-running")));
@@ -4819,7 +5011,7 @@ fn unpaper_panel(
     busy: bool,
     options: UnpaperOptions,
 ) -> Element<'static, Message> {
-    let toggle = widget::button::standard(fl!("clean-up")).on_press(Message::ToggleUnpaperPanel);
+    let toggle = section_toggle(fl!("clean-up"), expanded, Message::ToggleUnpaperPanel);
 
     let mut column = widget::column::with_capacity(2)
         .push(toggle)
@@ -5017,20 +5209,21 @@ fn unpaper_panel(
             )
             .spacing(space_s);
 
-        let apply_row = widget::row::with_capacity(1)
-            .push(
-                widget::button::suggested(fl!("apply"))
-                    .on_press_maybe((!busy).then_some(Message::RunUnpaper)),
-            )
-            .spacing(space_s);
+        let apply_row = panel_action_row(
+            widget::button::suggested(fl!("apply"))
+                .on_press_maybe((!busy).then_some(Message::RunUnpaper)),
+        );
 
-        column = column
+        let panel_content = widget::column::with_capacity(6)
             .push(filters_row)
             .push(deskew_direction_row)
             .push(border_row)
             .push(margin_row)
             .push(threshold_row)
-            .push(apply_row);
+            .push(apply_row)
+            .spacing(space_s);
+
+        column = column.push(panel_frame(panel_content));
     }
 
     column.into()
