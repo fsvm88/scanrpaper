@@ -2540,6 +2540,12 @@ impl cosmic::Application for AppModel {
                     })
                     .flatten();
                 let metadata = self.document_metadata();
+                let stored_text_layers: Vec<Option<Vec<TextWord>>> = self
+                    .document
+                    .pages()
+                    .iter()
+                    .map(|page| page.text_layer.clone())
+                    .collect();
 
                 let (tx, rx) = futures::channel::mpsc::unbounded();
                 let handle = tokio::task::spawn_blocking(move || {
@@ -2549,6 +2555,7 @@ impl cosmic::Application for AppModel {
                         &path,
                         &metadata,
                         ocr_language.as_deref(),
+                        &stored_text_layers,
                         &mut |phase, fraction| {
                             let _ = tx.unbounded_send(Message::ExportProgress(phase, fraction));
                         },
@@ -3267,6 +3274,7 @@ fn export_djvu_with_optional_ocr(
     path: &Path,
     metadata: &export::DocumentMetadata,
     ocr_language: Option<&str>,
+    stored_text_layers: &[Option<Vec<TextWord>>],
     on_progress: &mut dyn FnMut(ExportPhase, f32),
 ) -> Result<PathBuf, AppError> {
     let temp = temp_sibling_path(path, "djvu");
@@ -3281,9 +3289,16 @@ fn export_djvu_with_optional_ocr(
     // than a third UI phase, since OCR dominates that fraction's wall
     // clock and the embed tail is fast.
     if let Some(language) = ocr_language
-        && let Err(err) = djvu::add_text_layer(&temp, pages, dpi, language, &mut |fraction| {
-            on_progress(ExportPhase::RunningOcr, fraction);
-        })
+        && let Err(err) = djvu::add_text_layer(
+            &temp,
+            pages,
+            dpi,
+            language,
+            stored_text_layers,
+            &mut |fraction| {
+                on_progress(ExportPhase::RunningOcr, fraction);
+            },
+        )
     {
         let _ = std::fs::remove_file(&temp);
         return Err(AppError::Djvu(Arc::new(err)));
@@ -3836,6 +3851,7 @@ mod export_djvu {
             &target,
             &export::DocumentMetadata::default(),
             Some("eng"),
+            &[],
             &mut |_, _| {},
         );
         assert!(result.is_ok(), "{result:?}");
@@ -3857,6 +3873,7 @@ mod export_djvu {
             &target2,
             &export::DocumentMetadata::default(),
             Some("not-a-real-lang"),
+            &[],
             &mut |_, _| {},
         );
         assert!(result.is_err());

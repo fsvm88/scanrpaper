@@ -179,17 +179,23 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   Page::text_layer`, `ocr::word_boxes` (direct `tesseract ... tsv`, the
   only invocation that reports per-word confidence), a "Text layer…"
   panel with an editable per-word list — see `engineering-log.md` #43.
-  Narrows `gaps.md` #10. Two pieces deliberately still open: wiring
-  corrections into the PDF/DjVu export pipeline (the biggest remaining
-  piece — without it, a correction has no visible effect on exported
-  output) and the interactive canvas box overlay. Not
+  Narrows `gaps.md` #10.
+- ✅ DjVu export wiring for the text-layer editor: `djvu::add_text_layer`
+  now uses a page's stored/corrected `text_layer`, when present, instead
+  of a fresh OCR result — proven end to end (a real export embeds a
+  correction real OCR could never produce, and `djvutxt` extracts it) —
+  see `engineering-log.md` #44. Narrows `gaps.md` #10 further. PDF export
+  wiring researched and confirmed to need real new work (`ocrmypdf` has
+  no supported way to accept external OCR text as input — writing
+  scanrpaper's own invisible-text PDF layer via `printpdf` is the likely
+  path), not just plumbing like the DjVu side turned out to be. Not
   screenshot/click-verified.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Wire the OCR text-layer editor's corrections into the PDF/DjVu export
-  pipeline (`gaps.md` #10's biggest remaining piece — `ocr::
-  add_text_layer`/`djvu.rs` still always re-OCR fresh via `ocrmypdf`,
-  ignoring any stored/edited `text_layer`).
+- PDF export wiring for the text-layer editor (`gaps.md` #10's last
+  remaining piece of real scope) — needs scanrpaper to write its own
+  invisible-text PDF layer via `printpdf` (text-rendering-mode-3), since
+  `ocrmypdf` has no way to accept externally-supplied/corrected OCR text.
 - Interactive canvas box overlay (drag/resize word boxes, confidence/
   reading-order sort) for the text-layer editor — deferred until there's
   a verified way to click-test it (`engineering-log.md` #40).

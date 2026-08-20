@@ -336,25 +336,37 @@ fn merge_pages(page_files: &[PathBuf], path: &Path) -> Result<(), DjvuError> {
 /// page's text zones via `djvused` (weighted 0.7..1.0) — skipping the
 /// fast internal image-only-PDF write in between, which isn't worth its
 /// own visible phase. Pass `&mut |_| {}` to ignore.
+/// `stored_text_layers`, if given a `Some(words)` at a page's index, uses
+/// those words to build that page's DjVu text zones instead of the fresh
+/// OCR result for it — the export half of `gaps.md` #10's text-layer
+/// editor, so a correction made there actually shows up in the exported
+/// DjVu. OCR still runs across every page regardless (skipping it
+/// per-page would mean juggling `ocrmypdf --pages` ranges for no real
+/// benefit here — the fresh result for a page with a stored layer is
+/// simply computed and then discarded, a known inefficiency, not a
+/// correctness issue). An empty slice (or one shorter than `pages`, as
+/// existing callers with no text-layer editor use pass) behaves exactly
+/// as before: every page uses its fresh OCR result.
 pub fn add_text_layer(
     djvu_path: &Path,
     pages: &[DynamicImage],
     dpi: f32,
     language: &str,
+    stored_text_layers: &[Option<Vec<crate::document::TextWord>>],
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), DjvuError> {
-    let (image_pdf, ocr_pdf) = temp_pair("djvu-ocr", "pdf", "ocr.pdf");
+    let temp_pdfs = temp_pair("djvu-ocr", "pdf", "ocr.pdf");
     let result = add_text_layer_inner(
         djvu_path,
         pages,
         dpi,
         language,
-        &image_pdf,
-        &ocr_pdf,
+        stored_text_layers,
+        &temp_pdfs,
         on_progress,
     );
-    let _ = std::fs::remove_file(&image_pdf);
-    let _ = std::fs::remove_file(&ocr_pdf);
+    let _ = std::fs::remove_file(&temp_pdfs.0);
+    let _ = std::fs::remove_file(&temp_pdfs.1);
     result
 }
 
@@ -365,8 +377,8 @@ fn add_text_layer_inner(
     pages: &[DynamicImage],
     dpi: f32,
     language: &str,
-    image_pdf: &Path,
-    ocr_pdf: &Path,
+    stored_text_layers: &[Option<Vec<crate::document::TextWord>>],
+    (image_pdf, ocr_pdf): &(PathBuf, PathBuf),
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), DjvuError> {
     crate::export::write_pdf(
@@ -401,7 +413,15 @@ fn add_text_layer_inner(
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let embed_total = text_pages.len();
     for (index, text_page) in text_pages.iter().enumerate() {
-        let sexp = text_page.to_djvu_sexp(dpi);
+        let stored = stored_text_layers
+            .get(index)
+            .and_then(|words| words.as_ref());
+        let sexp = match stored {
+            Some(words) if index < pages.len() => {
+                stored_words_to_djvu_sexp(words, pages[index].width(), pages[index].height())
+            }
+            _ => text_page.to_djvu_sexp(dpi),
+        };
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let txt_path = std::env::temp_dir().join(format!(
             "scanrpaper-djvu-txt-{}-{unique}-{index}.djvused",
@@ -508,6 +528,38 @@ impl TextPage {
         sexp.push_str(")\n");
         sexp
     }
+}
+
+/// Builds a DjVu hidden-text sexp directly from a stored, possibly
+/// user-corrected `document::TextWord` list — see `add_text_layer`'s doc
+/// comment. Already in page-pixel coordinates (`ocr::word_boxes` derives
+/// them from the same page image DjVu compresses, unlike `TextPage`'s
+/// PDF-point coordinates, which need `dpi`-scaling) — only the
+/// top-left-to-bottom-left origin flip is needed. No para/line grouping:
+/// `TextWord` is a flat per-word list with no block/line structure
+/// (unlike `TextPage`, built from `pdftotext -bbox-layout`'s hierarchy),
+/// so every word becomes its own single-word `line` zone directly under
+/// `page` — DjVu's text search/selection behaves the same either way,
+/// only the zone tree's shape differs.
+fn stored_words_to_djvu_sexp(
+    words: &[crate::document::TextWord],
+    width_px: u32,
+    height_px: u32,
+) -> String {
+    let height_px = height_px as i32;
+    let mut sexp = format!("(page 0 0 {width_px} {height_px}\n");
+    for word in words {
+        let x1 = word.x as i32;
+        let x2 = (word.x + word.width) as i32;
+        let y1 = height_px - (word.y + word.height) as i32;
+        let y2 = height_px - word.y as i32;
+        let escaped = word.text.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(sexp, " (line {x1} {y1} {x2} {y2}");
+        let _ = writeln!(sexp, "  (word {x1} {y1} {x2} {y2} \"{escaped}\")");
+        sexp.push_str(" )\n");
+    }
+    sexp.push_str(")\n");
+    sexp
 }
 
 /// Parses `pdftotext -bbox-layout`'s fixed, self-produced output format
@@ -916,7 +968,7 @@ mod djvu_pipeline_probe {
         );
 
         let mut text_layer_progress = Vec::new();
-        add_text_layer(&djvu_path, &[image], 200.0, "eng", &mut |fraction| {
+        add_text_layer(&djvu_path, &[image], 200.0, "eng", &[], &mut |fraction| {
             text_layer_progress.push(fraction);
         })
         .expect("add_text_layer");
@@ -934,6 +986,64 @@ mod djvu_pipeline_probe {
         assert!(
             text.to_uppercase().contains("HELLO"),
             "expected extractable OCR text containing HELLO, got {text:?}"
+        );
+
+        let _ = std::fs::remove_file(&djvu_path);
+    }
+
+    /// The actual point of `gaps.md` #10's export wiring: a page with a
+    /// stored (here, deliberately "corrected") `text_layer` must embed
+    /// *that* text, not whatever fresh OCR would have produced — proven
+    /// by using a word the real OCR pass could never produce
+    /// ("XCORRECTEDX") and confirming it's what `djvutxt` extracts.
+    #[test]
+    fn a_stored_text_layer_overrides_the_fresh_ocr_result() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture).expect("open fixture");
+
+        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let djvu_path = temp_dir.join(format!("scanrpaper-djvu-override-test-{pid}.djvu"));
+
+        write_djvu(
+            std::slice::from_ref(&image),
+            200.0,
+            &djvu_path,
+            &crate::export::DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_djvu");
+
+        let corrected = vec![crate::document::TextWord {
+            text: "XCORRECTEDX".to_string(),
+            x: 10,
+            y: 10,
+            width: 100,
+            height: 30,
+            confidence: 99.0,
+        }];
+        add_text_layer(
+            &djvu_path,
+            &[image],
+            200.0,
+            "eng",
+            &[Some(corrected)],
+            &mut |_| {},
+        )
+        .expect("add_text_layer");
+
+        let output = Command::new("djvutxt")
+            .arg(&djvu_path)
+            .output()
+            .expect("run djvutxt");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("XCORRECTEDX"),
+            "expected the stored correction, got {text:?}"
+        );
+        assert!(
+            !text.to_uppercase().contains("HELLO"),
+            "the fresh OCR result must not have been used instead: {text:?}"
         );
 
         let _ = std::fs::remove_file(&djvu_path);
