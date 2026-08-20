@@ -142,6 +142,22 @@ fn threshold_image(image: &DynamicImage, cutoff: u8) -> DynamicImage {
     DynamicImage::ImageLuma8(out)
 }
 
+/// One OCR'd word, in page-pixel coordinates (same space as `CropRect`) —
+/// the persisted, user-correctable unit `gaps.md` #10's text-layer editor
+/// works on. `confidence` is tesseract's own native 0-100 scale (its TSV
+/// output's `conf` column), kept as-is rather than normalized, since it's
+/// only ever displayed/thresholded, never combined with unrelated 0-1
+/// statistics the way `PageStatistics`'s numbers are.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TextWord {
+    pub text: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub confidence: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
     pub file_name: String,
@@ -150,6 +166,12 @@ pub struct Page {
     pub crop: Option<CropRect>,
     #[serde(default)]
     pub adjustments: Adjustments,
+    /// OCR word boxes for this page, if it's been run through the text-layer
+    /// editor — `None` until the user explicitly requests it (OCR is a real
+    /// subprocess cost, not run implicitly). Corrections made in the editor
+    /// live here, in page-pixel coordinates matching `crop`'s space.
+    #[serde(default)]
+    pub text_layer: Option<Vec<TextWord>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -331,6 +353,7 @@ impl Document {
             rotation: Rotation::None,
             crop: None,
             adjustments: Adjustments::default(),
+            text_layer: None,
         });
         self.persist_manifest()
     }
@@ -369,6 +392,40 @@ impl Document {
         self.persist_manifest()
     }
 
+    /// Sets (or clears, with `None`) a page's stored OCR text layer —
+    /// `Message::RunPageOcr`'s result, or wholesale cleared if the user
+    /// re-runs OCR and discards the previous words.
+    pub fn set_text_layer(
+        &mut self,
+        index: usize,
+        text_layer: Option<Vec<TextWord>>,
+    ) -> io::Result<()> {
+        if let Some(page) = self.pages.get_mut(index) {
+            page.text_layer = text_layer;
+        }
+        self.persist_manifest()
+    }
+
+    /// Corrects one word's text in place, keeping its box/confidence —
+    /// the actual "fix a misrecognized word" action `gaps.md` #10 calls
+    /// out as the point of the text-layer editor.
+    pub fn set_text_word(
+        &mut self,
+        index: usize,
+        word_index: usize,
+        text: String,
+    ) -> io::Result<()> {
+        if let Some(word) = self
+            .pages
+            .get_mut(index)
+            .and_then(|page| page.text_layer.as_mut())
+            .and_then(|words| words.get_mut(word_index))
+        {
+            word.text = text;
+        }
+        self.persist_manifest()
+    }
+
     /// Saves `cleaned` (unpaper's output) as a new file and repoints the
     /// page at it, resetting crop/adjustments since the cleaned image is
     /// the new baseline. The original scanned file is deliberately **not**
@@ -391,6 +448,7 @@ impl Document {
         page.rotation = Rotation::None;
         page.crop = None;
         page.adjustments = Adjustments::default();
+        page.text_layer = None;
         self.persist_manifest()
     }
 
@@ -458,11 +516,16 @@ impl Document {
             .save(self.session_dir.join(&second_name))
             .map_err(io::Error::other)?;
 
+        // Neither half inherits a stored text_layer: its word-box
+        // coordinates are relative to the pre-split page, and re-cropping
+        // them per half (rather than simply dropping them) isn't
+        // implemented yet — the user re-runs OCR on either half instead.
         self.pages[index] = Page {
             file_name: first_name,
             rotation: Rotation::None,
             crop: None,
             adjustments: Adjustments::default(),
+            text_layer: None,
         };
         self.pages.insert(
             index + 1,
@@ -471,6 +534,7 @@ impl Document {
                 rotation: Rotation::None,
                 crop: None,
                 adjustments: Adjustments::default(),
+                text_layer: None,
             },
         );
         self.persist_manifest()
@@ -591,6 +655,134 @@ pub fn find_resumable_sessions(base_dir: &Path, exclude: &Path) -> Vec<PathBuf> 
 /// only stops referencing a session's directory, never deletes it.
 pub fn delete_session(session_dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(session_dir)
+}
+
+#[cfg(test)]
+mod text_layer_probe {
+    use super::{Document, TextWord};
+    use image::{DynamicImage, Rgb, RgbImage};
+    use std::path::PathBuf;
+
+    fn temp_base_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-text-layer-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    fn word(text: &str) -> TextWord {
+        TextWord {
+            text: text.to_string(),
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+            confidence: 90.0,
+        }
+    }
+
+    #[test]
+    fn set_text_layer_persists_across_a_reload() {
+        let base_dir = temp_base_dir("persist");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                4,
+                4,
+                Rgb([0, 0, 0]),
+            )))
+            .expect("add page");
+
+        document
+            .set_text_layer(0, Some(vec![word("hello"), word("world")]))
+            .expect("set_text_layer");
+
+        let reloaded = Document::load(document.session_dir().to_path_buf()).expect("reload");
+        assert_eq!(
+            reloaded.pages()[0].text_layer,
+            Some(vec![word("hello"), word("world")])
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn set_text_word_corrects_one_words_text_without_touching_its_box() {
+        let base_dir = temp_base_dir("correct");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                4,
+                4,
+                Rgb([0, 0, 0]),
+            )))
+            .expect("add page");
+        document
+            .set_text_layer(0, Some(vec![word("helo"), word("world")]))
+            .expect("set_text_layer");
+
+        document
+            .set_text_word(0, 0, "hello".to_string())
+            .expect("set_text_word");
+
+        let words = document.pages()[0].text_layer.as_ref().expect("text_layer");
+        assert_eq!(words[0].text, "hello");
+        assert_eq!(words[0].x, 1, "box must be unaffected by a text correction");
+        assert_eq!(words[1].text, "world", "the other word must be unaffected");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn set_text_word_out_of_range_is_a_silent_no_op_not_a_panic() {
+        let base_dir = temp_base_dir("out-of-range");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                4,
+                4,
+                Rgb([0, 0, 0]),
+            )))
+            .expect("add page");
+        document
+            .set_text_layer(0, Some(vec![word("hello")]))
+            .expect("set_text_layer");
+
+        document
+            .set_text_word(0, 99, "oops".to_string())
+            .expect("out-of-range word_index");
+        document
+            .set_text_word(99, 0, "oops".to_string())
+            .expect("out-of-range page index");
+
+        assert_eq!(
+            document.pages()[0].text_layer.as_ref().unwrap()[0].text,
+            "hello"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn new_pages_start_with_no_text_layer() {
+        let base_dir = temp_base_dir("fresh");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                4,
+                4,
+                Rgb([0, 0, 0]),
+            )))
+            .expect("add page");
+
+        assert!(document.pages()[0].text_layer.is_none());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
 }
 
 #[cfg(test)]
@@ -1104,6 +1296,7 @@ mod resumable_sessions_probe {
                 rotation: Rotation::None,
                 crop: None,
                 adjustments: super::Adjustments::default(),
+                text_layer: None,
             })
             .collect();
         let manifest = Manifest { pages };

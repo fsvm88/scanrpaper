@@ -175,11 +175,24 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   Paste buttons in the selection row — see `engineering-log.md` #42.
   Closes `gaps.md` #9 except the two OCR-state selectors (no scanrpaper
   equivalent to select from). Not screenshot/click-verified.
+- ✅ OCR text-layer editor (persisted layer + correction UI): `document::
+  Page::text_layer`, `ocr::word_boxes` (direct `tesseract ... tsv`, the
+  only invocation that reports per-word confidence), a "Text layer…"
+  panel with an editable per-word list — see `engineering-log.md` #43.
+  Narrows `gaps.md` #10. Two pieces deliberately still open: wiring
+  corrections into the PDF/DjVu export pipeline (the biggest remaining
+  piece — without it, a correction has no visible effect on exported
+  output) and the interactive canvas box overlay. Not
+  screenshot/click-verified.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- The OCR text-layer/annotation editor remains the highest-risk item (new
-  interactive-canvas infrastructure *and* a document-model change
-  together, per `gaps.md` #10) — scope in detail when reached.
+- Wire the OCR text-layer editor's corrections into the PDF/DjVu export
+  pipeline (`gaps.md` #10's biggest remaining piece — `ocr::
+  add_text_layer`/`djvu.rs` still always re-OCR fresh via `ocrmypdf`,
+  ignoring any stored/edited `text_layer`).
+- Interactive canvas box overlay (drag/resize word boxes, confidence/
+  reading-order sort) for the text-layer editor — deferred until there's
+  a verified way to click-test it (`engineering-log.md` #40).
 - Batch/ADF workflows (duplex, multi-pass sessions) — still blocked on not
   having ADF hardware to verify against; SANE option wiring can follow the
   existing `describe_options` pattern once there's a way to test it.

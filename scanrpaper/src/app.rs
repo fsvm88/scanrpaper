@@ -3,7 +3,7 @@
 use crate::config::{Config, CustomPaper, ScanProfile};
 use crate::djvu;
 use crate::document::{
-    Adjustments, CropRect, Document, Page, SplitDirection, find_resumable_sessions,
+    Adjustments, CropRect, Document, Page, SplitDirection, TextWord, find_resumable_sessions,
 };
 use crate::export::{self, ImageExportFormat};
 use crate::fl;
@@ -453,6 +453,10 @@ pub struct AppModel {
     ocr_languages: Vec<String>,
     selected_ocr_language: Option<usize>,
     ocr_enabled: bool,
+    /// Whether the per-page text-layer editor (`gaps.md` #10) is expanded
+    /// — same collapsed-by-default pattern as the other per-page tool
+    /// panels.
+    show_text_layer_panel: bool,
     /// Whether the djvulibre tools were found on `$PATH` at startup.
     djvu_available: bool,
     /// Whether `qpdf` was found on `$PATH` at startup.
@@ -546,6 +550,11 @@ pub enum Message {
     CopySelection,
     CutSelection,
     PasteSelection,
+    ToggleTextLayerPanel,
+    RunPageOcr,
+    PageOcrFinished(Result<Vec<TextWord>, AppError>),
+    SetTextWord(usize, String),
+    ClearTextLayer,
     SetUnpaperOptions(UnpaperOptions),
     RunUnpaper,
     UnpaperFinished(Result<DynamicImage, AppError>),
@@ -714,6 +723,7 @@ impl cosmic::Application for AppModel {
             ocr_languages: Vec::new(),
             selected_ocr_language: None,
             ocr_enabled: false,
+            show_text_layer_panel: false,
             djvu_available: djvu::is_available(),
             qpdf_available: export::qpdf_available(),
             pdf_encrypt_password: String::new(),
@@ -1385,6 +1395,20 @@ impl cosmic::Application for AppModel {
                         self.busy,
                         self.unpaper_options,
                     ));
+                }
+
+                if self.ocr_available {
+                    right_sidebar = right_sidebar.push(section_toggle(
+                        fl!("text-layer-section"),
+                        Message::ToggleTextLayerPanel,
+                    ));
+                    if self.show_text_layer_panel {
+                        right_sidebar = right_sidebar.push(text_layer_panel(
+                            space_s,
+                            self.busy,
+                            page.text_layer.clone(),
+                        ));
+                    }
                 }
             }
         }
@@ -2351,6 +2375,70 @@ impl cosmic::Application for AppModel {
                     }
                     self.refresh_thumbnails();
                     self.refresh_preview();
+                }
+            }
+
+            Message::ToggleTextLayerPanel => {
+                self.show_text_layer_panel = !self.show_text_layer_panel;
+            }
+
+            Message::RunPageOcr => {
+                let Some(index) = self.selected_page else {
+                    return Task::none();
+                };
+                let Ok(image) = self.document.load_page_image(index) else {
+                    return Task::none();
+                };
+                let language = self
+                    .selected_ocr_language
+                    .and_then(|index| self.ocr_languages.get(index).cloned())
+                    .unwrap_or_else(|| DEFAULT_OCR_LANGUAGE.to_string());
+                self.busy = true;
+                self.status = fl!("status-ocr-running");
+                return cosmic::task::future(async move {
+                    let result = match tokio::task::spawn_blocking(move || {
+                        ocr::word_boxes(&image, &language)
+                    })
+                    .await
+                    {
+                        Ok(inner) => inner.map_err(|err| AppError::Ocr(Arc::new(err))),
+                        Err(join_err) => Err(AppError::TaskPanicked(join_err.to_string())),
+                    };
+                    Message::PageOcrFinished(result)
+                });
+            }
+
+            Message::PageOcrFinished(result) => {
+                self.busy = false;
+                match result {
+                    Ok(words) => {
+                        if let Some(index) = self.selected_page {
+                            if let Err(err) = self.document.set_text_layer(index, Some(words)) {
+                                self.status = fl!("status-error", message = err.to_string());
+                            } else {
+                                self.status = fl!("status-idle");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.status = fl!("status-error", message = err.to_string());
+                    }
+                }
+            }
+
+            Message::SetTextWord(word_index, text) => {
+                if let Some(index) = self.selected_page
+                    && let Err(err) = self.document.set_text_word(index, word_index, text)
+                {
+                    self.status = fl!("status-error", message = err.to_string());
+                }
+            }
+
+            Message::ClearTextLayer => {
+                if let Some(index) = self.selected_page
+                    && let Err(err) = self.document.set_text_layer(index, None)
+                {
+                    self.status = fl!("status-error", message = err.to_string());
                 }
             }
 
@@ -4499,6 +4587,83 @@ fn edges_row<'a>(
         )
         .spacing(space_s)
         .into()
+}
+
+/// Confidence -> text color for the text-layer word list: three bands
+/// (red/amber/green) rather than scantpaper's own continuous
+/// min-confidence..max-confidence gradient (`Canvas::get_color_for_
+/// confidence`) — a coarser, simpler first pass (`gaps.md` #10) that
+/// still makes a badly-recognized word visually obvious at a glance,
+/// this feature's actual point.
+fn confidence_color(confidence: f32) -> Color {
+    if confidence < 60.0 {
+        Color::from_rgb(0.9, 0.2, 0.2)
+    } else if confidence < 85.0 {
+        Color::from_rgb(0.85, 0.6, 0.0)
+    } else {
+        Color::from_rgb(0.2, 0.7, 0.2)
+    }
+}
+
+/// The per-page OCR text-layer editor (`gaps.md` #10): a "Run OCR" button
+/// and, once a page has a stored `text_layer`, one row per word — a
+/// confidence-colored label plus an editable `text_input` that fires
+/// `Message::SetTextWord` on change, the actual "fix a misrecognized
+/// word" action the gap calls out. Deliberately not an interactive
+/// canvas overlay with draggable/resizable boxes (`canvas.py`'s `Bbox`):
+/// this environment currently has no working way to click-test one (see
+/// `engineering-log.md` #40), and a plain editable list needs no pointer
+/// precision at all to use or to verify — the numeric-field-first
+/// precedent this phase has used throughout (crop, split) applied to a
+/// list instead of an overlay.
+fn text_layer_panel(
+    space_s: u16,
+    busy: bool,
+    text_layer: Option<Vec<TextWord>>,
+) -> Element<'static, Message> {
+    let mut column = widget::column::with_capacity(2).spacing(space_s);
+
+    column = column.push(
+        widget::row::with_capacity(2)
+            .push(
+                widget::button::standard(fl!("run-page-ocr"))
+                    .on_press_maybe((!busy).then_some(Message::RunPageOcr)),
+            )
+            .push_maybe(text_layer.is_some().then(|| {
+                widget::button::standard(fl!("clear-text-layer")).on_press(Message::ClearTextLayer)
+            }))
+            .spacing(space_s),
+    );
+
+    if busy {
+        column = column.push(widget::text::body(fl!("status-ocr-running")));
+    } else if let Some(words) = text_layer {
+        if words.is_empty() {
+            column = column.push(widget::text::body(fl!("text-layer-empty")));
+        } else {
+            let mut word_rows = widget::column::with_capacity(words.len()).spacing(space_s);
+            for (index, word) in words.into_iter().enumerate() {
+                let confidence = word.confidence;
+                word_rows = word_rows.push(
+                    widget::row::with_capacity(2)
+                        .push(
+                            widget::text::body(format!("{confidence:.0}%"))
+                                .class(cosmic::theme::Text::Color(confidence_color(confidence))),
+                        )
+                        .push(
+                            widget::text_input(fl!("text-word-placeholder"), word.text)
+                                .on_input(move |text| Message::SetTextWord(index, text))
+                                .width(Length::Fill),
+                        )
+                        .spacing(space_s)
+                        .align_y(Alignment::Center),
+                );
+            }
+            column = column.push(widget::scrollable(word_rows).height(Length::Fixed(200.0)));
+        }
+    }
+
+    column.into()
 }
 
 /// The "Clean up" (unpaper) panel: a toggle button and, when expanded, the

@@ -36,6 +36,10 @@ pub enum OcrError {
     SpawnPdftotext(#[source] std::io::Error),
     #[error("pdftotext failed: {stderr}")]
     PdftotextFailed { stderr: String },
+    #[error("failed to write temp image for word-box OCR: {0}")]
+    WriteTempImage(#[source] image::ImageError),
+    #[error("tesseract tsv output failed: {stderr}")]
+    WordBoxesFailed { stderr: String },
     #[error(transparent)]
     Export(#[from] crate::export::ExportError),
 }
@@ -213,6 +217,138 @@ fn extract_text_inner(
         return Err(OcrError::PdftotextFailed { stderr });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Per-word OCR results (text, box, confidence) for a single page image —
+/// the data the text-layer editor (`gaps.md` #10) shows and lets the user
+/// correct. A genuinely different tesseract invocation than the rest of
+/// this module: `add_text_layer`/`extract_text` go through `ocrmypdf`
+/// (which embeds text but never reports per-word confidence at all), so
+/// this calls `tesseract` directly for its `tsv` output format — the only
+/// one that carries a confidence column. Confirmed against this crate's
+/// own `ocr-sample.png` fixture before writing the parser (see
+/// `word_boxes_probe`): tesseract's diagnostic
+/// `"Estimating resolution as N"` line goes to stderr, not stdout, so
+/// stdout is clean TSV starting with the header row.
+pub fn word_boxes(
+    image: &DynamicImage,
+    language: &str,
+) -> Result<Vec<crate::document::TextWord>, OcrError> {
+    let temp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_image = temp_dir.join(format!("scanrpaper-ocr-wordboxes-{pid}-{unique}.png"));
+
+    let result = word_boxes_inner(image, language, &temp_image);
+    let _ = std::fs::remove_file(&temp_image);
+    result
+}
+
+fn word_boxes_inner(
+    image: &DynamicImage,
+    language: &str,
+    temp_image: &Path,
+) -> Result<Vec<crate::document::TextWord>, OcrError> {
+    image.save(temp_image).map_err(OcrError::WriteTempImage)?;
+
+    let output = Command::new("tesseract")
+        .arg(temp_image)
+        .arg("stdout")
+        .arg("-l")
+        .arg(language)
+        .arg("--psm")
+        .arg("3")
+        .arg("tsv")
+        .output()
+        .map_err(OcrError::SpawnTesseract)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(OcrError::WordBoxesFailed { stderr });
+    }
+    Ok(parse_word_boxes_tsv(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+/// Parses tesseract's `tsv` output format, keeping only level-5 rows
+/// (individual words — levels 1-4 are page/block/paragraph/line summary
+/// rows with `conf = -1` and no text). Malformed/short lines are skipped
+/// rather than erroring — the header row itself doesn't parse as data and
+/// is expected to be skipped this way, not treated as a fatal case.
+fn parse_word_boxes_tsv(tsv: &str) -> Vec<crate::document::TextWord> {
+    tsv.lines()
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split('\t').collect();
+            if columns.len() < 12 || columns[0] != "5" {
+                return None;
+            }
+            let text = columns[11].to_string();
+            if text.is_empty() {
+                return None;
+            }
+            Some(crate::document::TextWord {
+                text,
+                x: columns[6].parse().ok()?,
+                y: columns[7].parse().ok()?,
+                width: columns[8].parse().ok()?,
+                height: columns[9].parse().ok()?,
+                confidence: columns[10].parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod word_boxes_probe {
+    use super::{parse_word_boxes_tsv, word_boxes};
+
+    /// Pinned against the real `tesseract ocr-sample.png stdout --psm 3
+    /// tsv` output captured against this crate's own fixture — proves the
+    /// parser keeps only level-5 (word) rows and skips the header/
+    /// page/block/para/line summary rows, without needing a real
+    /// `tesseract` invocation for this specific assertion.
+    #[test]
+    fn parses_only_level_5_word_rows_from_real_captured_output() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                    1\t1\t0\t0\t0\t0\t0\t0\t400\t100\t-1\t\n\
+                    2\t1\t1\t0\t0\t0\t120\t38\t159\t20\t-1\t\n\
+                    3\t1\t1\t1\t0\t0\t120\t38\t159\t20\t-1\t\n\
+                    4\t1\t1\t1\t1\t0\t120\t38\t159\t20\t-1\t\n\
+                    5\t1\t1\t1\t1\t1\t120\t38\t74\t16\t90.629539\tHELLO\n\
+                    5\t1\t1\t1\t1\t2\t200\t38\t79\t20\t88.491943\tWORLD\n";
+
+        let words = parse_word_boxes_tsv(tsv);
+
+        assert_eq!(words.len(), 2, "only the two level-5 rows should parse");
+        assert_eq!(words[0].text, "HELLO");
+        assert_eq!(words[0].x, 120);
+        assert_eq!(words[0].y, 38);
+        assert_eq!(words[0].width, 74);
+        assert_eq!(words[0].height, 16);
+        assert!((words[0].confidence - 90.629_54).abs() < 1e-3);
+        assert_eq!(words[1].text, "WORLD");
+    }
+
+    #[test]
+    fn extracts_words_with_boxes_and_confidence_from_the_sample_fixture() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture).expect("open fixture");
+
+        let words = word_boxes(&image, "eng").expect("word_boxes");
+
+        assert!(
+            words.iter().any(|w| w.text.eq_ignore_ascii_case("hello")),
+            "expected a HELLO word among {words:?}"
+        );
+        for word in &words {
+            assert!(
+                (0.0..=100.0).contains(&word.confidence),
+                "confidence out of tesseract's 0-100 range: {word:?}"
+            );
+            assert!(word.width > 0 && word.height > 0, "empty box: {word:?}");
+        }
+    }
 }
 
 #[cfg(test)]
