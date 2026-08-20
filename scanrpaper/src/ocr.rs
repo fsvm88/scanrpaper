@@ -106,6 +106,7 @@ pub fn add_text_layer(
         .arg(language)
         .arg("--output-type")
         .arg("pdf")
+        .arg("--skip-text")
         .arg(input)
         .arg(output)
         .stdout(Stdio::null())
@@ -203,6 +204,7 @@ fn extract_text_inner(
         None,
         image_only,
         &crate::export::DocumentMetadata::default(),
+        &[],
         &mut |_| {},
     )?;
     add_text_layer(image_only, searchable, language, 1, &mut |_| {})?;
@@ -377,6 +379,7 @@ mod ocr_pipeline_probe {
             None,
             &image_only,
             &DocumentMetadata::default(),
+            &[],
             &mut |_| {},
         )
         .expect("write_pdf");
@@ -430,6 +433,7 @@ mod ocr_pipeline_probe {
             None,
             &image_only,
             &DocumentMetadata::default(),
+            &[],
             &mut |_| {},
         )
         .expect("write_pdf");

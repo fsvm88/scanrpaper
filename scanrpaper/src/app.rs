@@ -2104,6 +2104,12 @@ impl cosmic::Application for AppModel {
                     })
                     .flatten();
                 let metadata = self.document_metadata();
+                let stored_text_layers: Vec<Option<Vec<TextWord>>> = self
+                    .document
+                    .pages()
+                    .iter()
+                    .map(|page| page.text_layer.clone())
+                    .collect();
 
                 // Same progress-then-result channel shape as `StartScan`
                 // (see its comment) — `export_with_optional_ocr`'s
@@ -2116,6 +2122,7 @@ impl cosmic::Application for AppModel {
                         metadata: &metadata,
                         ocr_language: ocr_language.as_deref(),
                         encrypt_password: encrypt_password.as_deref(),
+                        stored_text_layers: &stored_text_layers,
                     };
                     export_with_optional_ocr(
                         &pages,
@@ -3206,6 +3213,7 @@ struct PdfExportOptions<'a> {
     metadata: &'a export::DocumentMetadata,
     ocr_language: Option<&'a str>,
     encrypt_password: Option<&'a str>,
+    stored_text_layers: &'a [Option<Vec<TextWord>>],
 }
 
 /// Writes the image-only PDF, then optionally runs it through
@@ -3228,6 +3236,7 @@ fn export_with_optional_ocr(
         options.downsample_dpi,
         &image_only,
         options.metadata,
+        options.stored_text_layers,
         &mut |fraction| {
             on_progress(ExportPhase::WritingPages, fraction);
         },
@@ -3738,6 +3747,7 @@ mod export_ocr {
             metadata: &export::DocumentMetadata::default(),
             ocr_language: Some("eng"),
             encrypt_password: None,
+            stored_text_layers: &[],
         };
         let result = export_with_optional_ocr(
             std::slice::from_ref(&image),
@@ -3764,6 +3774,7 @@ mod export_ocr {
             metadata: &export::DocumentMetadata::default(),
             ocr_language: Some("not-a-real-lang"),
             encrypt_password: None,
+            stored_text_layers: &[],
         };
         let result = export_with_optional_ocr(&[image], 200.0, &target2, &options, &mut |_, _| {});
         assert!(result.is_err());
@@ -3792,6 +3803,7 @@ mod export_ocr {
             metadata: &export::DocumentMetadata::default(),
             ocr_language: None,
             encrypt_password: Some("s3cr3t"),
+            stored_text_layers: &[],
         };
         let result = export_with_optional_ocr(
             std::slice::from_ref(&image_for_encrypt),
@@ -3818,6 +3830,67 @@ mod export_ocr {
             "encrypted export must leave exactly its target file, no temps"
         );
         println!("encryption happy path: only encrypted.pdf added: {leftovers:?}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The real point of `gaps.md` #10's PDF export wiring, exercised
+    /// end to end through the actual export entry point (not just
+    /// `write_pdf` in isolation): a 2-page document where page 1 has a
+    /// stored (corrected) `text_layer` and page 2 has none must, after a
+    /// real `--skip-text`-driven `ocrmypdf` pass, come out with page 1's
+    /// correction intact *and* page 2 still genuinely fresh-OCR'd — not
+    /// silently dropped by `--skip-text`, and not overwritten either.
+    #[test]
+    fn a_stored_text_layer_survives_skip_text_while_the_other_page_still_gets_fresh_ocr() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        let image = image::open(fixture).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "scanrpaper-export-skiptext-probe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("mixed.pdf");
+        let corrected = vec![crate::document::TextWord {
+            text: "XCORRECTEDX".to_string(),
+            x: 20,
+            y: 20,
+            width: 200,
+            height: 60,
+            confidence: 99.0,
+        }];
+        let stored_text_layers = vec![Some(corrected), None];
+        let options = PdfExportOptions {
+            downsample_dpi: None,
+            metadata: &export::DocumentMetadata::default(),
+            ocr_language: Some("eng"),
+            encrypt_password: None,
+            stored_text_layers: &stored_text_layers,
+        };
+        let result = export_with_optional_ocr(
+            &[image.clone(), image],
+            200.0,
+            &target,
+            &options,
+            &mut |_, _| {},
+        );
+        assert!(result.is_ok(), "{result:?}");
+
+        let output = std::process::Command::new("pdftotext")
+            .arg(&target)
+            .arg("-")
+            .output()
+            .expect("run pdftotext");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("XCORRECTEDX"),
+            "page 1's stored correction must survive, got {text:?}"
+        );
+        assert!(
+            text.to_uppercase().contains("HELLO"),
+            "page 2 must still be genuinely fresh-OCR'd, got {text:?}"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

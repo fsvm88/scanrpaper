@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 
 use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
-use printpdf::{Image, ImageTransform, Mm, PdfDocument, PdfLayerIndex, PdfPageIndex};
+use printpdf::{
+    BuiltinFont, Image, ImageTransform, IndirectFontRef, Mm, PdfDocument, PdfDocumentReference,
+    PdfLayerIndex, PdfPageIndex, TextRenderingMode,
+};
 use tiff::encoder::compression::{Deflate, Lzw, Uncompressed};
 use tiff::encoder::{TiffEncoder, colortype};
 
@@ -61,6 +64,8 @@ pub enum ExportError {
     CreateTiffEncoder(#[source] tiff::TiffError),
     #[error("failed to write TIFF page: {0}")]
     WriteTiffPage(#[source] tiff::TiffError),
+    #[error("failed to add font for invisible text layer: {0}")]
+    AddFont(#[source] printpdf::Error),
 }
 
 /// `downsample_dpi`, if lower than `dpi` (the scan's native resolution),
@@ -75,12 +80,31 @@ pub enum ExportError {
 /// (after each page, so `1/total` .. `1.0`) — real per-page progress,
 /// unlike the single-subprocess-call OCR/encrypt steps callers may chain
 /// after this. Pass `&mut |_| {}` to ignore.
+///
+/// `stored_text_layers`, if given a `Some(words)` at a page's index,
+/// embeds those words as invisible (searchable/selectable, not visibly
+/// rendered) text directly on that page — the PDF half of `gaps.md` #10's
+/// export wiring, so a correction made in the text-layer editor actually
+/// shows up in the exported PDF. `ocrmypdf` itself has no supported way
+/// to accept externally-supplied OCR text as input (confirmed via
+/// `ocrmypdf --help`, not assumed — `--sidecar` is output-only), so this
+/// writes the invisible text layer directly via `printpdf` rather than
+/// going through it, matching the shape of `ocrmypdf`'s own "sandwich"
+/// mode (a real image page with an invisible text layer stacked on top).
+/// Callers that then run `ocr::add_text_layer` over the result must pass
+/// `--skip-text` (see that function) so `ocrmypdf` doesn't error out
+/// finding text on a page it didn't produce itself, and instead passes
+/// pre-text-layered pages through unchanged while still OCR'ing every
+/// other page fresh. An empty slice (or one shorter than `pages`, as
+/// every caller without a text-layer editor result passes) embeds no
+/// invisible text — this behaves exactly as it always has.
 pub fn write_pdf(
     pages: &[DynamicImage],
     dpi: f32,
     downsample_dpi: Option<f32>,
     path: &Path,
     metadata: &DocumentMetadata,
+    stored_text_layers: &[Option<Vec<crate::document::TextWord>>],
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), ExportError> {
     let total = pages.len();
@@ -99,19 +123,96 @@ pub fn write_pdf(
         .with_author(&metadata.author)
         .with_subject(&metadata.subject)
         .with_keywords(metadata.keywords.clone());
+
+    // Only created if at least one page actually has stored text to embed
+    // — no point adding an unused font to every plain image-only export.
+    let invisible_text_font = stored_text_layers
+        .iter()
+        .any(|words| words.is_some())
+        .then(|| doc.add_builtin_font(BuiltinFont::Helvetica))
+        .transpose()
+        .map_err(ExportError::AddFont)?;
+
     place_image(&doc, page_id, layer_id, &first_image, first_dpi)?;
+    if let Some(words) = stored_text_layers.first().and_then(|words| words.as_ref())
+        && let Some(font) = &invisible_text_font
+    {
+        place_invisible_text(&doc, page_id, layer_id, words, dpi, page_h_mm, font);
+    }
     on_progress(1.0 / total as f32);
 
     for (index, image) in pages_iter.enumerate() {
-        let (image, effective_dpi) = effective_image_and_dpi(image, dpi, downsample_dpi);
-        let (page_w_mm, page_h_mm) = page_size_mm(&image, effective_dpi);
+        let (resized_image, effective_dpi) = effective_image_and_dpi(image, dpi, downsample_dpi);
+        let (page_w_mm, page_h_mm) = page_size_mm(&resized_image, effective_dpi);
         let (page_id, layer_id) = doc.add_page(Mm(page_w_mm), Mm(page_h_mm), "Layer 1");
-        place_image(&doc, page_id, layer_id, &image, effective_dpi)?;
+        place_image(&doc, page_id, layer_id, &resized_image, effective_dpi)?;
+        // `index` is offset by one page (the first page above is handled
+        // separately), so the stored-layer lookup needs `index + 1`.
+        if let Some(words) = stored_text_layers
+            .get(index + 1)
+            .and_then(|words| words.as_ref())
+            && let Some(font) = &invisible_text_font
+        {
+            place_invisible_text(&doc, page_id, layer_id, words, dpi, page_h_mm, font);
+        }
         on_progress((index + 2) as f32 / total as f32);
     }
 
     let mut writer = BufWriter::new(File::create(path).map_err(ExportError::CreateFile)?);
     doc.save(&mut writer).map_err(ExportError::WritePdf)
+}
+
+/// Embeds `words` on one page as invisible (searchable/selectable, not
+/// visibly rendered) text — see `write_pdf`'s doc comment. `dpi` must be
+/// the *original* (pre-downsample) DPI the word boxes were captured at,
+/// since `document::TextWord` coordinates are in that native pixel space
+/// regardless of whether this particular page ended up downsampled for
+/// export (downsampling shrinks pixels but keeps the physical page size,
+/// so word positions converted via the original `dpi` still land in the
+/// right place in mm). Font size is derived from each word's own box
+/// height, not a fixed value — an approximation of true glyph metrics
+/// (this is invisible text; only search/copy positioning is affected, not
+/// appearance), same spirit as `ocrmypdf`'s own "sandwich" mode.
+fn place_invisible_text(
+    doc: &PdfDocumentReference,
+    page_id: PdfPageIndex,
+    layer_id: PdfLayerIndex,
+    words: &[crate::document::TextWord],
+    dpi: f32,
+    page_h_mm: f32,
+    font: &IndirectFontRef,
+) {
+    const MM_PER_INCH: f32 = 25.4;
+    const POINTS_PER_INCH: f32 = 72.0;
+
+    let layer = doc.get_page(page_id).get_layer(layer_id);
+    layer.set_text_rendering_mode(TextRenderingMode::Invisible);
+    for word in words {
+        if word.text.is_empty() {
+            continue;
+        }
+        let x_mm = word.x as f32 / dpi * MM_PER_INCH;
+        let y_mm_from_top = (word.y + word.height) as f32 / dpi * MM_PER_INCH;
+        let y_mm = (page_h_mm - y_mm_from_top).max(0.0);
+
+        // Font size from box height alone can render *wider* than the
+        // box — Helvetica's average glyph width is roughly 0.6x its
+        // point size, so a tall-but-short word (e.g. one all-caps
+        // letter) sized purely by height can overflow past the page's
+        // right edge, and poppler-based readers (confirmed empirically
+        // against a real `pdftotext` extraction, not assumed) silently
+        // drop whatever text falls outside the page rather than erroring
+        // — losing the tail of the word rather than failing loudly. Sized
+        // down to whichever of height- or width-derived size is smaller.
+        let box_width_pt = word.width as f32 / dpi * POINTS_PER_INCH;
+        let char_count = word.text.chars().count().max(1) as f32;
+        const AVG_CHAR_WIDTH_FACTOR: f32 = 0.6;
+        let font_size_from_height = word.height as f32 / dpi * POINTS_PER_INCH;
+        let font_size_from_width = box_width_pt / (char_count * AVG_CHAR_WIDTH_FACTOR);
+        let font_size_pt = font_size_from_height.min(font_size_from_width).max(1.0);
+
+        layer.use_text(word.text.clone(), font_size_pt, Mm(x_mm), Mm(y_mm), font);
+    }
 }
 
 /// Whether the `qpdf` binary was found on `$PATH` — same `--version`-
@@ -239,6 +340,7 @@ mod pdf_encrypt_probe {
             None,
             &plain_path,
             &DocumentMetadata::default(),
+            &[],
             &mut |_| {},
         )
         .expect("write_pdf");
@@ -273,6 +375,101 @@ mod pdf_encrypt_probe {
 }
 
 #[cfg(test)]
+mod invisible_text_probe {
+    use super::write_pdf;
+    use crate::document::TextWord;
+
+    fn fixture() -> image::DynamicImage {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        image::open(path).expect("open fixture")
+    }
+
+    /// The actual point of `gaps.md` #10's PDF export wiring: a stored
+    /// `TextWord` must show up as real, extractable text in the written
+    /// PDF, not just compile without error. Uses a word real OCR of the
+    /// fixture could never produce ("XCORRECTEDX") so a false pass (the
+    /// assertion accidentally matching leftover/unrelated text) isn't
+    /// possible, and checks via `pdftotext` — an independent reader, not
+    /// this crate's own code.
+    #[test]
+    fn a_stored_text_word_is_extractable_from_the_written_pdf() {
+        let path = std::env::temp_dir().join(format!(
+            "scanrpaper-invisible-text-test-{}.pdf",
+            std::process::id()
+        ));
+        let word = TextWord {
+            text: "XCORRECTEDX".to_string(),
+            x: 20,
+            y: 20,
+            width: 200,
+            height: 60,
+            confidence: 99.0,
+        };
+
+        write_pdf(
+            &[fixture()],
+            300.0,
+            None,
+            &path,
+            &super::DocumentMetadata::default(),
+            &[Some(vec![word])],
+            &mut |_| {},
+        )
+        .expect("write_pdf");
+
+        let output = std::process::Command::new("pdftotext")
+            .arg(&path)
+            .arg("-")
+            .output()
+            .expect("run pdftotext");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("XCORRECTEDX"),
+            "expected the stored word to be extractable, got {text:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A page with `None` (no stored text layer, the common case) must
+    /// render exactly as before — no font added, no invisible text, no
+    /// change in behavior. Confirms `pdftotext` finds nothing (the fixture
+    /// image contains rendered text, but with no OCR pass at all there is
+    /// no text *layer* to extract from an otherwise image-only PDF).
+    #[test]
+    fn no_stored_layer_embeds_no_text_at_all() {
+        let path = std::env::temp_dir().join(format!(
+            "scanrpaper-invisible-text-none-test-{}.pdf",
+            std::process::id()
+        ));
+
+        write_pdf(
+            &[fixture()],
+            300.0,
+            None,
+            &path,
+            &super::DocumentMetadata::default(),
+            &[None],
+            &mut |_| {},
+        )
+        .expect("write_pdf");
+
+        let output = std::process::Command::new("pdftotext")
+            .arg(&path)
+            .arg("-")
+            .output()
+            .expect("run pdftotext");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.trim().is_empty(),
+            "expected no extractable text with no stored layer, got {text:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
 mod pdf_metadata_probe {
     use super::{DocumentMetadata, write_pdf};
     use std::process::Command;
@@ -300,7 +497,16 @@ mod pdf_metadata_probe {
             keywords: vec!["alpha".to_string(), "beta".to_string()],
         };
 
-        write_pdf(&[fixture()], 300.0, None, &path, &metadata, &mut |_| {}).expect("write_pdf");
+        write_pdf(
+            &[fixture()],
+            300.0,
+            None,
+            &path,
+            &metadata,
+            &[],
+            &mut |_| {},
+        )
+        .expect("write_pdf");
 
         let output = Command::new("pdfinfo")
             .arg(&path)
@@ -345,6 +551,7 @@ mod pdf_metadata_probe {
             None,
             &path,
             &DocumentMetadata::default(),
+            &[],
             &mut |_| {},
         )
         .expect("write_pdf");
@@ -416,6 +623,7 @@ mod pdf_downsample_probe {
             None,
             &native_path,
             &DocumentMetadata::default(),
+            &[],
             &mut |_| {},
         )
         .expect("write_pdf native");
@@ -425,6 +633,7 @@ mod pdf_downsample_probe {
             Some(150.0),
             &downsampled_path,
             &DocumentMetadata::default(),
+            &[],
             &mut |_| {},
         )
         .expect("write_pdf downsampled");
@@ -475,6 +684,7 @@ mod pdf_downsample_probe {
             Some(300.0),
             &path,
             &DocumentMetadata::default(),
+            &[],
             &mut |_| {},
         )
         .expect("write_pdf");

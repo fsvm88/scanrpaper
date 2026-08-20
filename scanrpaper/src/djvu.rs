@@ -387,6 +387,7 @@ fn add_text_layer_inner(
         None,
         image_pdf,
         &crate::export::DocumentMetadata::default(),
+        &[],
         &mut |_| {},
     )?;
     crate::ocr::add_text_layer(image_pdf, ocr_pdf, language, pages.len(), &mut |fraction| {

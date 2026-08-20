@@ -190,12 +190,19 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   scanrpaper's own invisible-text PDF layer via `printpdf` is the likely
   path), not just plumbing like the DjVu side turned out to be. Not
   screenshot/click-verified.
+- ✅ PDF export wiring for the text-layer editor: `export::write_pdf`
+  embeds a page's stored/corrected words as invisible text via `printpdf`
+  (`TextRenderingMode::Invisible`, a lazily-added Helvetica builtin font);
+  callers pass `ocrmypdf --skip-text` so pre-corrected pages pass through
+  untouched while every other page still gets fresh OCR — see
+  `engineering-log.md` #45. Caught and fixed a real bug along the way
+  (font sizing from box height alone let text overflow the page edge,
+  silently clipping the last character(s) in `pdftotext` extraction).
+  Closes `gaps.md` #10 except the interactive canvas overlay. Not
+  screenshot/click-verified (no UI of its own — covered by pipeline
+  tests).
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- PDF export wiring for the text-layer editor (`gaps.md` #10's last
-  remaining piece of real scope) — needs scanrpaper to write its own
-  invisible-text PDF layer via `printpdf` (text-rendering-mode-3), since
-  `ocrmypdf` has no way to accept externally-supplied/corrected OCR text.
 - Interactive canvas box overlay (drag/resize word boxes, confidence/
   reading-order sort) for the text-layer editor — deferred until there's
   a verified way to click-test it (`engineering-log.md` #40).
