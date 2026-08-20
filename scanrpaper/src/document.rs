@@ -634,6 +634,27 @@ pub fn delete_session(session_dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(session_dir)
 }
 
+/// How many resumable sessions `cap_resumable_sessions` keeps around.
+pub const MAX_RESUMABLE_SESSIONS: usize = 5;
+
+/// Keeps at most `MAX_RESUMABLE_SESSIONS` entries in `sessions` (assumed
+/// already sorted most-recent first, as `find_resumable_sessions` returns
+/// them), permanently deleting every session beyond that cap from disk.
+/// Without this, "scan a page, quit without exporting" repeated across
+/// many app launches left an ever-growing pile of resumable sessions with
+/// no way to age out — confirmed as real user-visible clutter in the
+/// "N previous sessions detected" dropdown. Best-effort: a delete failure
+/// for one directory is silently skipped rather than aborting the rest,
+/// same trade-off `persist_config` and other best-effort disk writes in
+/// this codebase already make.
+pub fn cap_resumable_sessions(sessions: &mut Vec<PathBuf>) {
+    while sessions.len() > MAX_RESUMABLE_SESSIONS {
+        if let Some(oldest) = sessions.pop() {
+            let _ = delete_session(&oldest);
+        }
+    }
+}
+
 #[cfg(test)]
 mod text_layer_probe {
     use super::{Document, TextWord};
@@ -1107,7 +1128,10 @@ mod split_page_probe {
 
 #[cfg(test)]
 mod resumable_sessions_probe {
-    use super::{Document, Manifest, Page, Rotation, delete_session, find_resumable_sessions};
+    use super::{
+        Document, Manifest, Page, Rotation, cap_resumable_sessions, delete_session,
+        find_resumable_sessions,
+    };
     use std::path::PathBuf;
 
     #[test]
@@ -1198,6 +1222,54 @@ mod resumable_sessions_probe {
         delete_session(&session_dir).expect("delete session");
 
         assert!(!session_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn cap_resumable_sessions_keeps_only_the_most_recent_and_deletes_the_rest_from_disk() {
+        let base_dir = temp_base_dir("cap");
+        let _ = std::fs::remove_dir_all(&base_dir);
+
+        // 7 sessions, already sorted most-recent-first as
+        // `find_resumable_sessions` would return them.
+        let mut sessions: Vec<PathBuf> = (1..=7)
+            .rev()
+            .map(|n| write_session(&base_dir, &format!("session-{n}"), 1))
+            .collect();
+        let kept: Vec<PathBuf> = sessions[..5].to_vec();
+        let dropped: Vec<PathBuf> = sessions[5..].to_vec();
+
+        cap_resumable_sessions(&mut sessions);
+
+        assert_eq!(sessions, kept);
+        for dir in &kept {
+            assert!(dir.exists(), "{dir:?} should still exist");
+        }
+        for dir in &dropped {
+            assert!(!dir.exists(), "{dir:?} should have been deleted");
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn cap_resumable_sessions_is_a_no_op_at_or_under_the_cap() {
+        let base_dir = temp_base_dir("under-cap");
+        let _ = std::fs::remove_dir_all(&base_dir);
+
+        let mut sessions: Vec<PathBuf> = (1..=3)
+            .rev()
+            .map(|n| write_session(&base_dir, &format!("session-{n}"), 1))
+            .collect();
+        let original = sessions.clone();
+
+        cap_resumable_sessions(&mut sessions);
+
+        assert_eq!(sessions, original);
+        for dir in &original {
+            assert!(dir.exists());
+        }
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }

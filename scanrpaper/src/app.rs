@@ -463,6 +463,12 @@ pub struct AppModel {
     show_crop_panel: bool,
     show_adjustments_panel: bool,
     show_split_panel: bool,
+    /// Whether the left sidebar's bulk-selection panel (All/None/Invert/
+    /// Odd/Even/Blank/Dark + thresholds) is expanded — same collapsed-by-
+    /// default pattern as the right sidebar's per-page tool panels,
+    /// applied here once the row stopped fitting the sidebar at a glance
+    /// (per explicit user feedback: "don't know where to put them").
+    show_select_panel: bool,
     split_direction: SplitDirection,
     /// `None` until the user (or a direction change) sets an explicit
     /// value — the panel then falls back to the current axis length / 2,
@@ -559,6 +565,7 @@ pub enum Message {
     ToggleCropPanel,
     ToggleAdjustmentsPanel,
     ToggleSplitPanel,
+    ToggleSelectPanel,
     SetSplitDirection(SplitDirection),
     SetSplitPosition(u32),
     SplitPage,
@@ -741,6 +748,7 @@ impl cosmic::Application for AppModel {
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
             show_split_panel: false,
+            show_select_panel: false,
             split_direction: SplitDirection::Vertical,
             split_position: None,
             show_crop_panel: false,
@@ -1043,44 +1051,55 @@ impl cosmic::Application for AppModel {
         // one modal — see its doc comment) — labeling the launcher button
         // "PDF" while it also produced DjVu was the actual mismatch this
         // fixes, not a functional change to the dialog itself.
+        // Cosmic's default text-button metrics (height 32/space_l, padding
+        // [0, 16]/space_s, font 14, line-height 20) bumped 15% per explicit
+        // user direction, for a more prominent export cluster.
+        let export_button = |label: String, message: Option<Message>| {
+            widget::button::standard(label)
+                .height(Length::Fixed(37.0))
+                .padding([0.0, 18.0])
+                .font_size(16)
+                .line_height(23)
+                .on_press_maybe(message)
+        };
         let mut export_buttons: Vec<Element<'static, Message>> = vec![
-            widget::button::standard(if self.djvu_available {
-                fl!("export-pdf-djvu")
-            } else {
-                fl!("export-pdf")
-            })
-            .on_press_maybe(
+            export_button(
+                if self.djvu_available {
+                    fl!("export-pdf-djvu")
+                } else {
+                    fl!("export-pdf")
+                },
                 (!self.busy && !self.document.is_empty())
                     .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
             )
             .into(),
-            widget::button::standard(fl!("export-tiff"))
-                .on_press_maybe(
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::OpenExportDialog(ExportDialogKind::Tiff)),
-                )
-                .into(),
-            widget::button::standard(fl!("export-png"))
-                .on_press_maybe(
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::OpenExportDialog(ExportDialogKind::Png)),
-                )
-                .into(),
-            widget::button::standard(fl!("export-jpeg"))
-                .on_press_maybe(
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::OpenExportDialog(ExportDialogKind::Jpeg)),
-                )
-                .into(),
+            export_button(
+                fl!("export-tiff"),
+                (!self.busy && !self.document.is_empty())
+                    .then_some(Message::OpenExportDialog(ExportDialogKind::Tiff)),
+            )
+            .into(),
+            export_button(
+                fl!("export-png"),
+                (!self.busy && !self.document.is_empty())
+                    .then_some(Message::OpenExportDialog(ExportDialogKind::Png)),
+            )
+            .into(),
+            export_button(
+                fl!("export-jpeg"),
+                (!self.busy && !self.document.is_empty())
+                    .then_some(Message::OpenExportDialog(ExportDialogKind::Jpeg)),
+            )
+            .into(),
         ];
         if self.ocr_available {
             export_buttons.push(
-                widget::button::standard(fl!("export-text"))
-                    .on_press_maybe(
-                        (!self.busy && !self.document.is_empty())
-                            .then_some(Message::OpenExportDialog(ExportDialogKind::Text)),
-                    )
-                    .into(),
+                export_button(
+                    fl!("export-text"),
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::OpenExportDialog(ExportDialogKind::Text)),
+                )
+                .into(),
             );
         }
         let export_quick_row = widget::flex_row(export_buttons)
@@ -1231,20 +1250,6 @@ impl cosmic::Application for AppModel {
             .spacing(space_s)
             .padding(space_s);
 
-        if self.ocr_available {
-            right_sidebar = right_sidebar
-                .push(
-                    widget::checkbox(self.ocr_enabled)
-                        .label(fl!("ocr-enable"))
-                        .on_toggle(Message::SetOcrEnabled),
-                )
-                .push(ocr_language_toggle_row(
-                    space_s,
-                    &self.ocr_languages,
-                    &self.selected_ocr_languages,
-                ));
-        }
-
         right_sidebar = right_sidebar.push(widget::text::body(self.status.clone()));
 
         // --- Left sidebar: page thumbnails ---
@@ -1325,12 +1330,19 @@ impl cosmic::Application for AppModel {
                 "page-count",
                 count = self.document.pages().len()
             )))
-            .push(selection_row(
-                space_s,
-                self.selected_pages.len(),
-                self.config.blank_threshold,
-                self.config.dark_threshold,
+            .push(section_toggle(
+                fl!("select-section"),
+                self.show_select_panel,
+                Message::ToggleSelectPanel,
             ))
+            .push_maybe(self.show_select_panel.then(|| {
+                panel_frame(selection_row(
+                    space_s,
+                    self.selected_pages.len(),
+                    self.config.blank_threshold,
+                    self.config.dark_threshold,
+                ))
+            }))
             .push(widget::scrollable(thumbnail_list).height(Length::Fill))
             .width(Length::Fill)
             .spacing(space_s);
@@ -1510,6 +1522,9 @@ impl cosmic::Application for AppModel {
                         right_sidebar = right_sidebar.push(panel_frame(text_layer_panel(
                             space_s,
                             self.busy,
+                            self.ocr_enabled,
+                            &self.ocr_languages,
+                            &self.selected_ocr_languages,
                             page.text_layer.clone(),
                         )));
                     }
@@ -1561,11 +1576,15 @@ impl cosmic::Application for AppModel {
             .width(Length::Fill)
             .height(Length::Fill);
 
+        // A small margin around the whole window content — previously the
+        // sidebars/panes touched the window's left/right/bottom edges
+        // directly, with only the top bar having its own internal padding.
         widget::column::with_capacity(2)
             .push(top_bar)
             .push(panes)
             .width(Length::Fill)
             .height(Length::Fill)
+            .padding(space_s)
             .into()
     }
 
@@ -2323,6 +2342,10 @@ impl cosmic::Application for AppModel {
 
             Message::ToggleSplitPanel => {
                 self.show_split_panel = !self.show_split_panel;
+            }
+
+            Message::ToggleSelectPanel => {
+                self.show_select_panel = !self.show_select_panel;
             }
 
             Message::SetSplitDirection(direction) => {
@@ -5056,9 +5079,30 @@ fn confidence_color(confidence: f32) -> Color {
 fn text_layer_panel(
     space_s: u16,
     busy: bool,
+    ocr_enabled: bool,
+    ocr_languages: &[String],
+    selected_ocr_languages: &HashSet<usize>,
     text_layer: Option<Vec<TextWord>>,
 ) -> Element<'static, Message> {
-    let mut column = widget::column::with_capacity(2).spacing(space_s);
+    let mut column = widget::column::with_capacity(4).spacing(space_s);
+
+    // The OCR enable/language controls live here, not as a permanently
+    // visible block elsewhere in the sidebar — this panel is the one
+    // place OCR settings actually matter (export-time embedding and the
+    // "Run OCR" button below both read them), so joining them was a
+    // direct fix for "don't know where to put them" feedback like the
+    // bulk-selection row got (see `Message::ToggleSelectPanel`).
+    column = column
+        .push(
+            widget::checkbox(ocr_enabled)
+                .label(fl!("ocr-enable"))
+                .on_toggle(Message::SetOcrEnabled),
+        )
+        .push(ocr_language_toggle_row(
+            space_s,
+            ocr_languages,
+            selected_ocr_languages,
+        ));
 
     column = column.push(panel_action_row(
         widget::row::with_capacity(2)
