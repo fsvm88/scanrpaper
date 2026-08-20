@@ -1158,7 +1158,12 @@ impl cosmic::Application for AppModel {
             ))
             .push(
                 widget::text_input(fl!("profile-name-placeholder"), &self.profile_name_input)
-                    .on_input(Message::SetProfileNameInput),
+                    .on_input(Message::SetProfileNameInput)
+                    // ~40 characters wide — a profile name is a short
+                    // label ("Home flatbed color"), not a paragraph, and
+                    // the field doesn't need to compete with the session
+                    // row now sharing its line for width.
+                    .width(Length::Fixed(240.0)),
             )
             .push(
                 widget::button::destructive(fl!("delete-profile")).on_press_maybe(
@@ -1176,6 +1181,18 @@ impl cosmic::Application for AppModel {
             .spacing(space_s)
             .align_y(Alignment::Center);
 
+        // Session management and profile management share one row —
+        // session controls flush left, profile controls flush right of the
+        // same line — since neither group is wide enough on its own to
+        // need a dedicated row, unlike the scanner/scan-settings row below
+        // it (device/mode/resolution/paper-size/Refresh, which does).
+        let session_and_profile_row = widget::row::with_capacity(3)
+            .push(session_row)
+            .push(widget::Space::new().width(Length::Fill))
+            .push(profile_row)
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
         let mut top_bar = widget::column::with_capacity(3)
             .spacing(space_s)
             .padding(space_s);
@@ -1187,9 +1204,8 @@ impl cosmic::Application for AppModel {
         }
         let top_bar = widget::container(
             top_bar
-                .push(session_row)
+                .push(session_and_profile_row)
                 .push(scanner_row)
-                .push(profile_row)
                 .push(widget::divider::horizontal::default()),
         )
         .width(Length::Fill);
