@@ -154,9 +154,10 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   inputs — see `engineering-log.md` #36. Not click-verified.
 - ✅ Split-page dialog: single-page split (numeric position field, direction
   toggle, live divider-line preview, no drag yet) — see
-  `engineering-log.md` #38. Closes `gaps.md` #8. No screenshot/click
-  verification this pass — no display server was available in the
-  environment at all.
+  `engineering-log.md` #38. Closes `gaps.md` #8. Pre-scan window
+  screenshot-verified once a display became available later the same
+  session; the Split… panel itself is still not click-verified
+  (`ydotoold` not running, needs root).
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Multi-page-selection helpers (select odd/even/blank/dark pages,
