@@ -201,6 +201,11 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   Closes `gaps.md` #10 except the interactive canvas overlay. Not
   screenshot/click-verified (no UI of its own — covered by pipeline
   tests).
+- ✅ Indeterminate status during the `qpdf` encrypt step: a new
+  `ExportPhase::Encrypting` fires an "Encrypting…" status label right
+  before the (progress-hook-less) `qpdf` call, so the status text is
+  never left stale from whichever phase ran before it — see
+  `engineering-log.md` #46. Closes `gaps.md` #1 entirely.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Interactive canvas box overlay (drag/resize word boxes, confidence/

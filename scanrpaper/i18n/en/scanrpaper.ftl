@@ -45,6 +45,7 @@ status-page-added = Page { $page } added to { $session }
 status-exporting = Exporting…
 status-export-writing-progress = Writing pages… {$percent}%
 status-export-ocr-progress = Running OCR… {$percent}%
+status-export-encrypting = Encrypting…
 status-exported = Exported to { $path }
 status-exported-images = Exported { $count } page(s) to { $path }
 status-error = Error: { $message }

@@ -296,6 +296,13 @@ pub enum AppError {
 pub enum ExportPhase {
     WritingPages,
     RunningOcr,
+    /// `export::encrypt_pdf`'s single `qpdf` subprocess call has no
+    /// progress hook of any kind (`gaps.md` #1) — this phase carries no
+    /// meaningful fraction, just an indeterminate "Encrypting…" label so
+    /// the status text doesn't sit on stale text from whichever phase ran
+    /// before it while `qpdf` runs (typically sub-second, but still a
+    /// real gap when it isn't).
+    Encrypting,
 }
 
 /// Loads every page's fully-processed image (rotation/crop/adjustments
@@ -2153,6 +2160,7 @@ impl cosmic::Application for AppModel {
                     ExportPhase::RunningOcr => {
                         fl!("status-export-ocr-progress", percent = percent)
                     }
+                    ExportPhase::Encrypting => fl!("status-export-encrypting"),
                 };
             }
 
@@ -3264,6 +3272,7 @@ fn export_with_optional_ocr(
         return Ok(path.to_path_buf());
     };
 
+    on_progress(ExportPhase::Encrypting, 0.0);
     let encrypted = temp_sibling_path(path, "encrypted");
     let encrypt_result = crate::export::encrypt_pdf(&unencrypted, &encrypted, password);
     let _ = std::fs::remove_file(&unencrypted);
@@ -3805,15 +3814,20 @@ mod export_ocr {
             encrypt_password: Some("s3cr3t"),
             stored_text_layers: &[],
         };
+        let mut phases_seen = Vec::new();
         let result = export_with_optional_ocr(
             std::slice::from_ref(&image_for_encrypt),
             200.0,
             &target3,
             &options,
-            &mut |_, _| {},
+            &mut |phase, _| phases_seen.push(phase),
         );
         assert!(result.is_ok(), "{result:?}");
         assert!(target3.exists());
+        assert!(
+            phases_seen.contains(&super::ExportPhase::Encrypting),
+            "expected an Encrypting phase notification (gaps.md #1), got {phases_seen:?}"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
