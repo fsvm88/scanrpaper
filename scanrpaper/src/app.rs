@@ -3,7 +3,8 @@
 use crate::config::{Config, CustomPaper, ScanProfile};
 use crate::djvu;
 use crate::document::{
-    Adjustments, CropRect, Document, SplitDirection, TextWord, find_resumable_sessions,
+    Adjustments, CropRect, Document, SplitDirection, TextWord, cap_resumable_sessions,
+    find_resumable_sessions,
 };
 use crate::export::{self, ImageExportFormat};
 use crate::fl;
@@ -681,8 +682,12 @@ impl cosmic::Application for AppModel {
             eprintln!("failed to create session directory under {sessions_base_dir:?}: {err}");
             std::process::exit(1);
         });
-        let resumable_sessions =
+        // Capped at startup: every launch that scans a page and quits
+        // without exporting leaves a real resumable session behind
+        // forever otherwise (see `cap_resumable_sessions`'s doc comment).
+        let mut resumable_sessions =
             find_resumable_sessions(&sessions_base_dir, document.session_dir());
+        cap_resumable_sessions(&mut resumable_sessions);
         let sane_context = Arc::new(SaneContext::new().unwrap_or_else(|err| {
             eprintln!("failed to initialize SANE: {err}");
             std::process::exit(1);
@@ -1081,7 +1086,8 @@ impl cosmic::Application for AppModel {
         let export_quick_row = widget::flex_row(export_buttons)
             .row_spacing(space_s)
             .column_spacing(space_s)
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .justify_content(widget::JustifyContent::Center);
 
         // --- Top bar: session/scanner/profile settings, below the header
         // --- toolbar (moved out of the right sidebar — this is one row per
@@ -1102,6 +1108,11 @@ impl cosmic::Application for AppModel {
             .align_y(Alignment::Center);
 
         let scanner_row = widget::row::with_capacity(6)
+            .push(
+                widget::button::text(fl!("refresh-devices"))
+                    .class(warning_button_style())
+                    .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
+            )
             .push(dropdown_or_placeholder(
                 device_names.clone(),
                 self.selected_device,
@@ -1141,11 +1152,6 @@ impl cosmic::Application for AppModel {
                     .spacing(space_s)
                     .align_y(Alignment::Center)
             }))
-            .push(
-                widget::button::text(fl!("refresh-devices"))
-                    .class(warning_button_style())
-                    .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
-            )
             .spacing(space_s)
             .align_y(Alignment::Center);
 
@@ -1172,16 +1178,16 @@ impl cosmic::Application for AppModel {
                     .width(Length::Fixed(240.0)),
             )
             .push(
+                widget::button::suggested(fl!("save-profile")).on_press_maybe(
+                    (!self.profile_name_input.trim().is_empty() && self.selected_device.is_some())
+                        .then_some(Message::SaveProfile),
+                ),
+            )
+            .push(
                 widget::button::destructive(fl!("delete-profile")).on_press_maybe(
                     self.selected_profile
                         .is_some()
                         .then_some(Message::DeleteProfile),
-                ),
-            )
-            .push(
-                widget::button::suggested(fl!("save-profile")).on_press_maybe(
-                    (!self.profile_name_input.trim().is_empty() && self.selected_device.is_some())
-                        .then_some(Message::SaveProfile),
                 ),
             )
             .spacing(space_s)
@@ -1331,12 +1337,18 @@ impl cosmic::Application for AppModel {
 
         // Move up/down for the selected page lives at the bottom, next to
         // the list it acts on — Rotate/Delete moved to the preview toolbar,
-        // see `preview_toolbar`'s doc comment.
-        let left_sidebar = left_sidebar.push(move_page_row(
-            space_s,
-            self.selected_page,
-            self.document.pages().len(),
-        ));
+        // see `preview_toolbar`'s doc comment. Centered, not left-aligned,
+        // to match the export row's centering at the bottom of the right
+        // sidebar.
+        let left_sidebar = left_sidebar.push(
+            widget::container(move_page_row(
+                space_s,
+                self.selected_page,
+                self.document.pages().len(),
+            ))
+            .width(Length::Fill)
+            .align_x(Horizontal::Center),
+        );
 
         let left_sidebar = widget::container(left_sidebar)
             .width(Length::Fixed(260.0))
@@ -2077,6 +2089,7 @@ impl cosmic::Application for AppModel {
                         if !self.document.pages().is_empty() {
                             self.resumable_sessions
                                 .insert(0, self.document.session_dir().to_path_buf());
+                            cap_resumable_sessions(&mut self.resumable_sessions);
                         }
                         self.document = document;
                         self.selected_page = None;
