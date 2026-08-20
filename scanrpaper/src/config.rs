@@ -60,6 +60,11 @@ pub struct Config {
     pub doc_author_history: Vec<String>,
     pub doc_subject_history: Vec<String>,
     pub doc_keywords_history: Vec<String>,
+    /// Thresholds for the "Blank"/"Dark" page-selection helpers
+    /// (`document::Document::page_statistics`), 0.0..=1.0. Same defaults
+    /// as scantpaper's own `Blank threshold`/`Dark threshold` preferences.
+    pub blank_threshold: f32,
+    pub dark_threshold: f32,
 }
 
 // `#[derive(Default)]` would zero every field, but `CosmicConfigEntry::
@@ -87,6 +92,8 @@ impl Default for Config {
             doc_author_history: Vec::new(),
             doc_subject_history: Vec::new(),
             doc_keywords_history: Vec::new(),
+            blank_threshold: 0.005,
+            dark_threshold: 0.12,
         }
     }
 }

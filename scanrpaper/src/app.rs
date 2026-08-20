@@ -528,6 +528,10 @@ pub enum Message {
     InvertSelection,
     SelectOddPages,
     SelectEvenPages,
+    SelectBlankPages,
+    SelectDarkPages,
+    SetBlankThreshold(f32),
+    SetDarkThreshold(f32),
     DeleteSelectedPages,
     SetUnpaperOptions(UnpaperOptions),
     RunUnpaper,
@@ -1209,7 +1213,12 @@ impl cosmic::Application for AppModel {
                 "page-count",
                 count = self.document.pages().len()
             )))
-            .push(selection_row(space_s, self.selected_pages.len()))
+            .push(selection_row(
+                space_s,
+                self.selected_pages.len(),
+                self.config.blank_threshold,
+                self.config.dark_threshold,
+            ))
             .push(widget::scrollable(thumbnail_list).height(Length::Fill))
             .spacing(space_s);
 
@@ -2225,6 +2234,38 @@ impl cosmic::Application for AppModel {
 
             Message::SelectEvenPages => {
                 self.selected_pages = even_page_indices(self.document.pages().len());
+            }
+
+            Message::SelectBlankPages => {
+                let threshold = self.config.blank_threshold;
+                self.selected_pages = (0..self.document.pages().len())
+                    .filter(|&index| {
+                        self.document
+                            .page_statistics(index)
+                            .is_ok_and(|stats| stats.std_dev <= threshold)
+                    })
+                    .collect();
+            }
+
+            Message::SelectDarkPages => {
+                let threshold = self.config.dark_threshold;
+                self.selected_pages = (0..self.document.pages().len())
+                    .filter(|&index| {
+                        self.document
+                            .page_statistics(index)
+                            .is_ok_and(|stats| stats.mean <= threshold)
+                    })
+                    .collect();
+            }
+
+            Message::SetBlankThreshold(threshold) => {
+                self.config.blank_threshold = threshold.clamp(0.0, 1.0);
+                self.persist_config();
+            }
+
+            Message::SetDarkThreshold(threshold) => {
+                self.config.dark_threshold = threshold.clamp(0.0, 1.0);
+                self.persist_config();
             }
 
             Message::DeleteSelectedPages => {
@@ -3699,17 +3740,57 @@ fn icon_button(
 /// none/invert/odd/even, and relying on icons that may not resolve on
 /// every user's system was judged worse than short text labels for a
 /// first pass (see `gaps.md` #9).
-fn selection_row(space_s: u16, selected_count: usize) -> Element<'static, Message> {
-    let helpers_row = widget::row::with_capacity(5)
+fn selection_row(
+    space_s: u16,
+    selected_count: usize,
+    blank_threshold: f32,
+    dark_threshold: f32,
+) -> Element<'static, Message> {
+    let helpers_row = widget::row::with_capacity(7)
         .push(widget::button::standard(fl!("select-all")).on_press(Message::SelectAllPages))
         .push(widget::button::standard(fl!("select-none")).on_press(Message::SelectNoPages))
         .push(widget::button::standard(fl!("select-invert")).on_press(Message::InvertSelection))
         .push(widget::button::standard(fl!("select-odd")).on_press(Message::SelectOddPages))
         .push(widget::button::standard(fl!("select-even")).on_press(Message::SelectEvenPages))
+        .push(widget::button::standard(fl!("select-blank")).on_press(Message::SelectBlankPages))
+        .push(widget::button::standard(fl!("select-dark")).on_press(Message::SelectDarkPages))
         .spacing(space_s);
 
-    widget::column::with_capacity(2)
+    // Blank/dark thresholds, 0.0..=1.0 — same scale and defaults as
+    // scantpaper's own "Blank threshold"/"Dark threshold" preferences
+    // (see `Document::page_statistics`'s doc comment for why this is
+    // normalized rather than a literal 0-255 port).
+    let thresholds_row = widget::row::with_capacity(4)
+        .push(widget::text::body(fl!("blank-threshold")))
+        .push(widget::spin_button(
+            format!("{blank_threshold:.3}"),
+            "blank threshold",
+            blank_threshold,
+            0.005,
+            0.0,
+            1.0,
+            Message::SetBlankThreshold,
+        ))
+        .push(widget::text::body(fl!("dark-threshold")))
+        .push(widget::spin_button(
+            format!("{dark_threshold:.3}"),
+            "dark threshold",
+            dark_threshold,
+            0.01,
+            0.0,
+            1.0,
+            Message::SetDarkThreshold,
+        ))
+        .spacing(space_s)
+        .align_y(Alignment::Center);
+
+    widget::column::with_capacity(3)
         .push(widget::scrollable(helpers_row).direction(
+            cosmic::iced::widget::scrollable::Direction::Horizontal(
+                cosmic::iced::widget::scrollable::Scrollbar::new(),
+            ),
+        ))
+        .push(widget::scrollable(thresholds_row).direction(
             cosmic::iced::widget::scrollable::Direction::Horizontal(
                 cosmic::iced::widget::scrollable::Scrollbar::new(),
             ),

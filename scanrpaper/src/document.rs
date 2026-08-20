@@ -62,6 +62,13 @@ pub enum SplitDirection {
     Horizontal,
 }
 
+/// Per-page pixel statistics — see [`Document::page_statistics`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageStatistics {
+    pub mean: f32,
+    pub std_dev: f32,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CropRect {
     pub x: u32,
@@ -240,6 +247,59 @@ impl Document {
             image = image.crop_imm(crop.x, crop.y, crop.width, crop.height);
         }
         Ok(page.adjustments.apply(image))
+    }
+
+    /// Per-channel mean/standard-deviation of a page's pixel values (RGB,
+    /// averaged across the three channels), normalized to `0.0..=1.0` —
+    /// the statistic the blank/dark-page selectors compare against a
+    /// user-configurable threshold. Computed fresh on every call, no
+    /// caching (unlike scantpaper's own `analyse_time`-vs-`dirty_time`
+    /// cache) — narrows the gap rather than closing it outright; worth
+    /// revisiting if this ever shows up as slow on a large document.
+    ///
+    /// Normalizes to `0.0..=1.0` rather than matching scantpaper's raw
+    /// PIL `ImageStat.Stat` output (0-255 for an 8-bit image) —
+    /// scantpaper's own default thresholds (`Blank threshold` 0.005,
+    /// `Dark threshold` 0.12) and its Preferences dialog's `SpinButton::
+    /// new_with_range(0, 1, ...)` only make sense on a 0..1 scale, so this
+    /// normalizes to match the *intended* semantics its own defaults
+    /// imply, not a literal port of the raw-255-scale comparison.
+    pub fn page_statistics(&self, index: usize) -> io::Result<PageStatistics> {
+        let image = self.load_page_image(index)?;
+        let rgb = image.to_rgb8();
+        let pixel_count = (rgb.width() as u64 * rgb.height() as u64) as f64;
+        if pixel_count == 0.0 {
+            return Ok(PageStatistics {
+                mean: 0.0,
+                std_dev: 0.0,
+            });
+        }
+
+        let mut sum = [0.0f64; 3];
+        for pixel in rgb.pixels() {
+            for (channel, sum) in pixel.0.iter().zip(sum.iter_mut()) {
+                *sum += *channel as f64;
+            }
+        }
+        let mean = sum.map(|s| s / pixel_count);
+
+        let mut variance_sum = [0.0f64; 3];
+        for pixel in rgb.pixels() {
+            for ((channel, mean), variance_sum) in
+                pixel.0.iter().zip(mean).zip(variance_sum.iter_mut())
+            {
+                let delta = *channel as f64 - mean;
+                *variance_sum += delta * delta;
+            }
+        }
+        let std_dev = variance_sum.map(|s| (s / pixel_count).sqrt());
+
+        let mean_avg = mean.iter().sum::<f64>() / 3.0 / 255.0;
+        let std_dev_avg = std_dev.iter().sum::<f64>() / 3.0 / 255.0;
+        Ok(PageStatistics {
+            mean: mean_avg as f32,
+            std_dev: std_dev_avg as f32,
+        })
     }
 
     /// Dimensions of a page after rotation but before crop/adjustments —
@@ -508,6 +568,109 @@ pub fn find_resumable_sessions(base_dir: &Path, exclude: &Path) -> Vec<PathBuf> 
 /// only stops referencing a session's directory, never deletes it.
 pub fn delete_session(session_dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(session_dir)
+}
+
+#[cfg(test)]
+mod page_statistics_probe {
+    use super::Document;
+    use image::{DynamicImage, Rgb, RgbImage};
+    use std::path::PathBuf;
+
+    fn temp_base_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-page-statistics-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn a_solid_white_page_has_zero_std_dev_and_a_mean_of_one() {
+        let base_dir = temp_base_dir("white");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                20,
+                20,
+                Rgb([255, 255, 255]),
+            )))
+            .expect("add page");
+
+        let stats = document.page_statistics(0).expect("page_statistics");
+        assert_eq!(stats.std_dev, 0.0, "a uniform page has zero variance");
+        assert!(
+            (stats.mean - 1.0).abs() < 1e-6,
+            "pure white should normalize to mean 1.0, got {}",
+            stats.mean
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn a_solid_black_page_has_zero_std_dev_and_a_mean_of_zero() {
+        let base_dir = temp_base_dir("black");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                20,
+                20,
+                Rgb([0, 0, 0]),
+            )))
+            .expect("add page");
+
+        let stats = document.page_statistics(0).expect("page_statistics");
+        assert_eq!(stats.std_dev, 0.0);
+        assert_eq!(stats.mean, 0.0);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn a_half_black_half_white_page_has_high_std_dev_and_mid_mean() {
+        let base_dir = temp_base_dir("checker");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&DynamicImage::ImageRgb8(RgbImage::from_fn(
+                20,
+                20,
+                |x, _y| {
+                    if x < 10 {
+                        Rgb([0, 0, 0])
+                    } else {
+                        Rgb([255, 255, 255])
+                    }
+                },
+            )))
+            .expect("add page");
+
+        let stats = document.page_statistics(0).expect("page_statistics");
+        assert!(
+            (stats.mean - 0.5).abs() < 1e-6,
+            "half black/half white should average to mean 0.5, got {}",
+            stats.mean
+        );
+        assert!(
+            stats.std_dev > 0.4,
+            "a half/half split should have high std_dev, got {}",
+            stats.std_dev
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn out_of_range_index_returns_an_error_instead_of_panicking() {
+        let base_dir = temp_base_dir("out-of-range");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let document = Document::new(&base_dir).expect("new document");
+
+        assert!(document.page_statistics(0).is_err());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
 }
 
 #[cfg(test)]

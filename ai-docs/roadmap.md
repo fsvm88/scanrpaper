@@ -165,10 +165,16 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   selectors, and cut/copy/paste deliberately deferred). Not
   screenshot/click-verified — a `cosmic-screenshot` attempt hung this
   session even with a live display.
+- ✅ Blank/dark-page selectors: `Document::page_statistics`
+  (mean/std-dev, normalized to `0.0..=1.0`), "Blank"/"Dark" buttons +
+  configurable thresholds (`Config::blank_threshold`/`dark_threshold`) —
+  see `engineering-log.md` #41. Further narrows `gaps.md` #9. Not
+  screenshot/click-verified.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Multi-page-selection follow-ups: blank/dark-page image-analysis
-  selectors, and an in-app cut/copy/paste clipboard (`gaps.md` #9).
+- Multi-page-selection follow-up: an in-app cut/copy/paste clipboard
+  (`gaps.md` #9) — the last item in that gap besides the OCR-state
+  selectors, which have no scanrpaper equivalent to select from yet.
 - The OCR text-layer/annotation editor remains the highest-risk item (new
   interactive-canvas infrastructure *and* a document-model change
   together, per `gaps.md` #10) — scope in detail when reached.
