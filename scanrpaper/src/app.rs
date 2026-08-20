@@ -4334,7 +4334,12 @@ fn move_page_row(
 /// `move_page_row`'s doc comment) since they act on the page being
 /// previewed right above them, and grouping every per-page-preview action
 /// in one toolbar reads more clearly than splitting it between the sidebar
-/// and the preview itself.
+/// and the preview itself. Every action here is an icon button, including
+/// "actual size" (`zoom-original-symbolic`) — it used to be a `standard`
+/// text button reading "100%", which stood out as chrome-heavy next to
+/// every other icon-only glyph in the row (confirmed via an interactive
+/// screenshot); the live scale readout next to Zoom Out/In is the only
+/// plain text left, since it's a running value rather than an action.
 fn preview_toolbar(space_s: u16, selected: Option<usize>, scale: f32) -> Element<'static, Message> {
     let sized =
         |name: &'static str, tooltip: String| icon_button(name, tooltip).icon_size(ICON_SIZE);
@@ -4357,7 +4362,18 @@ fn preview_toolbar(space_s: u16, selected: Option<usize>, scale: f32) -> Element
         .push(widget::text::body(format!("{:.0}%", scale * 100.0)))
         .push(sized("zoom-in-symbolic", fl!("zoom-in")).on_press(Message::ZoomIn))
         .push(sized("zoom-fit-best-symbolic", fl!("zoom-fit")).on_press(Message::ZoomFit))
-        .push(widget::button::standard(fl!("zoom-actual-size")).on_press(Message::ZoomActualSize))
+        .push(
+            // Not an icon: `zoom-original-symbolic` (the Cosmic icon
+            // theme's own asset, not a rendering glitch) is literally a
+            // "1" glyph inside a small frame — visually crude and
+            // inconsistent with the magnifying-glass-style icons around
+            // it (confirmed via an interactive screenshot). A borderless
+            // "1:1" text glyph reads as part of the same icon row without
+            // needing an icon asset that doesn't really exist here.
+            widget::button::text("1:1")
+                .tooltip(fl!("zoom-actual-size"))
+                .on_press(Message::ZoomActualSize),
+        )
         .spacing(space_s)
         .align_y(Alignment::Center)
         .into()

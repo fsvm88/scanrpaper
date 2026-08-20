@@ -95,7 +95,7 @@ no-page-selected = No page selected. Scan a page or select one from the list.
 zoom-in = Zoom In
 zoom-out = Zoom Out
 zoom-fit = Fit
-zoom-actual-size = 100%
+zoom-actual-size = Actual Size (100%)
 page-count = { $count ->
     [one] 1 page
    *[other] { $count } pages
