@@ -1077,25 +1077,25 @@ impl cosmic::Application for AppModel {
             .column_spacing(space_s)
             .width(Length::Fill);
 
-        // --- Top bar: scanner + profile settings, below the header toolbar
-        // --- (moved out of the right sidebar — this is one row per group
-        // now that the top bar has the full window width to work with,
-        // instead of one dropdown per line in a 300px-wide column).
-        let device_row = widget::row::with_capacity(9)
+        // --- Top bar: session/scanner/profile settings, below the header
+        // --- toolbar (moved out of the right sidebar — this is one row per
+        // group now that the top bar has the full window width to work
+        // with, instead of one dropdown per line in a 300px-wide column).
+        // Three rows, not one: session management (New Session/Resume/
+        // Delete), scanner+scan settings (device/mode/resolution/paper
+        // size/Refresh), and profiles, each its own concern — confirmed via
+        // an interactive screenshot that cramming session+scanner controls
+        // onto one row read as a single undifferentiated wall of controls.
+        let session_row = widget::row::with_capacity(2)
             .push(
                 widget::button::suggested(fl!("new-session"))
                     .on_press_maybe((!self.busy).then_some(Message::NewSession)),
             )
             .push(resume_widget)
-            // `divider::vertical` defaults to `Length::Fill` height (it's
-            // meant to span a container someone else bounds, e.g. a
-            // sidebar) — inside a bare Row that made the *row* stretch to
-            // fill all available vertical space instead of staying one line
-            // tall, which is what actually blew up the top bar's height
-            // (confirmed via an interactive screenshot: a huge blank gap
-            // between rows). Capping it to the row's own line height fixes
-            // that without losing the visual separator.
-            .push(widget::divider::vertical::default().height(Length::Fixed(24.0)))
+            .spacing(space_s)
+            .align_y(Alignment::Center);
+
+        let scanner_row = widget::row::with_capacity(6)
             .push(dropdown_or_placeholder(
                 device_names.clone(),
                 self.selected_device,
@@ -1187,7 +1187,8 @@ impl cosmic::Application for AppModel {
         }
         let top_bar = widget::container(
             top_bar
-                .push(device_row)
+                .push(session_row)
+                .push(scanner_row)
                 .push(profile_row)
                 .push(widget::divider::horizontal::default()),
         )
@@ -1282,10 +1283,10 @@ impl cosmic::Application for AppModel {
             .width(Length::Fill)
             .spacing(space_s);
 
-        // Rotate/move/delete for the selected page live at the bottom, next
-        // to the list they act on, rather than in a header toolbar or above
-        // the preview.
-        let left_sidebar = left_sidebar.push(page_ops_row(
+        // Move up/down for the selected page lives at the bottom, next to
+        // the list it acts on — Rotate/Delete moved to the preview toolbar,
+        // see `preview_toolbar`'s doc comment.
+        let left_sidebar = left_sidebar.push(move_page_row(
             space_s,
             self.selected_page,
             self.document.pages().len(),
@@ -1334,22 +1335,11 @@ impl cosmic::Application for AppModel {
                 ));
             }
 
-            // Zoom controls at the bottom of the preview, not the top —
-            // centered under the page rather than left-aligned with it.
-            let zoom_row = widget::row::with_capacity(5)
-                .push(widget::button::standard(fl!("zoom-out")).on_press(Message::ZoomOut))
-                .push(widget::text::body(format!("{:.0}%", scale * 100.0)))
-                .push(widget::button::standard(fl!("zoom-in")).on_press(Message::ZoomIn))
-                .push(widget::button::standard(fl!("zoom-fit")).on_press(Message::ZoomFit))
-                .push(
-                    widget::button::standard(fl!("zoom-actual-size"))
-                        .on_press(Message::ZoomActualSize),
-                )
-                .spacing(space_s)
-                .align_y(Alignment::Center);
-
+            // Rotate/Delete + zoom controls at the bottom of the preview,
+            // not the top — centered under the page rather than
+            // left-aligned with it.
             center = center.push(
-                widget::container(zoom_row)
+                widget::container(preview_toolbar(space_s, self.selected_page, scale))
                     .width(Length::Fill)
                     .align_x(Horizontal::Center),
             );
@@ -4241,14 +4231,15 @@ fn selection_row(
         .into()
 }
 
-/// Rotate/reorder/delete for the selected page — grouped with the page list
-/// and thumbnails at the bottom of the left sidebar, rather than a header
-/// toolbar or the center preview, since these act on whichever page is
-/// selected in that list. Disabled, not hidden, when nothing is selected,
-/// so the row doesn't jump around. Sized up from the old header toolbar's
-/// icon buttons — this is now the *only* place these actions live, so they
-/// need to read clearly at a glance.
-fn page_ops_row(
+/// Reorder for the selected page — grouped with the page list and
+/// thumbnails at the bottom of the left sidebar, since these act on
+/// whichever page is selected in that list. Disabled, not hidden, when
+/// nothing is selected, so the row doesn't jump around. Rotate/Delete used
+/// to live here too; they moved to the center preview's toolbar (see
+/// `preview_toolbar`) since they act on and are more naturally discovered
+/// right next to the page they affect, rather than in a sidebar list of
+/// thumbnails.
+fn move_page_row(
     space_s: u16,
     selected: Option<usize>,
     page_count: usize,
@@ -4258,15 +4249,7 @@ fn page_ops_row(
     let sized =
         |name: &'static str, tooltip: String| icon_button(name, tooltip).icon_size(ICON_SIZE);
 
-    widget::row::with_capacity(5)
-        .push(
-            sized("object-rotate-left-symbolic", fl!("rotate-left"))
-                .on_press_maybe(selected.map(|_| Message::RotatePage { clockwise: false })),
-        )
-        .push(
-            sized("object-rotate-right-symbolic", fl!("rotate-right"))
-                .on_press_maybe(selected.map(|_| Message::RotatePage { clockwise: true })),
-        )
+    widget::row::with_capacity(2)
         .push(
             sized("go-up-symbolic", fl!("move-page-up")).on_press_maybe(
                 selected
@@ -4281,10 +4264,42 @@ fn page_ops_row(
                     .map(|_| Message::MovePageDown),
             ),
         )
+        .spacing(space_s)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Rotate/Delete plus the zoom controls, centered below the page preview —
+/// Rotate/Delete moved here from the left sidebar's page-ops row (see
+/// `move_page_row`'s doc comment) since they act on the page being
+/// previewed right above them, and grouping every per-page-preview action
+/// in one toolbar reads more clearly than splitting it between the sidebar
+/// and the preview itself.
+fn preview_toolbar(space_s: u16, selected: Option<usize>, scale: f32) -> Element<'static, Message> {
+    const ICON_SIZE: u16 = 22;
+
+    let sized =
+        |name: &'static str, tooltip: String| icon_button(name, tooltip).icon_size(ICON_SIZE);
+
+    widget::row::with_capacity(8)
+        .push(
+            sized("object-rotate-left-symbolic", fl!("rotate-left"))
+                .on_press_maybe(selected.map(|_| Message::RotatePage { clockwise: false })),
+        )
+        .push(
+            sized("object-rotate-right-symbolic", fl!("rotate-right"))
+                .on_press_maybe(selected.map(|_| Message::RotatePage { clockwise: true })),
+        )
         .push(
             sized("edit-delete-symbolic", fl!("delete-page"))
                 .on_press_maybe(selected.map(|_| Message::DeletePage)),
         )
+        .push(widget::divider::vertical::default().height(Length::Fixed(24.0)))
+        .push(widget::button::standard(fl!("zoom-out")).on_press(Message::ZoomOut))
+        .push(widget::text::body(format!("{:.0}%", scale * 100.0)))
+        .push(widget::button::standard(fl!("zoom-in")).on_press(Message::ZoomIn))
+        .push(widget::button::standard(fl!("zoom-fit")).on_press(Message::ZoomFit))
+        .push(widget::button::standard(fl!("zoom-actual-size")).on_press(Message::ZoomActualSize))
         .spacing(space_s)
         .align_y(Alignment::Center)
         .into()
