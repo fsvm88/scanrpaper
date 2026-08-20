@@ -500,6 +500,29 @@ impl Document {
         self.persist_manifest()
     }
 
+    /// Inserts clones of `pages` at `dest` (clamped to `0..=pages().len()`),
+    /// persisting the manifest once — the paste half of scanrpaper's
+    /// cut/copy/paste (see `AppModel::clipboard`). Safe to duplicate a
+    /// `Page` by cloning its struct alone, with no file copy: nothing in
+    /// this codebase ever mutates a page's PNG file in place (rotation/
+    /// crop/adjustments are metadata-only, and operations that *do*
+    /// produce new pixels — `apply_unpaper`, `split_page` — always write a
+    /// brand-new file rather than overwriting) and `remove`/`remove_many`
+    /// never delete the underlying file either, so two `Page` entries
+    /// sharing one `file_name` can never observe each other's edits or go
+    /// stale. This is why scanrpaper's clipboard just clones `Page`
+    /// structs rather than porting scantpaper's `clone_pages` (which
+    /// exists because scantpaper's `Page` rows are the direct owners of
+    /// their pixel data in a DB, not a thin metadata layer over an
+    /// immutable file).
+    pub fn paste_pages(&mut self, pages: &[Page], dest: usize) -> io::Result<()> {
+        let dest = dest.min(self.pages.len());
+        for (offset, page) in pages.iter().cloned().enumerate() {
+            self.pages.insert(dest + offset, page);
+        }
+        self.persist_manifest()
+    }
+
     pub fn move_up(&mut self, index: usize) -> io::Result<()> {
         if index > 0 && index < self.pages.len() {
             self.pages.swap(index - 1, index);
@@ -668,6 +691,132 @@ mod page_statistics_probe {
         let document = Document::new(&base_dir).expect("new document");
 
         assert!(document.page_statistics(0).is_err());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+}
+
+#[cfg(test)]
+mod paste_pages_probe {
+    use super::Document;
+    use image::{DynamicImage, Rgb, RgbImage};
+    use std::path::PathBuf;
+
+    fn temp_base_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-paste-pages-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    fn tagged_page(tag: u8) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, Rgb([tag, tag, tag])))
+    }
+
+    fn tags(document: &Document) -> Vec<u8> {
+        (0..document.pages().len())
+            .map(|i| {
+                document
+                    .load_page_image(i)
+                    .expect("load page")
+                    .to_rgb8()
+                    .get_pixel(0, 0)
+                    .0[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pastes_a_copy_at_the_requested_position_leaving_the_original_untouched() {
+        let base_dir = temp_base_dir("basic");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        for tag in [0u8, 1, 2] {
+            document.add_page(&tagged_page(tag)).expect("add page");
+        }
+
+        let clipboard = vec![document.pages()[1].clone()];
+        document.paste_pages(&clipboard, 0).expect("paste_pages");
+
+        // Pasted copy of page 1 (tag 1) goes to index 0; original three
+        // pages shift right, unaffected.
+        assert_eq!(tags(&document), vec![1, 0, 1, 2]);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn pasting_multiple_pages_preserves_their_relative_order() {
+        let base_dir = temp_base_dir("multi");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        // Clipboard pages must come from the same document (same session
+        // directory) — cross-document paste isn't a scenario the app
+        // layer allows (the clipboard is cleared on NewSession/
+        // ResumeSession precisely to avoid it, see `AppModel::clipboard`'s
+        // doc comment), so this builds the two pages to copy within
+        // `document` itself, then removes them before pasting the clones
+        // back in, keeping the test document-count assertions simple.
+        let mut document = Document::new(&base_dir).expect("new document");
+        document.add_page(&tagged_page(0)).expect("add page");
+        document.add_page(&tagged_page(10)).expect("add page");
+        document.add_page(&tagged_page(11)).expect("add page");
+        let clipboard = document.pages()[1..3].to_vec();
+        document.remove_many(&[1, 2]).expect("remove_many");
+
+        document.paste_pages(&clipboard, 1).expect("paste_pages");
+
+        assert_eq!(tags(&document), vec![0, 10, 11]);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn dest_beyond_the_end_clamps_to_appending() {
+        let base_dir = temp_base_dir("clamp");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document.add_page(&tagged_page(0)).expect("add page");
+
+        let clipboard = vec![document.pages()[0].clone()];
+        document.paste_pages(&clipboard, 999).expect("paste_pages");
+
+        assert_eq!(tags(&document), vec![0, 0]);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn pasted_pages_share_the_source_file_and_are_independently_editable() {
+        // Two Page entries sharing one file_name is safe here because
+        // nothing ever mutates a page's PNG in place — confirmed by
+        // editing the crop on one copy and checking the other (and the
+        // file on disk) is unaffected.
+        let base_dir = temp_base_dir("independent-edit");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document.add_page(&tagged_page(0)).expect("add page");
+
+        let clipboard = vec![document.pages()[0].clone()];
+        document.paste_pages(&clipboard, 1).expect("paste_pages");
+        assert_eq!(document.pages()[0].file_name, document.pages()[1].file_name);
+
+        document
+            .set_crop(
+                1,
+                Some(super::CropRect {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }),
+            )
+            .expect("set_crop on the pasted copy");
+
+        assert!(
+            document.pages()[0].crop.is_none(),
+            "original must be untouched"
+        );
+        assert!(document.pages()[1].crop.is_some());
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }

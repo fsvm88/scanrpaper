@@ -2,7 +2,9 @@
 
 use crate::config::{Config, CustomPaper, ScanProfile};
 use crate::djvu;
-use crate::document::{Adjustments, CropRect, Document, SplitDirection, find_resumable_sessions};
+use crate::document::{
+    Adjustments, CropRect, Document, Page, SplitDirection, find_resumable_sessions,
+};
 use crate::export::{self, ImageExportFormat};
 use crate::fl;
 use crate::ocr;
@@ -399,6 +401,14 @@ pub struct AppModel {
     /// equally-discoverable alternative for this first pass (see
     /// `gaps.md` #9).
     selected_pages: HashSet<usize>,
+    /// In-app cut/copy/paste clipboard (not the OS clipboard), matching
+    /// scantpaper's own `slist.clipboard`. Cloned `document::Page`
+    /// structs, not file copies — safe because nothing ever mutates a
+    /// page's PNG in place (see `Document::paste_pages`'s doc comment).
+    /// Same-session only: cleared on `NewSession`/`ResumeSession` rather
+    /// than kept around with `file_name`s pointing at a session directory
+    /// that's no longer the active one.
+    clipboard: Vec<Page>,
     /// Cached small previews, one per page, kept in sync with `document`.
     /// Reflects the full pipeline (rotation + crop + adjustments).
     thumbnails: Vec<widget::image::Handle>,
@@ -533,6 +543,9 @@ pub enum Message {
     SetBlankThreshold(f32),
     SetDarkThreshold(f32),
     DeleteSelectedPages,
+    CopySelection,
+    CutSelection,
+    PasteSelection,
     SetUnpaperOptions(UnpaperOptions),
     RunUnpaper,
     UnpaperFinished(Result<DynamicImage, AppError>),
@@ -682,6 +695,7 @@ impl cosmic::Application for AppModel {
             document,
             selected_page: None,
             selected_pages: HashSet::new(),
+            clipboard: Vec::new(),
             thumbnails: Vec::new(),
             preview: None,
             preview_size: None,
@@ -1216,6 +1230,7 @@ impl cosmic::Application for AppModel {
             .push(selection_row(
                 space_s,
                 self.selected_pages.len(),
+                self.clipboard.len(),
                 self.config.blank_threshold,
                 self.config.dark_threshold,
             ))
@@ -1938,6 +1953,7 @@ impl cosmic::Application for AppModel {
                         self.document = document;
                         self.selected_page = None;
                         self.selected_pages.clear();
+                        self.clipboard.clear();
                         self.thumbnails.clear();
                         self.preview = None;
                         self.preview_size = None;
@@ -1970,6 +1986,7 @@ impl cosmic::Application for AppModel {
                             self.selected_resumable_session = None;
                             self.selected_page = Some(0);
                             self.selected_pages.clear();
+                            self.clipboard.clear();
                             self.refresh_thumbnails();
                             self.refresh_preview();
                             self.status = fl!("status-idle");
@@ -2280,6 +2297,58 @@ impl cosmic::Application for AppModel {
                         .selected_page
                         .filter(|_| page_count > 0)
                         .map(|index| index.min(page_count - 1));
+                    self.refresh_thumbnails();
+                    self.refresh_preview();
+                }
+            }
+
+            Message::CopySelection => {
+                let mut indices: Vec<usize> = self.selected_pages.iter().copied().collect();
+                indices.sort_unstable();
+                self.clipboard = indices
+                    .into_iter()
+                    .filter_map(|index| self.document.pages().get(index).cloned())
+                    .collect();
+            }
+
+            Message::CutSelection => {
+                let mut indices: Vec<usize> = self.selected_pages.iter().copied().collect();
+                indices.sort_unstable();
+                self.clipboard = indices
+                    .iter()
+                    .filter_map(|&index| self.document.pages().get(index).cloned())
+                    .collect();
+                if !indices.is_empty() {
+                    if let Err(err) = self.document.remove_many(&indices) {
+                        self.status = fl!("status-error", message = err.to_string());
+                    }
+                    self.selected_pages.clear();
+                    let page_count = self.document.pages().len();
+                    self.selected_page = self
+                        .selected_page
+                        .filter(|_| page_count > 0)
+                        .map(|index| index.min(page_count - 1));
+                    self.refresh_thumbnails();
+                    self.refresh_preview();
+                }
+            }
+
+            Message::PasteSelection => {
+                if !self.clipboard.is_empty() {
+                    let dest = self
+                        .selected_pages
+                        .iter()
+                        .copied()
+                        .max()
+                        .map_or(self.document.pages().len(), |index| index + 1);
+                    match self.document.paste_pages(&self.clipboard, dest) {
+                        Ok(()) => {
+                            self.selected_pages = (dest..dest + self.clipboard.len()).collect();
+                        }
+                        Err(err) => {
+                            self.status = fl!("status-error", message = err.to_string());
+                        }
+                    }
                     self.refresh_thumbnails();
                     self.refresh_preview();
                 }
@@ -3743,6 +3812,7 @@ fn icon_button(
 fn selection_row(
     space_s: u16,
     selected_count: usize,
+    clipboard_count: usize,
     blank_threshold: f32,
     dark_threshold: f32,
 ) -> Element<'static, Message> {
@@ -3784,13 +3854,38 @@ fn selection_row(
         .spacing(space_s)
         .align_y(Alignment::Center);
 
-    widget::column::with_capacity(3)
+    // In-app clipboard (not the OS clipboard) — see `AppModel::clipboard`.
+    // Cut/Copy act on the bulk selection above; Paste works standalone
+    // (inserts after the highest-indexed selected page, or at the end
+    // when nothing's selected — matches scantpaper's own
+    // `paste_selection`).
+    let clipboard_row = widget::row::with_capacity(3)
+        .push(
+            widget::button::standard(fl!("cut-selection"))
+                .on_press_maybe((selected_count > 0).then_some(Message::CutSelection)),
+        )
+        .push(
+            widget::button::standard(fl!("copy-selection"))
+                .on_press_maybe((selected_count > 0).then_some(Message::CopySelection)),
+        )
+        .push(
+            widget::button::standard(fl!("paste-selection"))
+                .on_press_maybe((clipboard_count > 0).then_some(Message::PasteSelection)),
+        )
+        .spacing(space_s);
+
+    widget::column::with_capacity(4)
         .push(widget::scrollable(helpers_row).direction(
             cosmic::iced::widget::scrollable::Direction::Horizontal(
                 cosmic::iced::widget::scrollable::Scrollbar::new(),
             ),
         ))
         .push(widget::scrollable(thresholds_row).direction(
+            cosmic::iced::widget::scrollable::Direction::Horizontal(
+                cosmic::iced::widget::scrollable::Scrollbar::new(),
+            ),
+        ))
+        .push(widget::scrollable(clipboard_row).direction(
             cosmic::iced::widget::scrollable::Direction::Horizontal(
                 cosmic::iced::widget::scrollable::Scrollbar::new(),
             ),

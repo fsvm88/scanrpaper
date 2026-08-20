@@ -170,11 +170,13 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   configurable thresholds (`Config::blank_threshold`/`dark_threshold`) —
   see `engineering-log.md` #41. Further narrows `gaps.md` #9. Not
   screenshot/click-verified.
+- ✅ Cut/copy/paste in-app clipboard: `Document::paste_pages` (clones
+  `Page` structs, no file copy needed), `AppModel::clipboard`, Cut/Copy/
+  Paste buttons in the selection row — see `engineering-log.md` #42.
+  Closes `gaps.md` #9 except the two OCR-state selectors (no scanrpaper
+  equivalent to select from). Not screenshot/click-verified.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Multi-page-selection follow-up: an in-app cut/copy/paste clipboard
-  (`gaps.md` #9) — the last item in that gap besides the OCR-state
-  selectors, which have no scanrpaper equivalent to select from yet.
 - The OCR text-layer/annotation editor remains the highest-risk item (new
   interactive-canvas infrastructure *and* a document-model change
   together, per `gaps.md` #10) — scope in detail when reached.
