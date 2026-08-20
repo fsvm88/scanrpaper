@@ -214,7 +214,10 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - Batch/ADF workflows (duplex, multi-pass sessions) — still blocked on not
   having ADF hardware to verify against; SANE option wiring can follow the
   existing `describe_options` pattern once there's a way to test it.
-- Packaging (Flatpak and/or distro packages) — revisit once the feature
-  set is closer to settled.
+
+**Out of scope for now:** Packaging (Flatpak and/or distro packages) —
+removed from scope per explicit user direction, 2026-08-20 (previously
+"revisit once the feature set is closer to settled"; now not planned at
+all until the user reopens it).
 
 Phases are sequential in intent but not a hard gate — e.g., Phase 2's UI work will likely start before Phase 1 is fully polished. Update this file when a phase boundary meaningfully shifts.

@@ -29,9 +29,9 @@ scanrpaper status: only flatbed tested (no ADF hardware on hand). Resuming a pri
 
 ## 4. No undo/redo history
 
-**Status:** out-of-scope (explicit decision, Phase 3)
+**Status:** reconsidering — potentially back in scope (2026-08-20), not yet scoped or started
 scantpaper/gscan2pdf behavior: every edit (crop, threshold, rotate, unpaper, ...) is versioned in a linear undo/redo history (SQLite-backed `action_id`), so any prior state can be revisited.
-scanrpaper status: crop/rotation/brightness/contrast/negate/unsharpen/threshold are non-destructive parameters always re-applied fresh to the untouched scanned PNG (`document.rs`) — "undo" is changing a parameter back, not stepping through history. `unpaper` cleanup is the one destructive exception (it repoints the page at a new file, per `document.rs`'s `apply_unpaper`) but never destroys the original scanned file. Chosen over an undo/redo log per explicit user direction, mirroring the SQLite-vs-files call from Phase 2 (see `roadmap.md`'s Phase 3 entry) — revisit only if a real workflow need for arbitrary history surfaces.
+scanrpaper status: crop/rotation/brightness/contrast/negate/unsharpen/threshold are non-destructive parameters always re-applied fresh to the untouched scanned PNG (`document.rs`) — "undo" is changing a parameter back, not stepping through history. `unpaper` cleanup is the one destructive exception (it repoints the page at a new file, per `document.rs`'s `apply_unpaper`) but never destroys the original scanned file. Originally chosen over an undo/redo log per explicit user direction (Phase 3), mirroring the SQLite-vs-files call from Phase 2 (see `roadmap.md`'s Phase 3 entry). User has now said this could be brought in scope (2026-08-20) — reopened, but not yet re-scoped: needs a real look at what it'd touch (page-list model, image-op parameters, unpaper's destructive repoint, the new text-layer editor's per-word edits) before implementation starts. Revisit with a proper scoping pass, not a quick add-on.
 
 ## 5. unpaper: layout/double-page/mask options not exposed, no drag-to-crop
 
