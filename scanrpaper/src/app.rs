@@ -138,6 +138,10 @@ const PAPER_TOLERANCE_MM: f64 = 1.0;
 /// default on device connect — matches scantpaper's own default.
 const DEFAULT_DPI: i32 = 300;
 
+/// Size for the small toolbar icon buttons (move-page/rotate/delete/zoom)
+/// — 22 bumped 10% per explicit user direction, for better legibility.
+const ICON_SIZE: u16 = 24;
+
 /// Fallback OCR language (ISO 639-2, tesseract's own code) when no
 /// language is selected yet, and the preferred entry in `ocr_languages`
 /// when picking a default on startup.
@@ -954,6 +958,8 @@ impl cosmic::Application for AppModel {
     /// Describes the interface based on the current state of the application model.
     fn view(&self) -> Element<'_, Self::Message> {
         let space_s = cosmic::theme::spacing().space_s;
+        let space_xs = cosmic::theme::spacing().space_xs;
+        let space_xxs = cosmic::theme::spacing().space_xxs;
 
         let device_names: Vec<String> = self
             .devices
@@ -1272,18 +1278,42 @@ impl cosmic::Application for AppModel {
 
         // "Scan" at the very top of the sidebar — it's what builds the page
         // list, so it reads naturally above the list it's about to fill,
-        // rather than at the bottom next to the per-page tools.
-        // The column's own width defaults to `Shrink` — without an explicit
-        // `Length::Fill` here, the Scan button's own `.width(Length::Fill)`
-        // had nothing to fill (confirmed via an interactive screenshot: it
-        // rendered as a small pill sized to its label, not the sidebar's
-        // width), same root cause this file's `right_sidebar`/`panes`
-        // comments already document for this widget set.
+        // rather than at the bottom next to the per-page tools. Deliberately
+        // huge: this is the app's single most important action, and it
+        // should be unmissable at a glance rather than reading like just
+        // another button in the sidebar.
+        //
+        // NOT `widget::button::suggested(...).width(Length::Fill)` — that
+        // text-button builder's `.width()` setter only reaches the *inner*
+        // label row (see `text::Button`'s `From` impl, which builds that
+        // row with `.width(builder.width)` but then wraps it in
+        // `super::custom(row)`, a fresh outer button whose own width stays
+        // the default `Length::Shrink`); the clickable/background area
+        // never actually grew, confirmed by both an interactive screenshot
+        // and reading the library source after the visual fix didn't take.
+        // `widget::button::custom` is the low-level constructor whose own
+        // `.width()` really does apply to the outer widget.
         let left_sidebar = widget::column::with_capacity(5)
             .push(
-                widget::button::suggested(fl!("scan-button"))
+                // A small horizontal margin (the outer container's padding)
+                // keeps the button's rounded corners clear of the sidebar's
+                // straight edge, instead of the two meeting flush — and a
+                // small, snug inner padding (not `space_l`, which read as
+                // too tall once the button was actually huge/full-width)
+                // keeps the height to just enough buffer around the text.
+                widget::container(
+                    widget::button::custom(
+                        widget::text::title3(fl!("scan-button"))
+                            .align_x(Horizontal::Center)
+                            .width(Length::Fill),
+                    )
+                    .class(cosmic::theme::Button::Suggested)
+                    .padding(space_xxs)
                     .width(Length::Fill)
                     .on_press_maybe((!self.busy && self.can_scan()).then_some(Message::StartScan)),
+                )
+                .padding(cosmic::iced::Padding::from([0.0, f32::from(space_xs)]))
+                .width(Length::Fill),
             )
             .push(widget::text::body(fl!(
                 "page-count",
@@ -1313,9 +1343,14 @@ impl cosmic::Application for AppModel {
             .height(Length::Fill);
 
         // --- Center: current page preview ---
-        let mut center = widget::column::with_capacity(3)
-            .spacing(space_s)
-            .padding(space_s);
+        // The toolbar (Rotate/Delete + zoom) is a sibling of the scrollable
+        // image area, not a row inside it — anchoring it to the bottom of
+        // the center pane regardless of scroll position or how tall the
+        // page is, instead of floating immediately below the image
+        // (confirmed via an interactive screenshot: at anything less than
+        // "Fit" zoom, the toolbar sat wherever the image happened to end,
+        // not at a predictable spot).
+        let mut image_area = widget::column::with_capacity(1).padding(space_s);
 
         if let Some(handle) = &self.preview {
             let index = self.selected_page.unwrap_or(0);
@@ -1346,34 +1381,45 @@ impl cosmic::Application for AppModel {
                         .min(max.saturating_sub(1).max(1));
                     (self.split_direction, position)
                 });
-                center = center.push(page_overlay(
+                image_area = image_area.push(page_overlay(
                     handle, base_w, base_h, crop, scale, split_line,
                 ));
             }
-
-            // Rotate/Delete + zoom controls at the bottom of the preview,
-            // not the top — centered under the page rather than
-            // left-aligned with it.
-            center = center.push(
-                widget::container(preview_toolbar(space_s, self.selected_page, scale))
-                    .width(Length::Fill)
-                    .align_x(Horizontal::Center),
-            );
         } else {
-            center = center.push(widget::text::body(fl!("no-page-selected")));
+            image_area = image_area.push(widget::text::body(fl!("no-page-selected")));
         }
 
-        let center = widget::container(
-            widget::scrollable(center)
+        let image_scroll = widget::container(
+            widget::scrollable(image_area)
                 .direction(cosmic::iced::widget::scrollable::Direction::Both {
                     vertical: cosmic::iced::widget::scrollable::Scrollbar::new(),
                     horizontal: cosmic::iced::widget::scrollable::Scrollbar::new(),
                 })
+                .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .width(Length::FillPortion(3))
+        .width(Length::Fill)
+        .height(Length::Fill)
         .align_x(Horizontal::Center)
         .align_y(Vertical::Top);
+
+        let mut center_column = widget::column::with_capacity(2).push(image_scroll);
+        if self.preview.is_some() {
+            center_column = center_column.push(
+                widget::container(preview_toolbar(
+                    space_s,
+                    self.selected_page,
+                    self.zoom_scale(),
+                ))
+                .width(Length::Fill)
+                .padding(space_s)
+                .align_x(Horizontal::Center),
+            );
+        }
+
+        let center = widget::container(center_column)
+            .width(Length::FillPortion(3))
+            .height(Length::Fill);
 
         // --- Right sidebar (continued): per-page tools (crop/adjustments/unpaper) ---
         if let Some(_handle) = &self.preview {
@@ -4260,8 +4306,6 @@ fn move_page_row(
     selected: Option<usize>,
     page_count: usize,
 ) -> Element<'static, Message> {
-    const ICON_SIZE: u16 = 22;
-
     let sized =
         |name: &'static str, tooltip: String| icon_button(name, tooltip).icon_size(ICON_SIZE);
 
@@ -4292,8 +4336,6 @@ fn move_page_row(
 /// in one toolbar reads more clearly than splitting it between the sidebar
 /// and the preview itself.
 fn preview_toolbar(space_s: u16, selected: Option<usize>, scale: f32) -> Element<'static, Message> {
-    const ICON_SIZE: u16 = 22;
-
     let sized =
         |name: &'static str, tooltip: String| icon_button(name, tooltip).icon_size(ICON_SIZE);
 
@@ -4311,10 +4353,10 @@ fn preview_toolbar(space_s: u16, selected: Option<usize>, scale: f32) -> Element
                 .on_press_maybe(selected.map(|_| Message::DeletePage)),
         )
         .push(widget::divider::vertical::default().height(Length::Fixed(24.0)))
-        .push(widget::button::standard(fl!("zoom-out")).on_press(Message::ZoomOut))
+        .push(sized("zoom-out-symbolic", fl!("zoom-out")).on_press(Message::ZoomOut))
         .push(widget::text::body(format!("{:.0}%", scale * 100.0)))
-        .push(widget::button::standard(fl!("zoom-in")).on_press(Message::ZoomIn))
-        .push(widget::button::standard(fl!("zoom-fit")).on_press(Message::ZoomFit))
+        .push(sized("zoom-in-symbolic", fl!("zoom-in")).on_press(Message::ZoomIn))
+        .push(sized("zoom-fit-best-symbolic", fl!("zoom-fit")).on_press(Message::ZoomFit))
         .push(widget::button::standard(fl!("zoom-actual-size")).on_press(Message::ZoomActualSize))
         .spacing(space_s)
         .align_y(Alignment::Center)
