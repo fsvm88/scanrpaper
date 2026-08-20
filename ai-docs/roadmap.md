@@ -152,13 +152,18 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   real PDF-vs-DjVu keyword-separator inconsistency, noted there.
 - ✅ Per-field sticky suggestions (history dropdown) on the metadata text
   inputs — see `engineering-log.md` #36. Not click-verified.
+- ✅ Split-page dialog: single-page split (numeric position field, direction
+  toggle, live divider-line preview, no drag yet) — see
+  `engineering-log.md` #38. Closes `gaps.md` #8. No screenshot/click
+  verification this pass — no display server was available in the
+  environment at all.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Split-page dialog, multi-page-selection helpers (select odd/even/blank/
-  dark pages, cut/copy/paste), and the OCR text-layer/annotation editor are
-  the highest-risk items (new interactive-canvas or multi-select UI
-  infrastructure scanrpaper doesn't have yet) — deferred to the end of this
-  phase, scoped individually when reached rather than planned in detail now.
+- Multi-page-selection helpers (select odd/even/blank/dark pages,
+  cut/copy/paste) and the OCR text-layer/annotation editor remain the
+  highest-risk items (new interactive-canvas or multi-select UI
+  infrastructure scanrpaper doesn't have yet) — scope individually when
+  reached rather than planned in detail now.
 - Batch/ADF workflows (duplex, multi-pass sessions) — still blocked on not
   having ADF hardware to verify against; SANE option wiring can follow the
   existing `describe_options` pattern once there's a way to test it.

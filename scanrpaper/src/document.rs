@@ -54,6 +54,14 @@ impl Rotation {
     }
 }
 
+/// Which axis `Document::split_page` divides a page along.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SplitDirection {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CropRect {
     pub x: u32,
@@ -326,6 +334,88 @@ impl Document {
         self.persist_manifest()
     }
 
+    /// Splits page `index` into two at `position` along `direction`,
+    /// replacing it in place with the first half and inserting the second
+    /// half immediately after — matching scantpaper's own `do_split_page`
+    /// ordering (`request.data` inserts the new page before replacing the
+    /// original, so the split always reads left-to-right/top-to-bottom in
+    /// page order).
+    ///
+    /// Splits the page's fully-rendered image (`load_page_image` —
+    /// rotation, crop, and adjustments already applied), not the raw base
+    /// file: scantpaper's own `Page.image_object` *is* the working copy it
+    /// mutates directly, but scanrpaper deliberately keeps every transform
+    /// non-destructively layered on an untouched base PNG, so splitting
+    /// the raw file at `position` would split the wrong image whenever the
+    /// page is rotated or already cropped. Both halves are written as new
+    /// files with rotation/crop/adjustments reset to default — the same
+    /// "new baseline" pattern [`Document::apply_unpaper`] already
+    /// established, since the pixels are already fully realized in the new
+    /// files.
+    ///
+    /// `position` is clamped to `[1, axis_len - 1]` so neither half is
+    /// ever zero-sized. No text-layer split: scanrpaper stores no per-page
+    /// OCR text layer to carry over (OCR output goes straight into an
+    /// export — see `gaps.md` #8).
+    pub fn split_page(
+        &mut self,
+        index: usize,
+        direction: SplitDirection,
+        position: u32,
+    ) -> io::Result<()> {
+        if index >= self.pages.len() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such page"));
+        }
+        let image = self.load_page_image(index)?;
+        let (width, height) = (image.width(), image.height());
+        let (first, second) = match direction {
+            SplitDirection::Vertical => {
+                let position = position.clamp(1, width.saturating_sub(1).max(1));
+                (
+                    image.crop_imm(0, 0, position, height),
+                    image.crop_imm(position, 0, width - position, height),
+                )
+            }
+            SplitDirection::Horizontal => {
+                let position = position.clamp(1, height.saturating_sub(1).max(1));
+                (
+                    image.crop_imm(0, 0, width, position),
+                    image.crop_imm(0, position, width, height - position),
+                )
+            }
+        };
+
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let first_name = format!("{:04}-split-{unique}-a.png", index + 1);
+        let second_name = format!("{:04}-split-{unique}-b.png", index + 1);
+        first
+            .save(self.session_dir.join(&first_name))
+            .map_err(io::Error::other)?;
+        second
+            .save(self.session_dir.join(&second_name))
+            .map_err(io::Error::other)?;
+
+        self.pages[index] = Page {
+            file_name: first_name,
+            rotation: Rotation::None,
+            crop: None,
+            adjustments: Adjustments::default(),
+        };
+        self.pages.insert(
+            index + 1,
+            Page {
+                file_name: second_name,
+                rotation: Rotation::None,
+                crop: None,
+                adjustments: Adjustments::default(),
+            },
+        );
+        self.persist_manifest()
+    }
+
     pub fn remove(&mut self, index: usize) -> io::Result<()> {
         if index < self.pages.len() {
             self.pages.remove(index);
@@ -401,6 +491,157 @@ pub fn find_resumable_sessions(base_dir: &Path, exclude: &Path) -> Vec<PathBuf> 
 /// only stops referencing a session's directory, never deletes it.
 pub fn delete_session(session_dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(session_dir)
+}
+
+#[cfg(test)]
+mod split_page_probe {
+    use super::{Document, SplitDirection};
+    use image::{DynamicImage, Rgb, RgbImage};
+    use std::path::PathBuf;
+
+    fn temp_base_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-split-page-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    /// A plain solid-color page — content doesn't matter for tests that
+    /// only check page count/ordering, not split correctness.
+    fn solid_page(width: u32, height: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb([128, 128, 128])))
+    }
+
+    fn vertical_halves(width: u32, height: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, _y| {
+            if x < width / 2 {
+                Rgb([0, 0, 0])
+            } else {
+                Rgb([255, 255, 255])
+            }
+        }))
+    }
+
+    fn horizontal_halves(width: u32, height: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |_x, y| {
+            if y < height / 2 {
+                Rgb([0, 0, 0])
+            } else {
+                Rgb([255, 255, 255])
+            }
+        }))
+    }
+
+    #[test]
+    fn vertical_split_replaces_the_page_and_inserts_the_second_half_after_it() {
+        let base_dir = temp_base_dir("vertical");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&vertical_halves(10, 6))
+            .expect("add page");
+
+        document
+            .split_page(0, SplitDirection::Vertical, 5)
+            .expect("split_page");
+
+        assert_eq!(document.pages().len(), 2);
+        let first = document.load_page_image(0).expect("load first half");
+        let second = document.load_page_image(1).expect("load second half");
+        assert_eq!((first.width(), first.height()), (5, 6));
+        assert_eq!((second.width(), second.height()), (5, 6));
+        assert_eq!(first.to_rgb8().get_pixel(0, 0), &Rgb([0, 0, 0]));
+        assert_eq!(second.to_rgb8().get_pixel(0, 0), &Rgb([255, 255, 255]));
+        // Both halves start with no leftover rotation/crop/adjustments —
+        // the "new baseline" `apply_unpaper` already established.
+        assert!(document.pages()[0].crop.is_none());
+        assert!(document.pages()[1].crop.is_none());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn horizontal_split_divides_top_and_bottom() {
+        let base_dir = temp_base_dir("horizontal");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&horizontal_halves(6, 10))
+            .expect("add page");
+
+        document
+            .split_page(0, SplitDirection::Horizontal, 5)
+            .expect("split_page");
+
+        assert_eq!(document.pages().len(), 2);
+        let first = document.load_page_image(0).expect("load first half");
+        let second = document.load_page_image(1).expect("load second half");
+        assert_eq!((first.width(), first.height()), (6, 5));
+        assert_eq!((second.width(), second.height()), (6, 5));
+        assert_eq!(first.to_rgb8().get_pixel(0, 0), &Rgb([0, 0, 0]));
+        assert_eq!(second.to_rgb8().get_pixel(0, 0), &Rgb([255, 255, 255]));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn splitting_a_second_page_inserts_immediately_after_it_not_at_the_end() {
+        let base_dir = temp_base_dir("insert-position");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document.add_page(&solid_page(4, 4)).expect("add page 0");
+        document
+            .add_page(&vertical_halves(10, 6))
+            .expect("add page 1");
+        document.add_page(&solid_page(4, 4)).expect("add page 2");
+
+        document
+            .split_page(1, SplitDirection::Vertical, 5)
+            .expect("split_page");
+
+        assert_eq!(document.pages().len(), 4);
+        // page 0 unchanged, pages 1+2 are the split halves, page 3 is the
+        // original page 2 shifted down.
+        let split_first = document.load_page_image(1).expect("split first half");
+        let split_second = document.load_page_image(2).expect("split second half");
+        assert_eq!((split_first.width(), split_first.height()), (5, 6));
+        assert_eq!((split_second.width(), split_second.height()), (5, 6));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn position_is_clamped_so_neither_half_is_ever_zero_sized() {
+        let base_dir = temp_base_dir("clamp");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&vertical_halves(10, 6))
+            .expect("add page");
+
+        document
+            .split_page(0, SplitDirection::Vertical, 0)
+            .expect("split_page with position 0");
+
+        assert_eq!(document.pages().len(), 2);
+        let first = document.load_page_image(0).expect("load first half");
+        let second = document.load_page_image(1).expect("load second half");
+        assert_eq!(first.width(), 1, "position 0 should clamp up to 1");
+        assert_eq!(second.width(), 9);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn out_of_range_index_returns_an_error_instead_of_panicking() {
+        let base_dir = temp_base_dir("out-of-range");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+
+        assert!(document.split_page(0, SplitDirection::Vertical, 5).is_err());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
 }
 
 #[cfg(test)]

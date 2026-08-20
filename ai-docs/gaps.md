@@ -46,9 +46,9 @@ Discovered during Phase 6 interactive verification (2026-08-17): with a real `sc
 
 ## 8. Split-page dialog
 
-**Status:** open — not started
+**Status:** closed (Phase 6, 2026-08-20) — see `engineering-log.md` #38
 scantpaper/gscan2pdf behavior: `tools_menu_mixins.py`'s `split_dialog` turns one page into two. A modal dialog offers a page range (defaulting to the current selection), a vertical/horizontal direction toggle, and a position spin button (defaulting to the midpoint) whose live drag on the page canvas updates a preview divider line. On Apply, `docthread.py`'s `do_split_page` crops the source image into two halves at that position, replaces the original page in place with the first half, and inserts the second half as a new page immediately after it — any existing OCR text-layer bbox tree is cropped and split the same way rather than discarded, so a page that already has a searchable text layer keeps one on both halves. Typical use: a scanner that captures two facing book pages as one image, split back into two.
-scanrpaper status: no split functionality at all — a scanned page is always exported as-is. Needs: a way to pick a divider position (numeric field first, matching the crop-overlay precedent from `gaps.md` #5, before attempting an interactive draggable line); `document.rs` support for turning one `Page` into two (crop both halves, renumber/insert), including carrying over any OCR-related state once scanrpaper has its own text-layer model to crop (currently none — OCR output goes straight into an export, never stored per-page, so this half of the scantpaper behavior doesn't have an equivalent to preserve yet).
+scanrpaper status: single-page split (`document.rs`'s `split_page`, a right-sidebar "Split…" panel matching the crop/adjust precedent) implemented — numeric position field + live divider-line preview, no draggable divider, no page-range/multi-page batch split (scanrpaper has no multi-select yet, `gaps.md` #9), no OCR text-layer carryover (scanrpaper stores no per-page text layer at all, so there's nothing to carry).
 
 ## 9. Multi-page-selection helpers and cut/copy/paste
 

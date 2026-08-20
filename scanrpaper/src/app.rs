@@ -2,7 +2,7 @@
 
 use crate::config::{Config, CustomPaper, ScanProfile};
 use crate::djvu;
-use crate::document::{Adjustments, CropRect, Document, find_resumable_sessions};
+use crate::document::{Adjustments, CropRect, Document, SplitDirection, find_resumable_sessions};
 use crate::export::{self, ImageExportFormat};
 use crate::fl;
 use crate::ocr;
@@ -394,6 +394,12 @@ pub struct AppModel {
     /// switched from always-showing everything to one button per tool.
     show_crop_panel: bool,
     show_adjustments_panel: bool,
+    show_split_panel: bool,
+    split_direction: SplitDirection,
+    /// `None` until the user (or a direction change) sets an explicit
+    /// value — the panel then falls back to the current axis length / 2,
+    /// matching scantpaper's own `split_dialog` default.
+    split_position: Option<u32>,
     /// Whether `ocrmypdf` was found on `$PATH` at startup.
     ocr_available: bool,
     /// Installed tesseract language codes (`ocr::list_languages`).
@@ -475,6 +481,10 @@ pub enum Message {
     ToggleUnpaperPanel,
     ToggleCropPanel,
     ToggleAdjustmentsPanel,
+    ToggleSplitPanel,
+    SetSplitDirection(SplitDirection),
+    SetSplitPosition(u32),
+    SplitPage,
     SetUnpaperOptions(UnpaperOptions),
     RunUnpaper,
     UnpaperFinished(Result<DynamicImage, AppError>),
@@ -632,6 +642,9 @@ impl cosmic::Application for AppModel {
             unpaper_available: unpaper::is_available(),
             unpaper_options: UnpaperOptions::default(),
             show_unpaper_panel: false,
+            show_split_panel: false,
+            split_direction: SplitDirection::Vertical,
+            split_position: None,
             show_crop_panel: false,
             show_adjustments_panel: false,
             ocr_available: ocr::is_available(),
@@ -1176,7 +1189,20 @@ impl cosmic::Application for AppModel {
                     width: base_w,
                     height: base_h,
                 });
-                center = center.push(crop_overlay(handle, base_w, base_h, crop, scale));
+                let split_line = self.show_split_panel.then(|| {
+                    let max = match self.split_direction {
+                        SplitDirection::Vertical => base_w,
+                        SplitDirection::Horizontal => base_h,
+                    };
+                    let position = self
+                        .split_position
+                        .unwrap_or(max / 2)
+                        .min(max.saturating_sub(1).max(1));
+                    (self.split_direction, position)
+                });
+                center = center.push(page_overlay(
+                    handle, base_w, base_h, crop, scale, split_line,
+                ));
             }
 
             // Zoom controls at the bottom of the preview, not the top —
@@ -1243,6 +1269,29 @@ impl cosmic::Application for AppModel {
                 if self.show_adjustments_panel {
                     right_sidebar =
                         right_sidebar.push(adjustments_panel(space_s, page.adjustments));
+                }
+
+                right_sidebar = right_sidebar.push(section_toggle(
+                    fl!("split-section"),
+                    Message::ToggleSplitPanel,
+                ));
+                if self.show_split_panel
+                    && let Ok((width, height)) = self.document.rotated_dimensions(index)
+                {
+                    let max = match self.split_direction {
+                        SplitDirection::Vertical => width,
+                        SplitDirection::Horizontal => height,
+                    };
+                    let position = self
+                        .split_position
+                        .unwrap_or(max / 2)
+                        .min(max.saturating_sub(1).max(1));
+                    right_sidebar = right_sidebar.push(split_controls_row(
+                        space_s,
+                        self.split_direction,
+                        position,
+                        max,
+                    ));
                 }
 
                 if self.unpaper_available {
@@ -2031,6 +2080,54 @@ impl cosmic::Application for AppModel {
 
             Message::ToggleAdjustmentsPanel => {
                 self.show_adjustments_panel = !self.show_adjustments_panel;
+            }
+
+            Message::ToggleSplitPanel => {
+                self.show_split_panel = !self.show_split_panel;
+            }
+
+            Message::SetSplitDirection(direction) => {
+                self.split_direction = direction;
+                // Clamp any explicit position into the new axis's range
+                // rather than resetting it — matches scantpaper's
+                // `changed_split_direction`, which only changes the spin
+                // button's range on a direction switch.
+                if let (Some(position), Some(index)) = (self.split_position, self.selected_page)
+                    && let Ok((width, height)) = self.document.rotated_dimensions(index)
+                {
+                    let max = match direction {
+                        SplitDirection::Vertical => width,
+                        SplitDirection::Horizontal => height,
+                    };
+                    self.split_position = Some(position.min(max.saturating_sub(1).max(1)));
+                }
+            }
+
+            Message::SetSplitPosition(position) => {
+                self.split_position = Some(position);
+            }
+
+            Message::SplitPage => {
+                if let Some(index) = self.selected_page {
+                    let position = self.split_position.unwrap_or_else(|| {
+                        self.document
+                            .rotated_dimensions(index)
+                            .map(|(width, height)| match self.split_direction {
+                                SplitDirection::Vertical => width / 2,
+                                SplitDirection::Horizontal => height / 2,
+                            })
+                            .unwrap_or(0)
+                    });
+                    if let Err(err) =
+                        self.document
+                            .split_page(index, self.split_direction, position)
+                    {
+                        self.status = fl!("status-error", message = err.to_string());
+                    }
+                    self.split_position = None;
+                    self.refresh_thumbnails();
+                    self.refresh_preview();
+                }
             }
 
             Message::SetUnpaperOptions(options) => {
@@ -3624,15 +3721,20 @@ fn to_thumbnail_handle(image: &DynamicImage) -> widget::image::Handle {
 }
 
 /// The page preview at a fixed display width, with the current crop
-/// rectangle drawn on top (scaled from image-pixel space to display
-/// space) — a live, non-interactive visual check for the numeric crop
-/// inputs below it. No drag/pointer handling.
-fn crop_overlay(
+/// rectangle and (when the split panel is open) a divider line drawn on
+/// top (scaled from image-pixel space to display space) — a live,
+/// non-interactive visual check for the numeric crop/split inputs beside
+/// it. No drag/pointer handling for either overlay. Both share one
+/// `Stack` (rather than each building their own `Stack` around a second
+/// copy of the image) since two separately-stacked images would render
+/// the page twice, once per overlay.
+fn page_overlay(
     handle: &widget::image::Handle,
     base_w: u32,
     base_h: u32,
     crop: CropRect,
     scale: f32,
+    split_line: Option<(SplitDirection, u32)>,
 ) -> Element<'static, Message> {
     let display_w = base_w as f32 * scale;
     let display_h = base_h as f32 * scale;
@@ -3655,7 +3757,7 @@ fn crop_overlay(
         ..Default::default()
     });
 
-    let positioned = cosmic::iced::widget::container(rect)
+    let positioned_crop = cosmic::iced::widget::container(rect)
         .width(Length::Fixed(display_w))
         .height(Length::Fixed(display_h))
         .padding(cosmic::iced::Padding {
@@ -3665,7 +3767,47 @@ fn crop_overlay(
             bottom: 0.0,
         });
 
-    Stack::new().push(image_widget).push(positioned).into()
+    let mut stack = Stack::new().push(image_widget).push(positioned_crop);
+
+    if let Some((direction, position)) = split_line {
+        const LINE_THICKNESS: f32 = 2.0;
+        let position = position as f32 * scale;
+        let line = cosmic::iced::widget::container(widget::Space::new()).style(|_theme| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Color::from_rgb(0.2, 0.6, 1.0).into()),
+                ..Default::default()
+            }
+        });
+        let (line, padding) = match direction {
+            SplitDirection::Vertical => (
+                line.width(Length::Fixed(LINE_THICKNESS))
+                    .height(Length::Fixed(display_h)),
+                cosmic::iced::Padding {
+                    top: 0.0,
+                    left: position,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            ),
+            SplitDirection::Horizontal => (
+                line.width(Length::Fixed(display_w))
+                    .height(Length::Fixed(LINE_THICKNESS)),
+                cosmic::iced::Padding {
+                    top: position,
+                    left: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                },
+            ),
+        };
+        let positioned_line = cosmic::iced::widget::container(line)
+            .width(Length::Fixed(display_w))
+            .height(Length::Fixed(display_h))
+            .padding(padding);
+        stack = stack.push(positioned_line);
+    }
+
+    stack.into()
 }
 
 /// Numeric x/y/width/height crop controls, clamped to the page's rotated
@@ -3734,6 +3876,61 @@ fn crop_controls_row(
         .push(xy_row)
         .push(wh_row)
         .push(widget::button::standard(fl!("clear-crop")).on_press(Message::ClearCrop))
+        .spacing(space_s)
+        .into()
+}
+
+/// Direction toggle + position `spin_button` for the split panel, mirroring
+/// `crop_controls_row`'s numeric-field-first approach (see `gaps.md` #8) —
+/// no draggable divider yet, just the live `page_overlay` line plus this.
+/// `max` is the current axis length (page width for `Vertical`, height for
+/// `Horizontal`), already resolved by the caller since it depends on which
+/// direction is selected.
+fn split_controls_row(
+    space_s: u16,
+    direction: SplitDirection,
+    position: u32,
+    max: u32,
+) -> Element<'static, Message> {
+    let direction_row = widget::row::with_capacity(2)
+        .push(
+            widget::button::standard(fl!("split-vertical"))
+                .class(if direction == SplitDirection::Vertical {
+                    cosmic::theme::Button::Suggested
+                } else {
+                    cosmic::theme::Button::Standard
+                })
+                .on_press(Message::SetSplitDirection(SplitDirection::Vertical)),
+        )
+        .push(
+            widget::button::standard(fl!("split-horizontal"))
+                .class(if direction == SplitDirection::Horizontal {
+                    cosmic::theme::Button::Suggested
+                } else {
+                    cosmic::theme::Button::Standard
+                })
+                .on_press(Message::SetSplitDirection(SplitDirection::Horizontal)),
+        )
+        .spacing(space_s);
+
+    let position_row = widget::row::with_capacity(2)
+        .push(widget::text::body(fl!("split-position")))
+        .push(widget::spin_button(
+            position.to_string(),
+            "split position",
+            position,
+            10,
+            1,
+            max.saturating_sub(1).max(1),
+            Message::SetSplitPosition,
+        ))
+        .spacing(space_s)
+        .align_y(Alignment::Center);
+
+    widget::column::with_capacity(3)
+        .push(direction_row)
+        .push(position_row)
+        .push(widget::button::standard(fl!("split-apply")).on_press(Message::SplitPage))
         .spacing(space_s)
         .into()
 }
