@@ -284,3 +284,47 @@ scanrpaper status: three small user-reported issues fixed in one pass, following
 3. **OCR language dropdown "takes a long time to display choices."** Root cause: `AppModel::init()` called `ocr::list_languages()` — a `tesseract --list-langs` subprocess — synchronously, before the window is even shown, blocking the entire app's startup on it (not just the dropdown's own render). Measured `<10ms` on this dev machine, but the blocking-on-any-machine's-tesseract-install shape was the real bug regardless of local timing — an install with many language packs, a slower disk, or a busier machine could make this stall startup for seconds with no feedback. Fixed the same way `RefreshDevices` already handles `sane::list_devices`: a new `Message::OcrLanguagesLoaded(Result<Vec<String>, AppError>)`, `init()` now issues it as a `cosmic::task::future`-wrapped `tokio::task::spawn_blocking(ocr::list_languages)` batched alongside the title/device-refresh startup tasks instead of calling it inline. The default-selection logic (prefer `DEFAULT_OCR_LANGUAGE`, else the first entry, else none) was extracted into a small pure `default_ocr_language_index` so it's unit-testable independent of the message-passing plumbing around it.
 
 Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` all clean, 47 tests total (up from 43). New: `document::resumable_sessions_probe::delete_session_removes_the_directory_and_its_contents` (creates a session with a manifest and a page file, deletes it, confirms the directory is gone); `app::ocr_language_selection_probe` (3 tests) covering `default_ocr_language_index`'s three branches — default-present, default-missing-falls-back-to-first, empty-list. A pre-scan `cosmic-screenshot` against the `sane-test` fixture backend confirms all three fixes render correctly together: the Resume/Delete button pair next to the resumable-sessions dropdown, "No profiles exist" in place of the empty profile dropdown, and the OCR language dropdown already showing "eng" moments after launch (device dropdown was also populated by then, from the pre-existing `RefreshDevices` task racing the same startup batch) — confirming the async load doesn't block the window from appearing or from finishing quickly. Not click-verified: actually clicking Delete through to the confirmation dialog and confirming the directory is gone from disk (same standing `ydotool` pointer-click limitation noted throughout this phase) — the deletion logic itself has direct unit coverage instead.
+
+## 33. Resume-dropdown session count + Wayland dropdown popup fix
+
+**Status:** closed (Phase 6, 2026-08-19) — user-reported UI issues, not `gaps.md` items
+
+Two small fixes landed back-to-back the same evening, both purely UI plumbing with no logic-layer change (test count stayed at 47 for both).
+
+1. **Crashed-session count folded into the dropdown's own placeholder.** Previously a separate label sat next to the resume dropdown; reworded "No crashed session" → "No previous sessions" and, when sessions exist, the dropdown's placeholder itself now reads "N previous session(s) detected" instead of a sibling label doing that job — one fewer widget, one less place for the count and the dropdown to visually drift apart.
+
+2. **Dropdowns needing repeated clicks to open under Wayland.** Root cause, confirmed interactively: `widget::dropdown()` renders its popup as an in-scene iced overlay, and iced routes pointer input to it indirectly rather than through the Wayland compositor directly — this manifested as needing several clicks to open and inconsistent closing. Every dropdown in the app (device/mode/resolution, paper size, sessions, TIFF compression) switched to `widget::dropdown::popup_dropdown()`, which opens a real layer-shell popup surface instead — the same pattern already used elsewhere in the cosmic-epoch app fleet. Requires forwarding `cosmic::surface::Action` through a new `Message::Surface` variant, matching how cosmic-settings wires the same widget.
+
+Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` clean, 47 tests unchanged (no behavioral/logic change). Not independently screenshot/click-verified this catch-up pass (see #36 below for the pass covering the rest of this run) — the Wayland click-repeat fix in particular was confirmed by the user interactively at the time, not by an automated or screenshot check, so there's no artifact to point to here beyond the commit itself.
+
+## 34. Move New Session to the top bar, Scan to the left sidebar
+
+**Status:** closed (Phase 6, 2026-08-19) — ergonomics follow-up to #31
+
+"New Session" moved next to the resume-sessions dropdown in the top bar (styled `suggested`/blue, since it's session-management like its neighbor) rather than sitting in the left sidebar above the page list. "Scan" took its place at the top of the left sidebar, filling the sidebar's width, since it's the action that actually populates the page list the sidebar shows. "Refresh" (the device list) picked up cosmic's dedicated warning-button palette (`Button::Custom`, the same out-of-palette pattern `cosmic-files` uses, since no existing `theme::Button` variant exposes that color) so it reads as "device list is about to change" rather than a plain/primary action.
+
+Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` clean, 47 tests unchanged (pure layout move, no logic change). Not independently screenshot-verified this catch-up pass.
+
+## 35. Per-format export modals; PDF/DjVu document metadata
+
+**Status:** closed (Phase 6, 2026-08-19) — adds document metadata, a gap relative to scantpaper's save dialog
+
+Pressing a format button in the top-bar export-quick-row (PDF/TIFF/PNG/JPEG/DjVu/Text) now opens that format's settings modal via the existing `dialog()` hook (same mechanism the confirm/paper-size dialogs already use) instead of exporting immediately against whatever the right sidebar happened to hold. PDF and DjVu share one "Document" modal — they share the new metadata fields and there's nothing PDF-specific enough to justify a second near-identical dialog, so its two format buttons stand in for `dialog()`'s usual single action slot. The right sidebar now holds only page-scoped tools (crop/adjustments/unpaper) and OCR, since those aren't export-format-specific.
+
+Every setting surfaced in a modal (filename template, JPEG quality, TIFF compression, PDF downsample/encrypt-enabled, view-after-export, and the new metadata fields) now lives on `Config` and persists via `write_entry` instead of resetting to a hardcoded default each launch — the PDF encrypt password is the deliberate exception, kept session-only rather than persisted to disk in plaintext.
+
+Adds PDF/DjVu metadata (Title/Author/Subject/Keywords). `printpdf` already exposes `with_title`/`with_author`/`with_subject`/`with_keywords` on `PdfDocument`, so the PDF side needed no new dependency; DjVu metadata goes through `djvused`'s `set-meta` command, the same select-then-shell-out pattern the existing text-layer embedding already uses. Closes the "no document-metadata UI at all" gap `engineering-log.md` #17 had noted as the reason filename templating stayed strftime-only (the `%D`-prefixed metadata codes scantpaper supports are still not wired up — filename templating itself is unchanged by this entry).
+
+Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` clean, 47 tests unchanged — this is new UI/config plumbing and two small shell-outs (`djvused set-meta`, `printpdf`'s builder calls) rather than new parseable logic; the existing `djvu_pipeline_probe`/format-matrix tests weren't extended to assert metadata round-trips this pass, which is a real coverage gap worth closing (confirm `djvudump`/`pdfinfo` show the metadata that was typed in) before trusting this beyond "it compiles and doesn't crash." Not screenshot/click-verified this catch-up pass.
+
+## 36. Per-field suggestions for the metadata text inputs
+
+**Status:** closed (Phase 6, 2026-08-19) — polish on top of #35
+
+Title/Author/Subject/Keywords each keep a sticky, deduplicated history of previously-used values (most-recent first, capped at 10 in `Config`), recorded when an export actually fires rather than on every keystroke. While typing, a filtered dropdown of matching past values appears below the field — the same idea as scantpaper's own per-field entry-completion.
+
+No standalone autocomplete-text-input widget exists in libcosmic, so this composes two already-proven widgets: `text_input` for typing, and `popup_dropdown` (the Wayland layer-shell variant from #33, not the in-scene `dropdown()` overlay) for picking a suggestion, which fires the same message the text input's own `on_input` uses.
+
+Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` clean, 47 tests unchanged (new `Config` fields and pure UI composition, no new testable logic beyond what's already covered). Not screenshot/click-verified this catch-up pass — worth a hands-on look at the suggestion dropdown's positioning/filtering next time the opportunity comes up, alongside #28's still-outstanding paper-size-editor click-through and #35's metadata round-trip gap above.
+
+**Catch-up note (2026-08-20 resume):** entries #33-#36 were written retroactively — `session-state.md` had gone 5 commits stale (all landed same-evening, 2026-08-19 22:33-23:54, working tree already clean at resume time). `./scripts/ci.sh` reconfirmed clean (47 tests, unchanged) before writing these entries. No code changed in this catch-up pass, only docs.

@@ -136,6 +136,20 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   settings + resume/quick-export clusters, dedup'd right sidebar with
   collapsed-by-default Crop…/Adjust… panels — see `engineering-log.md`
   #31. Not a parity-gap item; an ergonomics pass, not yet click-verified.
+- ✅ Session deletion, empty-dropdown placeholders, async OCR-language
+  load — three user-reported fixes — see `engineering-log.md` #32.
+- ✅ Resume-dropdown session count folded into its placeholder text, and
+  every dropdown switched to `popup_dropdown()` to fix repeated-click-to-open
+  under Wayland — see `engineering-log.md` #33.
+- ✅ "New Session" moved to the top bar, "Scan" to the left sidebar — see
+  `engineering-log.md` #34.
+- ✅ Per-format export settings modals (PDF/TIFF/PNG/JPEG/DjVu/Text), plus
+  PDF/DjVu document metadata (Title/Author/Subject/Keywords) — see
+  `engineering-log.md` #35. Closes the "no document-metadata UI" gap noted
+  in #17; metadata round-trip (does `pdfinfo`/`djvudump` actually show what
+  was typed) not yet test-covered.
+- ✅ Per-field sticky suggestions (history dropdown) on the metadata text
+  inputs — see `engineering-log.md` #36. Not click-verified.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Split-page dialog, multi-page-selection helpers (select odd/even/blank/
