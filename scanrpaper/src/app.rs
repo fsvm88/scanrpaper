@@ -19,7 +19,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, icon, menu};
 use image::DynamicImage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -149,6 +149,30 @@ fn default_ocr_language_index(languages: &[String]) -> Option<usize> {
         .iter()
         .position(|lang| lang == DEFAULT_OCR_LANGUAGE)
         .or(if languages.is_empty() { None } else { Some(0) })
+}
+
+/// Indices of the odd-numbered pages in a `page_count`-page document,
+/// 1-based — matching scantpaper's own `select_odd_even` (page 1, index
+/// 0, is odd). See `Message::SelectOddPages`.
+fn odd_page_indices(page_count: usize) -> HashSet<usize> {
+    (0..page_count)
+        .filter(|index| (index + 1) % 2 == 1)
+        .collect()
+}
+
+/// The even-numbered counterpart to [`odd_page_indices`].
+fn even_page_indices(page_count: usize) -> HashSet<usize> {
+    (0..page_count)
+        .filter(|index| (index + 1) % 2 == 0)
+        .collect()
+}
+
+/// Every index in `0..page_count` not currently in `selected` — the
+/// bulk-selection "Invert" helper (`Message::InvertSelection`).
+fn inverted_selection(page_count: usize, selected: &HashSet<usize>) -> HashSet<usize> {
+    (0..page_count)
+        .filter(|index| !selected.contains(index))
+        .collect()
 }
 
 /// The `PAPER_FORMATS` + `custom_papers` entries that fit within
@@ -360,8 +384,21 @@ pub struct AppModel {
     status: String,
     /// The current multi-page scan session.
     document: Document,
-    /// Index into `document.pages()` of the page shown in the main preview.
+    /// Index into `document.pages()` of the page shown in the main preview
+    /// and acted on by the per-page tools (crop/adjust/split/rotate) —
+    /// "the active page." Distinct from `selected_pages` below: clicking a
+    /// thumbnail's image sets this without touching the bulk selection, so
+    /// bulk operations (delete-selected, select-odd/even/invert) never
+    /// interfere with which page the tools panel is showing.
     selected_page: Option<usize>,
+    /// Indices checked for a bulk operation (currently just delete) via
+    /// each thumbnail's own checkbox, or the select-all/none/invert/odd/
+    /// even helpers. No ctrl/shift-click chording — iced's click events
+    /// don't expose modifier state to a `widget::button::on_press` closure
+    /// without extra plumbing, so a per-thumbnail checkbox is the simpler,
+    /// equally-discoverable alternative for this first pass (see
+    /// `gaps.md` #9).
+    selected_pages: HashSet<usize>,
     /// Cached small previews, one per page, kept in sync with `document`.
     /// Reflects the full pipeline (rotation + crop + adjustments).
     thumbnails: Vec<widget::image::Handle>,
@@ -485,6 +522,13 @@ pub enum Message {
     SetSplitDirection(SplitDirection),
     SetSplitPosition(u32),
     SplitPage,
+    ToggleSelectPage(usize),
+    SelectAllPages,
+    SelectNoPages,
+    InvertSelection,
+    SelectOddPages,
+    SelectEvenPages,
+    DeleteSelectedPages,
     SetUnpaperOptions(UnpaperOptions),
     RunUnpaper,
     UnpaperFinished(Result<DynamicImage, AppError>),
@@ -633,6 +677,7 @@ impl cosmic::Application for AppModel {
             status: fl!("status-idle"),
             document,
             selected_page: None,
+            selected_pages: HashSet::new(),
             thumbnails: Vec::new(),
             preview: None,
             preview_size: None,
@@ -1117,30 +1162,44 @@ impl cosmic::Application for AppModel {
         right_sidebar = right_sidebar.push(widget::text::body(self.status.clone()));
 
         // --- Left sidebar: page thumbnails ---
+        // Each row pairs a bulk-selection checkbox with the existing
+        // click-to-preview thumbnail button — see `selected_pages`'s doc
+        // comment for why this is a separate control rather than
+        // ctrl/shift-click on the thumbnail itself.
         let mut thumbnail_list = widget::column::with_capacity(self.thumbnails.len())
             .spacing(space_s)
             .padding(space_s);
         for (index, handle) in self.thumbnails.iter().enumerate() {
             let is_selected = self.selected_page == Some(index);
+            let is_checked = self.selected_pages.contains(&index);
             thumbnail_list = thumbnail_list.push(
-                widget::button::custom(
-                    widget::image(handle.clone())
-                        .width(Length::Fixed(THUMBNAIL_SIZE as f32))
-                        .height(Length::Fixed(THUMBNAIL_SIZE as f32)),
-                )
-                .class(if is_selected {
-                    cosmic::theme::Button::Suggested
-                } else {
-                    cosmic::theme::Button::Standard
-                })
-                .on_press(Message::SelectPage(index)),
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::checkbox(is_checked)
+                            .on_toggle(move |_| Message::ToggleSelectPage(index)),
+                    )
+                    .push(
+                        widget::button::custom(
+                            widget::image(handle.clone())
+                                .width(Length::Fixed(THUMBNAIL_SIZE as f32))
+                                .height(Length::Fixed(THUMBNAIL_SIZE as f32)),
+                        )
+                        .class(if is_selected {
+                            cosmic::theme::Button::Suggested
+                        } else {
+                            cosmic::theme::Button::Standard
+                        })
+                        .on_press(Message::SelectPage(index)),
+                    )
+                    .spacing(space_s)
+                    .align_y(Alignment::Center),
             );
         }
 
         // "Scan" at the very top of the sidebar — it's what builds the page
         // list, so it reads naturally above the list it's about to fill,
         // rather than at the bottom next to the per-page tools.
-        let left_sidebar = widget::column::with_capacity(4)
+        let left_sidebar = widget::column::with_capacity(5)
             .push(
                 widget::button::suggested(fl!("scan-button"))
                     .width(Length::Fill)
@@ -1150,6 +1209,7 @@ impl cosmic::Application for AppModel {
                 "page-count",
                 count = self.document.pages().len()
             )))
+            .push(selection_row(space_s, self.selected_pages.len()))
             .push(widget::scrollable(thumbnail_list).height(Length::Fill))
             .spacing(space_s);
 
@@ -1816,6 +1876,11 @@ impl cosmic::Application for AppModel {
                     }
                     let page_count = self.document.pages().len();
                     self.selected_page = (page_count > 0).then(|| index.min(page_count - 1));
+                    // Any single-page reorder invalidates the bulk
+                    // selection's indices (see `selected_pages`'s doc
+                    // comment) — cleared rather than re-indexed, to keep
+                    // this simple for a first pass.
+                    self.selected_pages.clear();
                     self.refresh_thumbnails();
                     self.refresh_preview();
                 }
@@ -1827,6 +1892,7 @@ impl cosmic::Application for AppModel {
                         self.status = fl!("status-error", message = err.to_string());
                     }
                     self.selected_page = Some(index.saturating_sub(1));
+                    self.selected_pages.clear();
                     self.refresh_thumbnails();
                     self.refresh_preview();
                 }
@@ -1839,6 +1905,7 @@ impl cosmic::Application for AppModel {
                     }
                     self.selected_page =
                         Some((index + 1).min(self.document.pages().len().saturating_sub(1)));
+                    self.selected_pages.clear();
                     self.refresh_thumbnails();
                     self.refresh_preview();
                 }
@@ -1861,6 +1928,7 @@ impl cosmic::Application for AppModel {
                         }
                         self.document = document;
                         self.selected_page = None;
+                        self.selected_pages.clear();
                         self.thumbnails.clear();
                         self.preview = None;
                         self.preview_size = None;
@@ -1892,6 +1960,7 @@ impl cosmic::Application for AppModel {
                             self.resumable_sessions.retain(|dir| *dir != session_dir);
                             self.selected_resumable_session = None;
                             self.selected_page = Some(0);
+                            self.selected_pages.clear();
                             self.refresh_thumbnails();
                             self.refresh_preview();
                             self.status = fl!("status-idle");
@@ -2125,6 +2194,51 @@ impl cosmic::Application for AppModel {
                         self.status = fl!("status-error", message = err.to_string());
                     }
                     self.split_position = None;
+                    self.selected_pages.clear();
+                    self.refresh_thumbnails();
+                    self.refresh_preview();
+                }
+            }
+
+            Message::ToggleSelectPage(index) => {
+                if !self.selected_pages.remove(&index) {
+                    self.selected_pages.insert(index);
+                }
+            }
+
+            Message::SelectAllPages => {
+                self.selected_pages = (0..self.document.pages().len()).collect();
+            }
+
+            Message::SelectNoPages => {
+                self.selected_pages.clear();
+            }
+
+            Message::InvertSelection => {
+                self.selected_pages =
+                    inverted_selection(self.document.pages().len(), &self.selected_pages);
+            }
+
+            Message::SelectOddPages => {
+                self.selected_pages = odd_page_indices(self.document.pages().len());
+            }
+
+            Message::SelectEvenPages => {
+                self.selected_pages = even_page_indices(self.document.pages().len());
+            }
+
+            Message::DeleteSelectedPages => {
+                if !self.selected_pages.is_empty() {
+                    let indices: Vec<usize> = self.selected_pages.iter().copied().collect();
+                    if let Err(err) = self.document.remove_many(&indices) {
+                        self.status = fl!("status-error", message = err.to_string());
+                    }
+                    self.selected_pages.clear();
+                    let page_count = self.document.pages().len();
+                    self.selected_page = self
+                        .selected_page
+                        .filter(|_| page_count > 0)
+                        .map(|index| index.min(page_count - 1));
                     self.refresh_thumbnails();
                     self.refresh_preview();
                 }
@@ -3286,6 +3400,55 @@ mod ocr_language_selection_probe {
     }
 }
 
+#[cfg(test)]
+mod page_selection_probe {
+    use super::{even_page_indices, inverted_selection, odd_page_indices};
+    use std::collections::HashSet;
+
+    #[test]
+    fn odd_pages_are_1_based_so_index_0_is_odd() {
+        assert_eq!(odd_page_indices(5), HashSet::from([0, 2, 4]));
+    }
+
+    #[test]
+    fn even_pages_are_the_complement_within_the_document() {
+        assert_eq!(even_page_indices(5), HashSet::from([1, 3]));
+    }
+
+    #[test]
+    fn odd_and_even_partition_every_page_with_no_overlap() {
+        let odd = odd_page_indices(7);
+        let even = even_page_indices(7);
+        assert!(odd.is_disjoint(&even));
+        assert_eq!(odd.union(&even).count(), 7);
+    }
+
+    #[test]
+    fn empty_document_selects_nothing_for_either_parity() {
+        assert!(odd_page_indices(0).is_empty());
+        assert!(even_page_indices(0).is_empty());
+    }
+
+    #[test]
+    fn invert_selects_exactly_the_complement() {
+        let selected = HashSet::from([0, 2]);
+        assert_eq!(inverted_selection(5, &selected), HashSet::from([1, 3, 4]));
+    }
+
+    #[test]
+    fn inverting_an_empty_selection_selects_every_page() {
+        assert_eq!(
+            inverted_selection(3, &HashSet::new()),
+            HashSet::from([0, 1, 2])
+        );
+    }
+
+    #[test]
+    fn inverting_a_full_selection_selects_nothing() {
+        assert!(inverted_selection(3, &HashSet::from([0, 1, 2])).is_empty());
+    }
+}
+
 /// A hidden, PID-unique temp path next to `path` (same directory, so the
 /// later `rename` is atomic on the same filesystem).
 fn temp_sibling_path(path: &Path, suffix: &str) -> PathBuf {
@@ -3526,6 +3689,38 @@ fn icon_button(
     tooltip: String,
 ) -> widget::button::IconButton<'static, Message> {
     widget::button::icon(icon::from_name(name)).tooltip(tooltip)
+}
+
+/// Bulk-selection helpers (all/none/invert/odd/even) plus a bulk-delete
+/// button, above the thumbnail list they act on — separate from
+/// `page_ops_row`'s single-page rotate/move/delete, which keeps acting on
+/// `selected_page` only. Text buttons, not icons: the bundled Cosmic icon
+/// theme only ships `edit-select-all-symbolic`, not equivalents for
+/// none/invert/odd/even, and relying on icons that may not resolve on
+/// every user's system was judged worse than short text labels for a
+/// first pass (see `gaps.md` #9).
+fn selection_row(space_s: u16, selected_count: usize) -> Element<'static, Message> {
+    let helpers_row = widget::row::with_capacity(5)
+        .push(widget::button::standard(fl!("select-all")).on_press(Message::SelectAllPages))
+        .push(widget::button::standard(fl!("select-none")).on_press(Message::SelectNoPages))
+        .push(widget::button::standard(fl!("select-invert")).on_press(Message::InvertSelection))
+        .push(widget::button::standard(fl!("select-odd")).on_press(Message::SelectOddPages))
+        .push(widget::button::standard(fl!("select-even")).on_press(Message::SelectEvenPages))
+        .spacing(space_s);
+
+    widget::column::with_capacity(2)
+        .push(widget::scrollable(helpers_row).direction(
+            cosmic::iced::widget::scrollable::Direction::Horizontal(
+                cosmic::iced::widget::scrollable::Scrollbar::new(),
+            ),
+        ))
+        .push(
+            widget::button::destructive(fl!("delete-selected", count = selected_count))
+                .width(Length::Fill)
+                .on_press_maybe((selected_count > 0).then_some(Message::DeleteSelectedPages)),
+        )
+        .spacing(space_s)
+        .into()
 }
 
 /// Rotate/reorder/delete for the selected page — grouped with the page list

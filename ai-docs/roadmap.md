@@ -158,13 +158,20 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   screenshot-verified once a display became available later the same
   session; the Split… panel itself is still not click-verified
   (`ydotoold` not running, needs root).
+- ✅ Multi-page-selection core: per-thumbnail checkbox multi-select
+  (separate from the single "active page"), select all/none/invert/odd/
+  even, bulk delete — see `engineering-log.md` #39. Partially closes
+  `gaps.md` #9 (user-scoped: blank/dark-page analysis, OCR-state
+  selectors, and cut/copy/paste deliberately deferred). Not
+  screenshot/click-verified — a `cosmic-screenshot` attempt hung this
+  session even with a live display.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
-- Multi-page-selection helpers (select odd/even/blank/dark pages,
-  cut/copy/paste) and the OCR text-layer/annotation editor remain the
-  highest-risk items (new interactive-canvas or multi-select UI
-  infrastructure scanrpaper doesn't have yet) — scope individually when
-  reached rather than planned in detail now.
+- Multi-page-selection follow-ups: blank/dark-page image-analysis
+  selectors, and an in-app cut/copy/paste clipboard (`gaps.md` #9).
+- The OCR text-layer/annotation editor remains the highest-risk item (new
+  interactive-canvas infrastructure *and* a document-model change
+  together, per `gaps.md` #10) — scope in detail when reached.
 - Batch/ADF workflows (duplex, multi-pass sessions) — still blocked on not
   having ADF hardware to verify against; SANE option wiring can follow the
   existing `describe_options` pattern once there's a way to test it.

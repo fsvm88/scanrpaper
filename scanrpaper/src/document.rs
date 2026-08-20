@@ -423,6 +423,23 @@ impl Document {
         self.persist_manifest()
     }
 
+    /// Removes every page at an index in `indices` (out-of-range indices
+    /// ignored), persisting the manifest once rather than once per page —
+    /// the bulk-selection counterpart to [`Document::remove`]. Removes
+    /// highest-index-first internally so earlier removals never shift the
+    /// meaning of an index still queued for removal.
+    pub fn remove_many(&mut self, indices: &[usize]) -> io::Result<()> {
+        let mut sorted: Vec<usize> = indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        for &index in sorted.iter().rev() {
+            if index < self.pages.len() {
+                self.pages.remove(index);
+            }
+        }
+        self.persist_manifest()
+    }
+
     pub fn move_up(&mut self, index: usize) -> io::Result<()> {
         if index > 0 && index < self.pages.len() {
             self.pages.swap(index - 1, index);
@@ -491,6 +508,95 @@ pub fn find_resumable_sessions(base_dir: &Path, exclude: &Path) -> Vec<PathBuf> 
 /// only stops referencing a session's directory, never deletes it.
 pub fn delete_session(session_dir: &Path) -> io::Result<()> {
     fs::remove_dir_all(session_dir)
+}
+
+#[cfg(test)]
+mod remove_many_probe {
+    use super::Document;
+    use image::{DynamicImage, Rgb, RgbImage};
+    use std::path::PathBuf;
+
+    fn temp_base_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-remove-many-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    fn tagged_page(tag: u8) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, Rgb([tag, tag, tag])))
+    }
+
+    #[test]
+    fn removes_every_requested_index_in_one_manifest_write() {
+        let base_dir = temp_base_dir("basic");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        for tag in 0..5u8 {
+            document.add_page(&tagged_page(tag)).expect("add page");
+        }
+
+        // Remove pages 1 and 3 (0-based) — should leave 0, 2, 4 in order,
+        // regardless of the order `indices` is passed in.
+        document.remove_many(&[3, 1]).expect("remove_many");
+
+        assert_eq!(document.pages().len(), 3);
+        let remaining: Vec<u8> = (0..3)
+            .map(|i| {
+                document
+                    .load_page_image(i)
+                    .expect("load page")
+                    .to_rgb8()
+                    .get_pixel(0, 0)
+                    .0[0]
+            })
+            .collect();
+        assert_eq!(remaining, vec![0, 2, 4]);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn duplicate_and_out_of_range_indices_are_handled_gracefully() {
+        let base_dir = temp_base_dir("dup-oob");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document.add_page(&tagged_page(0)).expect("add page");
+        document.add_page(&tagged_page(1)).expect("add page");
+
+        document
+            .remove_many(&[0, 0, 99])
+            .expect("remove_many with duplicate and out-of-range indices");
+
+        assert_eq!(document.pages().len(), 1);
+        assert_eq!(
+            document
+                .load_page_image(0)
+                .expect("load page")
+                .to_rgb8()
+                .get_pixel(0, 0)
+                .0[0],
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn empty_indices_is_a_no_op() {
+        let base_dir = temp_base_dir("empty");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document.add_page(&tagged_page(0)).expect("add page");
+
+        document
+            .remove_many(&[])
+            .expect("remove_many with no indices");
+
+        assert_eq!(document.pages().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
 }
 
 #[cfg(test)]
