@@ -1004,53 +1004,69 @@ impl cosmic::Application for AppModel {
                 .into()
         };
 
-        // Quick-export cluster at the far right of the top bar — one button
-        // per format. Each just opens that format's settings modal
+        // Quick-export cluster, pinned to the bottom of the right sidebar
+        // (below the scrollable per-page tools, not inside it) — one
+        // button per format. Each just opens that format's settings modal
         // (`dialog()`'s `export_dialog` branches) rather than exporting
         // immediately; the modal's own "Export" action does what these
-        // used to do directly.
-        let mut export_quick_row = widget::row::with_capacity(6)
-            .push(
-                widget::button::standard(fl!("export-pdf")).on_press_maybe(
+        // used to do directly. Used to live at the far right of the top
+        // bar, but the device/mode/resolution/paper-size dropdowns already
+        // fill that row once a real device is selected — there was no
+        // room left for it there (confirmed via an interactive
+        // screenshot: the row demanded more width than the window had).
+        // `flex_row`, not a fixed `row`, for the same reason as the left
+        // sidebar's bulk-selection buttons: six buttons don't fit the
+        // sidebar's width on one line.
+        let mut export_buttons: Vec<Element<'static, Message>> = vec![
+            widget::button::standard(fl!("export-pdf"))
+                .on_press_maybe(
                     (!self.busy && !self.document.is_empty())
                         .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
-                ),
-            )
-            .push(
-                widget::button::standard(fl!("export-tiff")).on_press_maybe(
+                )
+                .into(),
+            widget::button::standard(fl!("export-tiff"))
+                .on_press_maybe(
                     (!self.busy && !self.document.is_empty())
                         .then_some(Message::OpenExportDialog(ExportDialogKind::Tiff)),
-                ),
-            )
-            .push(
-                widget::button::standard(fl!("export-png")).on_press_maybe(
+                )
+                .into(),
+            widget::button::standard(fl!("export-png"))
+                .on_press_maybe(
                     (!self.busy && !self.document.is_empty())
                         .then_some(Message::OpenExportDialog(ExportDialogKind::Png)),
-                ),
-            )
-            .push(
-                widget::button::standard(fl!("export-jpeg")).on_press_maybe(
+                )
+                .into(),
+            widget::button::standard(fl!("export-jpeg"))
+                .on_press_maybe(
                     (!self.busy && !self.document.is_empty())
                         .then_some(Message::OpenExportDialog(ExportDialogKind::Jpeg)),
-                ),
-            );
+                )
+                .into(),
+        ];
         if self.djvu_available {
-            export_quick_row = export_quick_row.push(
-                widget::button::standard(fl!("export-djvu")).on_press_maybe(
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
-                ),
+            export_buttons.push(
+                widget::button::standard(fl!("export-djvu"))
+                    .on_press_maybe(
+                        (!self.busy && !self.document.is_empty())
+                            .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
+                    )
+                    .into(),
             );
         }
         if self.ocr_available {
-            export_quick_row = export_quick_row.push(
-                widget::button::standard(fl!("export-text")).on_press_maybe(
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::OpenExportDialog(ExportDialogKind::Text)),
-                ),
+            export_buttons.push(
+                widget::button::standard(fl!("export-text"))
+                    .on_press_maybe(
+                        (!self.busy && !self.document.is_empty())
+                            .then_some(Message::OpenExportDialog(ExportDialogKind::Text)),
+                    )
+                    .into(),
             );
         }
-        let export_quick_row = export_quick_row.spacing(space_s).align_y(Alignment::Center);
+        let export_quick_row = widget::flex_row(export_buttons)
+            .row_spacing(space_s)
+            .column_spacing(space_s)
+            .width(Length::Fill);
 
         // --- Top bar: scanner + profile settings, below the header toolbar
         // --- (moved out of the right sidebar — this is one row per group
@@ -1115,8 +1131,6 @@ impl cosmic::Application for AppModel {
                     .class(warning_button_style())
                     .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
             )
-            .push(widget::Space::new().width(Length::Fill))
-            .push(export_quick_row)
             .spacing(space_s)
             .align_y(Alignment::Center);
 
@@ -1264,7 +1278,7 @@ impl cosmic::Application for AppModel {
         ));
 
         let left_sidebar = widget::container(left_sidebar)
-            .width(Length::Fixed(180.0))
+            .width(Length::Fixed(260.0))
             .height(Length::Fill);
 
         // --- Center: current page preview ---
@@ -1431,10 +1445,17 @@ impl cosmic::Application for AppModel {
         // wrapping into a column a few characters wide despite a much wider
         // window). Nothing in this sidebar needs to scroll sideways.
         let right_sidebar = widget::container(
-            widget::scrollable(right_sidebar.width(Length::Fill))
-                .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
-                    cosmic::iced::widget::scrollable::Scrollbar::new(),
-                ))
+            widget::column::with_capacity(2)
+                .push(
+                    widget::scrollable(right_sidebar.width(Length::Fill))
+                        .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
+                            cosmic::iced::widget::scrollable::Scrollbar::new(),
+                        ))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .push(widget::divider::horizontal::default())
+                .push(export_quick_row)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
@@ -4008,23 +4029,47 @@ fn selection_row(
     blank_threshold: f32,
     dark_threshold: f32,
 ) -> Element<'static, Message> {
-    let helpers_row = widget::row::with_capacity(7)
-        .push(widget::button::standard(fl!("select-all")).on_press(Message::SelectAllPages))
-        .push(widget::button::standard(fl!("select-none")).on_press(Message::SelectNoPages))
-        .push(widget::button::standard(fl!("select-invert")).on_press(Message::InvertSelection))
-        .push(widget::button::standard(fl!("select-odd")).on_press(Message::SelectOddPages))
-        .push(widget::button::standard(fl!("select-even")).on_press(Message::SelectEvenPages))
-        .push(widget::button::standard(fl!("select-blank")).on_press(Message::SelectBlankPages))
-        .push(widget::button::standard(fl!("select-dark")).on_press(Message::SelectDarkPages))
-        .spacing(space_s);
+    // `flex_row` wraps buttons onto multiple lines as needed, instead of
+    // the fixed-width `row` + horizontal-`scrollable` this used to be —
+    // at the sidebar's actual width that combination clipped most of
+    // these rows rather than scrolling them usably (confirmed via an
+    // interactive screenshot: "Blank thr…" cut off mid-label, later rows
+    // overlapping the thumbnail list below).
+    let helpers_row: Element<'static, Message> = widget::flex_row(vec![
+        widget::button::standard(fl!("select-all"))
+            .on_press(Message::SelectAllPages)
+            .into(),
+        widget::button::standard(fl!("select-none"))
+            .on_press(Message::SelectNoPages)
+            .into(),
+        widget::button::standard(fl!("select-invert"))
+            .on_press(Message::InvertSelection)
+            .into(),
+        widget::button::standard(fl!("select-odd"))
+            .on_press(Message::SelectOddPages)
+            .into(),
+        widget::button::standard(fl!("select-even"))
+            .on_press(Message::SelectEvenPages)
+            .into(),
+        widget::button::standard(fl!("select-blank"))
+            .on_press(Message::SelectBlankPages)
+            .into(),
+        widget::button::standard(fl!("select-dark"))
+            .on_press(Message::SelectDarkPages)
+            .into(),
+    ])
+    .row_spacing(space_s)
+    .column_spacing(space_s)
+    .width(Length::Fill)
+    .into();
 
     // Blank/dark thresholds, 0.0..=1.0 — same scale and defaults as
     // scantpaper's own "Blank threshold"/"Dark threshold" preferences
     // (see `Document::page_statistics`'s doc comment for why this is
     // normalized rather than a literal 0-255 port).
-    let thresholds_row = widget::row::with_capacity(4)
-        .push(widget::text::body(fl!("blank-threshold")))
-        .push(widget::spin_button(
+    let thresholds_row: Element<'static, Message> = widget::flex_row(vec![
+        widget::text::body(fl!("blank-threshold")).into(),
+        widget::spin_button(
             format!("{blank_threshold:.3}"),
             "blank threshold",
             blank_threshold,
@@ -4032,9 +4077,10 @@ fn selection_row(
             0.0,
             1.0,
             Message::SetBlankThreshold,
-        ))
-        .push(widget::text::body(fl!("dark-threshold")))
-        .push(widget::spin_button(
+        )
+        .into(),
+        widget::text::body(fl!("dark-threshold")).into(),
+        widget::spin_button(
             format!("{dark_threshold:.3}"),
             "dark threshold",
             dark_threshold,
@@ -4042,46 +4088,39 @@ fn selection_row(
             0.0,
             1.0,
             Message::SetDarkThreshold,
-        ))
-        .spacing(space_s)
-        .align_y(Alignment::Center);
+        )
+        .into(),
+    ])
+    .row_spacing(space_s)
+    .column_spacing(space_s)
+    .width(Length::Fill)
+    .into();
 
     // In-app clipboard (not the OS clipboard) — see `AppModel::clipboard`.
     // Cut/Copy act on the bulk selection above; Paste works standalone
     // (inserts after the highest-indexed selected page, or at the end
     // when nothing's selected — matches scantpaper's own
     // `paste_selection`).
-    let clipboard_row = widget::row::with_capacity(3)
-        .push(
-            widget::button::standard(fl!("cut-selection"))
-                .on_press_maybe((selected_count > 0).then_some(Message::CutSelection)),
-        )
-        .push(
-            widget::button::standard(fl!("copy-selection"))
-                .on_press_maybe((selected_count > 0).then_some(Message::CopySelection)),
-        )
-        .push(
-            widget::button::standard(fl!("paste-selection"))
-                .on_press_maybe((clipboard_count > 0).then_some(Message::PasteSelection)),
-        )
-        .spacing(space_s);
+    let clipboard_row: Element<'static, Message> = widget::flex_row(vec![
+        widget::button::standard(fl!("cut-selection"))
+            .on_press_maybe((selected_count > 0).then_some(Message::CutSelection))
+            .into(),
+        widget::button::standard(fl!("copy-selection"))
+            .on_press_maybe((selected_count > 0).then_some(Message::CopySelection))
+            .into(),
+        widget::button::standard(fl!("paste-selection"))
+            .on_press_maybe((clipboard_count > 0).then_some(Message::PasteSelection))
+            .into(),
+    ])
+    .row_spacing(space_s)
+    .column_spacing(space_s)
+    .width(Length::Fill)
+    .into();
 
     widget::column::with_capacity(4)
-        .push(widget::scrollable(helpers_row).direction(
-            cosmic::iced::widget::scrollable::Direction::Horizontal(
-                cosmic::iced::widget::scrollable::Scrollbar::new(),
-            ),
-        ))
-        .push(widget::scrollable(thresholds_row).direction(
-            cosmic::iced::widget::scrollable::Direction::Horizontal(
-                cosmic::iced::widget::scrollable::Scrollbar::new(),
-            ),
-        ))
-        .push(widget::scrollable(clipboard_row).direction(
-            cosmic::iced::widget::scrollable::Direction::Horizontal(
-                cosmic::iced::widget::scrollable::Scrollbar::new(),
-            ),
-        ))
+        .push(helpers_row)
+        .push(thresholds_row)
+        .push(clipboard_row)
         .push(
             widget::button::destructive(fl!("delete-selected", count = selected_count))
                 .width(Length::Fill)
