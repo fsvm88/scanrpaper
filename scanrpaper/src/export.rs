@@ -273,6 +273,101 @@ mod pdf_encrypt_probe {
 }
 
 #[cfg(test)]
+mod pdf_metadata_probe {
+    use super::{DocumentMetadata, write_pdf};
+    use std::process::Command;
+
+    fn fixture() -> image::DynamicImage {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        image::open(path).expect("open fixture")
+    }
+
+    /// Confirms `write_pdf` actually plumbs `DocumentMetadata` through to
+    /// the file's DocInfo dictionary, not just that `printpdf`'s builder
+    /// calls compile and don't panic — reads the written PDF back with
+    /// `pdfinfo` (poppler-utils, already a test-time dependency, see
+    /// `pdf_downsample_probe` above) and checks each field round-trips.
+    #[test]
+    fn title_author_subject_and_keywords_round_trip_through_pdfinfo() {
+        let path = std::env::temp_dir().join(format!(
+            "scanrpaper-pdf-metadata-test-{}.pdf",
+            std::process::id()
+        ));
+        let metadata = DocumentMetadata {
+            title: "My Test Title".to_string(),
+            author: "Jane Author".to_string(),
+            subject: "A Test Subject".to_string(),
+            keywords: vec!["alpha".to_string(), "beta".to_string()],
+        };
+
+        write_pdf(&[fixture()], 300.0, None, &path, &metadata, &mut |_| {}).expect("write_pdf");
+
+        let output = Command::new("pdfinfo")
+            .arg(&path)
+            .output()
+            .expect("run pdfinfo");
+        let info = String::from_utf8_lossy(&output.stdout);
+        let field = |name: &str| -> String {
+            info.lines()
+                .find(|line| line.starts_with(name))
+                .unwrap_or_else(|| panic!("no {name} line in pdfinfo output:\n{info}"))
+                .split_once(':')
+                .map(|(_, value)| value.trim().to_string())
+                .expect("field line has a colon")
+        };
+
+        assert_eq!(field("Title"), metadata.title);
+        assert_eq!(field("Author"), metadata.author);
+        assert_eq!(field("Subject"), metadata.subject);
+        assert_eq!(
+            field("Keywords"),
+            "alpha,beta",
+            "printpdf joins keywords with a bare comma, no space"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Empty `DocumentMetadata` (the default a fresh session starts with)
+    /// must not crash `write_pdf`, and must fall back to the placeholder
+    /// title rather than writing an empty Title field — matches the
+    /// `metadata.title.is_empty()` branch in `write_pdf` itself.
+    #[test]
+    fn empty_metadata_falls_back_to_the_placeholder_title() {
+        let path = std::env::temp_dir().join(format!(
+            "scanrpaper-pdf-metadata-empty-test-{}.pdf",
+            std::process::id()
+        ));
+
+        write_pdf(
+            &[fixture()],
+            300.0,
+            None,
+            &path,
+            &DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_pdf");
+
+        let output = Command::new("pdfinfo")
+            .arg(&path)
+            .output()
+            .expect("run pdfinfo");
+        let info = String::from_utf8_lossy(&output.stdout);
+        let title_line = info
+            .lines()
+            .find(|line| line.starts_with("Title"))
+            .unwrap_or_else(|| panic!("no Title line in pdfinfo output:\n{info}"));
+        assert!(
+            title_line.contains("scanrpaper document"),
+            "expected the placeholder title, got: {title_line}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
 mod pdf_downsample_probe {
     use super::{DocumentMetadata, write_pdf};
     use std::process::Command;

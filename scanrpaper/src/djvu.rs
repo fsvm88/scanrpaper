@@ -781,6 +781,107 @@ mod bitonal_compression_probe {
 }
 
 #[cfg(test)]
+mod metadata_probe {
+    use super::write_djvu;
+    use std::process::Command;
+
+    fn fixture() -> image::DynamicImage {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png");
+        image::open(path).expect("open fixture")
+    }
+
+    /// Confirms `write_djvu` -> `set_metadata` actually lands the
+    /// Title/Author/Subject/Keywords in the document, not just that the
+    /// `djvused set-meta` shell-out exits successfully — reads them back
+    /// with `djvused -e "select 1; print-meta"`, `djvused`'s own
+    /// metadata-read command.
+    #[test]
+    fn title_author_subject_and_keywords_round_trip_through_djvused() {
+        let path = std::env::temp_dir().join(format!(
+            "scanrpaper-djvu-metadata-test-{}.djvu",
+            std::process::id()
+        ));
+        let metadata = crate::export::DocumentMetadata {
+            title: "My Test Title".to_string(),
+            author: "Jane Author".to_string(),
+            subject: "A Test Subject".to_string(),
+            keywords: vec!["alpha".to_string(), "beta".to_string()],
+        };
+
+        write_djvu(
+            std::slice::from_ref(&fixture()),
+            200.0,
+            &path,
+            &metadata,
+            &mut |_| {},
+        )
+        .expect("write_djvu");
+
+        let output = Command::new("djvused")
+            .arg(&path)
+            .arg("-e")
+            .arg("select 1; print-meta")
+            .output()
+            .expect("run djvused print-meta");
+        let printed = String::from_utf8_lossy(&output.stdout);
+
+        assert!(
+            printed.contains(r#"title	"My Test Title""#),
+            "expected title in print-meta output, got:\n{printed}"
+        );
+        assert!(
+            printed.contains(r#"author	"Jane Author""#),
+            "expected author in print-meta output, got:\n{printed}"
+        );
+        assert!(
+            printed.contains(r#"subject	"A Test Subject""#),
+            "expected subject in print-meta output, got:\n{printed}"
+        );
+        assert!(
+            printed.contains(r#"keywords	"alpha, beta""#),
+            "expected keywords in print-meta output, got:\n{printed}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Empty `DocumentMetadata` (a fresh session's default) must not crash
+    /// `write_djvu`, and `set_metadata`'s early return (all fields empty)
+    /// must leave the document with no metadata section at all rather
+    /// than an empty-but-present one.
+    #[test]
+    fn empty_metadata_is_skipped_without_error() {
+        let path = std::env::temp_dir().join(format!(
+            "scanrpaper-djvu-metadata-empty-test-{}.djvu",
+            std::process::id()
+        ));
+
+        write_djvu(
+            std::slice::from_ref(&fixture()),
+            200.0,
+            &path,
+            &crate::export::DocumentMetadata::default(),
+            &mut |_| {},
+        )
+        .expect("write_djvu");
+
+        let output = Command::new("djvused")
+            .arg(&path)
+            .arg("-e")
+            .arg("select 1; print-meta")
+            .output()
+            .expect("run djvused print-meta");
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            printed.trim().is_empty(),
+            "expected no metadata for an all-empty DocumentMetadata, got:\n{printed}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
 mod djvu_pipeline_probe {
     use super::{add_text_layer, write_djvu};
     use std::process::Command;

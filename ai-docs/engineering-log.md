@@ -328,3 +328,13 @@ No standalone autocomplete-text-input widget exists in libcosmic, so this compos
 Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` clean, 47 tests unchanged (new `Config` fields and pure UI composition, no new testable logic beyond what's already covered). Not screenshot/click-verified this catch-up pass — worth a hands-on look at the suggestion dropdown's positioning/filtering next time the opportunity comes up, alongside #28's still-outstanding paper-size-editor click-through and #35's metadata round-trip gap above.
 
 **Catch-up note (2026-08-20 resume):** entries #33-#36 were written retroactively — `session-state.md` had gone 5 commits stale (all landed same-evening, 2026-08-19 22:33-23:54, working tree already clean at resume time). `./scripts/ci.sh` reconfirmed clean (47 tests, unchanged) before writing these entries. No code changed in this catch-up pass, only docs.
+
+## 37. PDF/DjVu metadata round-trip tests
+
+**Status:** closed (Phase 6, 2026-08-20) — closes the coverage gap #35 flagged
+
+Added the round-trip tests #35 shipped without: `export::pdf_metadata_probe` (2 tests) writes a PDF with Title/Author/Subject/Keywords set and reads them back via `pdfinfo` (poppler-utils, already a test-time dependency — see `pdf_downsample_probe`'s precedent); `djvu::metadata_probe` (2 tests) does the same for DjVu via `djvused -e "select 1; print-meta"`, `djvused`'s own metadata-read command (the read-side counterpart to `set_metadata`'s existing `set-meta` shell-out). Each module also covers the all-empty-`DocumentMetadata` case (a fresh session's default): PDF falls back to the placeholder title without crashing, DjVu's `set_metadata` early-return leaves no metadata section at all rather than an empty-but-present one.
+
+The PDF test caught a real, previously-unverified behavior difference: `printpdf`'s `with_keywords` joins the keyword list with a bare comma (`"alpha,beta"`), while scanrpaper's own DjVu-side `set_metadata` joins with `", "` (`"alpha, beta"`) — an inconsistency between the two export formats for the same input, not a bug in either format's own writer (both are "correct" for what they do), but worth knowing about if this ever surfaces as a user-visible complaint (e.g. a PDF's keywords looking cramped compared to the same document exported as DjVu). Documented here rather than silently working around it, since fixing it either means matching PDF's convention in the DjVu writer or vice versa — a product call, not just a test-fix.
+
+Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` all clean, 51 tests total (up from 47).

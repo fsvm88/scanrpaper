@@ -146,8 +146,10 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - ✅ Per-format export settings modals (PDF/TIFF/PNG/JPEG/DjVu/Text), plus
   PDF/DjVu document metadata (Title/Author/Subject/Keywords) — see
   `engineering-log.md` #35. Closes the "no document-metadata UI" gap noted
-  in #17; metadata round-trip (does `pdfinfo`/`djvudump` actually show what
-  was typed) not yet test-covered.
+  in #17.
+- ✅ PDF/DjVu metadata round-trip tests (`pdfinfo`/`djvused print-meta`) —
+  see `engineering-log.md` #37. Closes #35's test-coverage gap; found a
+  real PDF-vs-DjVu keyword-separator inconsistency, noted there.
 - ✅ Per-field sticky suggestions (history dropdown) on the metadata text
   inputs — see `engineering-log.md` #36. Not click-verified.
 
