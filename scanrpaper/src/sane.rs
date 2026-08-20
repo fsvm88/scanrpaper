@@ -29,6 +29,21 @@ use libsane::{ControlInfo, DeviceHandle, Fixed, NoAuth, Sane, SaneString, Value,
 pub enum SaneError {
     #[error(transparent)]
     Sane(#[from] libsane::Error),
+    // `libsane::Error`'s `Display` is just `sane_strstatus`'s raw text
+    // ("Invalid argument", "Device busy", ...) with no indication of
+    // which device or call produced it — confirmed interactively as a
+    // real usability gap: a `sane_open` failure on a flaky network
+    // scanner surfaced as a bare "Error: Invalid argument" with nothing
+    // to go on. `sane_open` (`connect`) is the one call in
+    // `describe_options`/`scan` that can fail this opaquely on a normal
+    // device (the rest are pure in-process option lookups), so it gets
+    // its own variant carrying the device name.
+    #[error("failed to open device {device_name:?}: {source}")]
+    Connect {
+        device_name: String,
+        #[source]
+        source: libsane::Error,
+    },
     #[error("value {value:?} contains an embedded nul byte: {source}")]
     InvalidCString {
         value: String,
@@ -111,7 +126,12 @@ impl SaneContext {
     pub fn describe_options(&self, device_name: &str) -> Result<ScanCapabilities, SaneError> {
         let sane = self.lock();
         let sane_device_name = to_sane_string(device_name)?;
-        let mut device = sane.connect(&sane_device_name)?;
+        let mut device = sane
+            .connect(&sane_device_name)
+            .map_err(|source| SaneError::Connect {
+                device_name: device_name.to_string(),
+                source,
+            })?;
 
         Ok(ScanCapabilities {
             modes: option_string_values(&mut device, "mode")?,
@@ -138,7 +158,12 @@ impl SaneContext {
 
         let sane = self.lock();
         let device_name = to_sane_string(&request.device_name)?;
-        let mut device = sane.connect(&device_name)?;
+        let mut device = sane
+            .connect(&device_name)
+            .map_err(|source| SaneError::Connect {
+                device_name: request.device_name.clone(),
+                source,
+            })?;
 
         let mut warnings = Vec::new();
         if let Some(w) = set_string_option(&mut device, "mode", &request.mode)? {
