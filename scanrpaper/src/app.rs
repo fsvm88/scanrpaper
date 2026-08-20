@@ -359,6 +359,9 @@ pub struct AppModel {
     context_page: ContextPage,
     /// The about page for this app.
     about: About,
+    /// Handle to the in-memory ring buffer `logging::init()` set up before
+    /// this app started — read by the "Debug log" context page.
+    debug_log: crate::logging::DebugLog,
     /// Key bindings for the application's menu bar.
     key_binds: HashMap<menu::KeyBind, MenuAction>,
     /// Configuration data that persists between application runs.
@@ -652,7 +655,7 @@ impl cosmic::Application for AppModel {
     type Executor = cosmic::executor::Default;
 
     /// Data that your application receives to its init method.
-    type Flags = ();
+    type Flags = crate::logging::DebugLog;
 
     /// Messages which the application and its widgets will emit.
     type Message = Message;
@@ -671,7 +674,7 @@ impl cosmic::Application for AppModel {
     /// Initializes the application with any given flags and startup commands.
     fn init(
         core: cosmic::Core,
-        _flags: Self::Flags,
+        debug_log: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
         // Create the about widget
         let about = About::default()
@@ -686,9 +689,12 @@ impl cosmic::Application for AppModel {
             .join("scanrpaper")
             .join("sessions");
         let document = Document::new(&sessions_base_dir).unwrap_or_else(|err| {
-            eprintln!("failed to create session directory under {sessions_base_dir:?}: {err}");
+            tracing::error!(
+                "failed to create session directory under {sessions_base_dir:?}: {err}"
+            );
             std::process::exit(1);
         });
+        tracing::info!("started session {:?}", document.session_dir());
         // Capped at startup: every launch that scans a page and quits
         // without exporting leaves a real resumable session behind
         // forever otherwise (see `cap_resumable_sessions`'s doc comment).
@@ -696,7 +702,7 @@ impl cosmic::Application for AppModel {
             find_resumable_sessions(&sessions_base_dir, document.session_dir());
         cap_resumable_sessions(&mut resumable_sessions);
         let sane_context = Arc::new(SaneContext::new().unwrap_or_else(|err| {
-            eprintln!("failed to initialize SANE: {err}");
+            tracing::error!("failed to initialize SANE: {err}");
             std::process::exit(1);
         }));
 
@@ -717,6 +723,7 @@ impl cosmic::Application for AppModel {
             core,
             context_page: ContextPage::default(),
             about,
+            debug_log,
             key_binds: HashMap::new(),
             config,
             config_handler,
@@ -812,7 +819,10 @@ impl cosmic::Application for AppModel {
             menu::root(fl!("view")).apply(Element::from),
             menu::items(
                 &self.key_binds,
-                vec![menu::Item::Button(fl!("about"), None, MenuAction::About)],
+                vec![
+                    menu::Item::Button(fl!("about"), None, MenuAction::About),
+                    menu::Item::Button(fl!("debug-log"), None, MenuAction::DebugLog),
+                ],
             ),
         )]);
 
@@ -831,6 +841,14 @@ impl cosmic::Application for AppModel {
                 |url| Message::LaunchUrl(url.to_string()),
                 Message::ToggleContextPage(ContextPage::About),
             ),
+            ContextPage::DebugLog => context_drawer::context_drawer(
+                widget::scrollable(
+                    widget::text::monotext(self.debug_log.snapshot()).width(Length::Fill),
+                )
+                .height(Length::Fill),
+                Message::ToggleContextPage(ContextPage::DebugLog),
+            )
+            .title(fl!("debug-log")),
         })
     }
 
@@ -1339,6 +1357,7 @@ impl cosmic::Application for AppModel {
                 panel_frame(selection_row(
                     space_s,
                     self.selected_pages.len(),
+                    self.tools_enabled(),
                     self.config.blank_threshold,
                     self.config.dark_threshold,
                 ))
@@ -1614,7 +1633,7 @@ impl cosmic::Application for AppModel {
             Message::LaunchUrl(url) => match open::that_detached(&url) {
                 Ok(()) => {}
                 Err(err) => {
-                    eprintln!("failed to open {url:?}: {err}");
+                    tracing::error!("failed to open {url:?}: {err}");
                 }
             },
 
@@ -2110,6 +2129,7 @@ impl cosmic::Application for AppModel {
                                 .insert(0, self.document.session_dir().to_path_buf());
                             cap_resumable_sessions(&mut self.resumable_sessions);
                         }
+                        tracing::info!("started session {:?}", document.session_dir());
                         self.document = document;
                         self.selected_page = None;
                         self.selected_pages.clear();
@@ -2119,6 +2139,7 @@ impl cosmic::Application for AppModel {
                         self.status = fl!("status-idle");
                     }
                     Err(err) => {
+                        tracing::error!("failed to start a new session: {err}");
                         self.status = fl!("status-error", message = err.to_string());
                     }
                 }
@@ -2140,6 +2161,7 @@ impl cosmic::Application for AppModel {
                 {
                     match Document::load(session_dir.clone()) {
                         Ok(document) => {
+                            tracing::info!("resumed session {session_dir:?}");
                             self.document = document;
                             self.resumable_sessions.retain(|dir| *dir != session_dir);
                             self.selected_resumable_session = None;
@@ -2150,6 +2172,7 @@ impl cosmic::Application for AppModel {
                             self.status = fl!("status-idle");
                         }
                         Err(err) => {
+                            tracing::error!("failed to resume session {session_dir:?}: {err}");
                             self.status = fl!("status-error", message = err.to_string());
                         }
                     }
@@ -2171,11 +2194,13 @@ impl cosmic::Application for AppModel {
                 {
                     match crate::document::delete_session(&session_dir) {
                         Ok(()) => {
+                            tracing::info!("deleted session {session_dir:?}");
                             self.resumable_sessions.retain(|dir| *dir != session_dir);
                             self.selected_resumable_session = None;
                             self.status = fl!("status-idle");
                         }
                         Err(err) => {
+                            tracing::error!("failed to delete session {session_dir:?}: {err}");
                             self.status = fl!("status-error", message = err.to_string());
                         }
                     }
@@ -2994,6 +3019,18 @@ impl AppModel {
         self.selected_device.is_some()
             && self.selected_mode.is_some()
             && self.selected_resolution.is_some()
+    }
+
+    /// Whether page/tool actions (bulk-select, and by extension anything
+    /// gated the same way) should be enabled: a device is selected, or the
+    /// document already has pages — the latter covers a resumed session,
+    /// which needs no scanner at all to work with. Scan itself has its own
+    /// separate, stricter gate (`can_scan`, which also requires mode/
+    /// resolution) — this one is deliberately looser since it's not
+    /// asking "can I scan right now," just "is there anything to act on
+    /// or about to be."
+    fn tools_enabled(&self) -> bool {
+        self.selected_device.is_some() || !self.document.pages().is_empty()
     }
 
     fn build_scan_request(&self) -> Option<ScanRequest> {
@@ -4239,6 +4276,7 @@ fn icon_button(
 fn selection_row(
     space_s: u16,
     selected_count: usize,
+    tools_enabled: bool,
     blank_threshold: f32,
     dark_threshold: f32,
 ) -> Element<'static, Message> {
@@ -4247,28 +4285,30 @@ fn selection_row(
     // at the sidebar's actual width that combination clipped most of
     // these rows rather than scrolling them usably (confirmed via an
     // interactive screenshot: "Blank thr…" cut off mid-label, later rows
-    // overlapping the thumbnail list below).
+    // overlapping the thumbnail list below). Disabled (not hidden) when
+    // `tools_enabled` is false — see `AppModel::tools_enabled`'s doc
+    // comment for what that means and why.
     let helpers_row: Element<'static, Message> = widget::flex_row(vec![
         widget::button::standard(fl!("select-all"))
-            .on_press(Message::SelectAllPages)
+            .on_press_maybe(tools_enabled.then_some(Message::SelectAllPages))
             .into(),
         widget::button::standard(fl!("select-none"))
-            .on_press(Message::SelectNoPages)
+            .on_press_maybe(tools_enabled.then_some(Message::SelectNoPages))
             .into(),
         widget::button::standard(fl!("select-invert"))
-            .on_press(Message::InvertSelection)
+            .on_press_maybe(tools_enabled.then_some(Message::InvertSelection))
             .into(),
         widget::button::standard(fl!("select-odd"))
-            .on_press(Message::SelectOddPages)
+            .on_press_maybe(tools_enabled.then_some(Message::SelectOddPages))
             .into(),
         widget::button::standard(fl!("select-even"))
-            .on_press(Message::SelectEvenPages)
+            .on_press_maybe(tools_enabled.then_some(Message::SelectEvenPages))
             .into(),
         widget::button::standard(fl!("select-blank"))
-            .on_press(Message::SelectBlankPages)
+            .on_press_maybe(tools_enabled.then_some(Message::SelectBlankPages))
             .into(),
         widget::button::standard(fl!("select-dark"))
-            .on_press(Message::SelectDarkPages)
+            .on_press_maybe(tools_enabled.then_some(Message::SelectDarkPages))
             .into(),
     ])
     .row_spacing(space_s)
@@ -5380,11 +5420,13 @@ fn unpaper_panel(
 pub enum ContextPage {
     #[default]
     About,
+    DebugLog,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuAction {
     About,
+    DebugLog,
 }
 
 impl menu::action::MenuAction for MenuAction {
@@ -5393,6 +5435,7 @@ impl menu::action::MenuAction for MenuAction {
     fn message(&self) -> Self::Message {
         match self {
             MenuAction::About => Message::ToggleContextPage(ContextPage::About),
+            MenuAction::DebugLog => Message::ToggleContextPage(ContextPage::DebugLog),
         }
     }
 }

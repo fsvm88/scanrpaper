@@ -68,13 +68,18 @@ pub fn list_languages() -> Result<Vec<String>, OcrError> {
         return Err(OcrError::ListLanguagesFailed { stderr });
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout
+    let languages: Vec<String> = stdout
         .lines()
         .skip(1) // "List of available languages in ..." header
         .map(str::trim)
         .filter(|line| !line.is_empty() && *line != "osd")
         .map(str::to_string)
-        .collect())
+        .collect();
+    tracing::info!(
+        "found {} installed OCR language(s): {languages:?}",
+        languages.len()
+    );
+    Ok(languages)
 }
 
 /// Runs `ocrmypdf` on `input` (an image-only PDF), writing a searchable
@@ -99,6 +104,9 @@ pub fn add_text_layer(
     page_count: usize,
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), OcrError> {
+    tracing::info!(
+        "running ocrmypdf on {input:?} -> {output:?} (language={language}, {page_count} page(s))"
+    );
     let mut child = Command::new("ocrmypdf")
         .arg("--verbose")
         .arg("1")
@@ -136,8 +144,10 @@ pub fn add_text_layer(
 
     let status = child.wait().map_err(OcrError::SpawnOcrmypdf)?;
     if !status.success() {
+        tracing::error!("ocrmypdf on {input:?} failed: {stderr_log}");
         return Err(OcrError::ToolFailed { stderr: stderr_log });
     }
+    tracing::info!("ocrmypdf on {input:?} finished");
     Ok(())
 }
 

@@ -108,30 +108,41 @@ impl SaneContext {
     }
 
     pub fn list_devices(&self) -> Result<Vec<DeviceInfo>, SaneError> {
+        tracing::info!("listing SANE devices");
         let sane = self.lock();
         // local_only=false: our Brother scanner is eSCL-over-WiFi only, so a
         // local-only search would silently never find it (or any other
         // network scanner).
-        let devices = sane.get_devices_as_vec(false)?;
-        Ok(devices
+        let devices = match sane.get_devices_as_vec(false) {
+            Ok(devices) => devices,
+            Err(err) => {
+                tracing::error!("listing SANE devices failed: {err}");
+                return Err(err.into());
+            }
+        };
+        let devices: Vec<DeviceInfo> = devices
             .iter()
             .map(|d| DeviceInfo {
                 name: d.name().to_string(),
                 vendor: d.vendor().to_string(),
                 model: d.model().to_string(),
             })
-            .collect())
+            .collect();
+        tracing::info!("found {} SANE device(s)", devices.len());
+        Ok(devices)
     }
 
     pub fn describe_options(&self, device_name: &str) -> Result<ScanCapabilities, SaneError> {
+        tracing::info!("describing options for device {device_name:?}");
         let sane = self.lock();
         let sane_device_name = to_sane_string(device_name)?;
-        let mut device = sane
-            .connect(&sane_device_name)
-            .map_err(|source| SaneError::Connect {
+        let mut device = sane.connect(&sane_device_name).map_err(|source| {
+            tracing::error!("failed to open device {device_name:?}: {source}");
+            SaneError::Connect {
                 device_name: device_name.to_string(),
                 source,
-            })?;
+            }
+        })?;
 
         Ok(ScanCapabilities {
             modes: option_string_values(&mut device, "mode")?,
@@ -156,14 +167,22 @@ impl SaneContext {
     ) -> Result<ScanOutcome, SaneError> {
         const CHUNK_SIZE: usize = 64 * 1024;
 
+        tracing::info!(
+            "starting scan on {:?} (mode={}, resolution={})",
+            request.device_name,
+            request.mode,
+            request.resolution
+        );
+
         let sane = self.lock();
         let device_name = to_sane_string(&request.device_name)?;
-        let mut device = sane
-            .connect(&device_name)
-            .map_err(|source| SaneError::Connect {
+        let mut device = sane.connect(&device_name).map_err(|source| {
+            tracing::error!("failed to open device {:?}: {source}", request.device_name);
+            SaneError::Connect {
                 device_name: request.device_name.clone(),
                 source,
-            })?;
+            }
+        })?;
 
         let mut warnings = Vec::new();
         if let Some(w) = set_string_option(&mut device, "mode", &request.mode)? {
@@ -251,9 +270,19 @@ impl SaneContext {
             decoder.write(&buf, frame_reader.parameters())?;
         }
 
-        let image = decoder
-            .into_image()
-            .map_err(|_| SaneError::IncompleteFrame)?;
+        let image = decoder.into_image().map_err(|_| {
+            tracing::error!(
+                "scan on {:?} ended with an incomplete frame",
+                request.device_name
+            );
+            SaneError::IncompleteFrame
+        })?;
+
+        tracing::info!(
+            "scan on {:?} finished ({} warning(s))",
+            request.device_name,
+            warnings.len()
+        );
 
         Ok(ScanOutcome {
             image: decoded_image_to_dynamic(image)?,

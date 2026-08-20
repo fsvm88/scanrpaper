@@ -156,10 +156,15 @@ impl Default for UnpaperOptions {
 /// be meaningfully re-parametrized as a few numeric fields, so callers
 /// treat this as a one-shot transform (see `Document::apply_unpaper`).
 pub fn clean(image: &DynamicImage, options: &UnpaperOptions) -> Result<DynamicImage, UnpaperError> {
+    tracing::info!("running unpaper");
     let (in_path, out_path) = temp_paths();
     let result = clean_inner(image, options, &in_path, &out_path);
     let _ = std::fs::remove_file(&in_path);
     let _ = std::fs::remove_file(&out_path);
+    match &result {
+        Ok(_) => tracing::info!("unpaper finished"),
+        Err(err) => tracing::error!("unpaper failed: {err}"),
+    }
     result
 }
 

@@ -108,6 +108,7 @@ pub fn write_pdf(
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), ExportError> {
     let total = pages.len();
+    tracing::info!("writing PDF to {path:?} ({total} page(s))");
     let mut pages_iter = pages.iter();
     let first = pages_iter.next().ok_or(ExportError::NoPages)?;
 
@@ -159,7 +160,16 @@ pub fn write_pdf(
     }
 
     let mut writer = BufWriter::new(File::create(path).map_err(ExportError::CreateFile)?);
-    doc.save(&mut writer).map_err(ExportError::WritePdf)
+    match doc.save(&mut writer).map_err(ExportError::WritePdf) {
+        Ok(()) => {
+            tracing::info!("wrote PDF to {path:?}");
+            Ok(())
+        }
+        Err(err) => {
+            tracing::error!("failed to write PDF to {path:?}: {err}");
+            Err(err)
+        }
+    }
 }
 
 /// Embeds `words` on one page as invisible (searchable/selectable, not
@@ -240,6 +250,8 @@ pub fn qpdf_available() -> bool {
 /// co-resident adversary who can already read `/proc`), same as
 /// scantpaper's own behavior.
 pub fn encrypt_pdf(input: &Path, output: &Path, password: &str) -> Result<(), ExportError> {
+    // Deliberately never logs `password` itself.
+    tracing::info!("encrypting {input:?} -> {output:?} via qpdf");
     let result = std::process::Command::new("qpdf")
         .arg("--encrypt")
         .arg(format!("--owner-password={password}"))
@@ -253,9 +265,11 @@ pub fn encrypt_pdf(input: &Path, output: &Path, password: &str) -> Result<(), Ex
         .map_err(ExportError::SpawnQpdf)?;
 
     if result.status.success() {
+        tracing::info!("encrypted {output:?}");
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+        tracing::error!("qpdf encryption of {input:?} failed: {stderr}");
         Err(ExportError::EncryptFailed { stderr })
     }
 }
@@ -734,6 +748,10 @@ pub fn write_images(
     if pages.is_empty() {
         return Err(ExportError::NoPages);
     }
+    tracing::info!(
+        "writing {} page(s) as {format:?} starting at {base_path:?}",
+        pages.len()
+    );
 
     let final_paths = page_paths(pages.len(), format, base_path);
     let pid = std::process::id();
@@ -812,6 +830,10 @@ pub fn write_tiff(
     if pages.is_empty() {
         return Err(ExportError::NoPages);
     }
+    tracing::info!(
+        "writing TIFF to {path:?} ({} page(s), {compression:?})",
+        pages.len()
+    );
     let mut writer = BufWriter::new(File::create(path).map_err(ExportError::CreateFile)?);
     let mut encoder = TiffEncoder::new(&mut writer).map_err(ExportError::CreateTiffEncoder)?;
     for image in pages {

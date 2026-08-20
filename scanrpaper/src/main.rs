@@ -6,11 +6,18 @@ mod djvu;
 mod document;
 mod export;
 mod i18n;
+mod logging;
 mod ocr;
 mod sane;
 mod unpaper;
 
 fn main() -> cosmic::iced::Result {
+    // Before anything else — `tracing::*!` calls anywhere in startup
+    // (device probing, config load, ...) need the subscriber installed
+    // first, and the handle has to reach `AppModel::init` through `Flags`
+    // since `cosmic::app::run` owns constructing it.
+    let debug_log = logging::init();
+
     // Get the system's preferred languages.
     let requested_languages = i18n_embed::DesktopLanguageRequester::requested_languages();
 
@@ -30,6 +37,7 @@ fn main() -> cosmic::iced::Result {
                 .min_height(960.0),
         );
 
-    // Starts the application's event loop with `()` as the application's flags.
-    cosmic::app::run::<app::AppModel>(settings, ())
+    // Starts the application's event loop, passing the debug-log handle
+    // through as flags so `AppModel::init` can store it.
+    cosmic::app::run::<app::AppModel>(settings, debug_log)
 }

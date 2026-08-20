@@ -102,6 +102,7 @@ pub fn write_djvu(
     if pages.is_empty() {
         return Err(DjvuError::NoPages);
     }
+    tracing::info!("writing DjVu to {path:?} ({} page(s))", pages.len());
 
     let total = pages.len();
     let mut page_files = Vec::with_capacity(total);
@@ -116,6 +117,10 @@ pub fn write_djvu(
 
     for file in &page_files {
         let _ = std::fs::remove_file(file);
+    }
+    match &result {
+        Ok(()) => tracing::info!("wrote DjVu to {path:?}"),
+        Err(err) => tracing::error!("failed to write DjVu to {path:?}: {err}"),
     }
     result
 }

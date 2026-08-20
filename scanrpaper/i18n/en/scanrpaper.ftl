@@ -2,6 +2,7 @@ app-title = Scanrpaper
 app-comment = A Rust/libcosmic clone of gscan2pdf/scantpaper: scan documents to searchable PDF/DjVu via SANE.
 app-keywords =
 about = About
+debug-log = Debug log
 repository = Repository
 view = View
 git-description = Git commit {$hash} on {$date}
