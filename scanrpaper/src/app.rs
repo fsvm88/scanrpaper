@@ -3324,9 +3324,20 @@ impl AppModel {
     }
 
     fn refresh_thumbnails(&mut self) {
+        // One handle per page, always — a page whose image can't be loaded
+        // gets a placeholder rather than being dropped, so the list stays
+        // index-aligned with `document.pages()` (a dropped entry used to
+        // shift every later checkbox/image pairing). Export refuses to run
+        // on such a document (`load_all_pages`); this only degrades the
+        // preview.
         self.thumbnails = (0..self.document.pages().len())
-            .filter_map(|index| self.document.load_page_image(index).ok())
-            .map(|image| to_thumbnail_handle(&image))
+            .map(|index| match self.document.load_page_image(index) {
+                Ok(image) => to_thumbnail_handle(&image),
+                Err(err) => {
+                    tracing::error!("failed to build thumbnail for page {}: {err}", index + 1);
+                    placeholder_thumbnail_handle()
+                }
+            })
             .collect();
     }
 
@@ -4639,6 +4650,16 @@ fn to_handle(image: &DynamicImage) -> widget::image::Handle {
 fn to_thumbnail_handle(image: &DynamicImage) -> widget::image::Handle {
     let rgba = image::imageops::thumbnail(&image.to_rgba8(), THUMBNAIL_SIZE, THUMBNAIL_SIZE);
     widget::image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
+}
+
+/// A neutral gray stand-in for a page whose image couldn't be loaded —
+/// see `refresh_thumbnails` for why a placeholder, not a dropped entry.
+fn placeholder_thumbnail_handle() -> widget::image::Handle {
+    widget::image::Handle::from_rgba(
+        THUMBNAIL_SIZE,
+        THUMBNAIL_SIZE,
+        vec![120u8; (THUMBNAIL_SIZE as usize) * (THUMBNAIL_SIZE as usize) * 4],
+    )
 }
 
 /// The page preview at a fixed display width, with the current crop
