@@ -344,7 +344,7 @@ impl Document {
 
     /// Saves `image` as the next page and persists the manifest.
     pub fn add_page(&mut self, image: &DynamicImage) -> io::Result<()> {
-        let file_name = format!("{:04}.png", self.pages.len() + 1);
+        let file_name = format!("{:04}.png", self.next_page_file_number());
         image
             .save(self.session_dir.join(&file_name))
             .map_err(io::Error::other)?;
@@ -356,6 +356,31 @@ impl Document {
             text_layer: None,
         });
         self.persist_manifest()
+    }
+
+    /// One past the highest plain-numbered page file any page currently
+    /// references — deliberately **not** `pages.len() + 1`. Deleting a
+    /// middle page shrinks `len()` below the largest number already in
+    /// use, so a len-derived name would land on a file another surviving
+    /// page still references and overwrite its PNG with the new scan —
+    /// silently destroying an already-scanned page's pixels, the exact
+    /// data loss this project treats as unacceptable. Names written by
+    /// `apply_unpaper`/`split_page` carry `-cleaned-`/`-split-` infixes
+    /// and don't parse as plain numbers; skipping them is safe because
+    /// they can only collide with *unreferenced* orphan files (the
+    /// originals those operations deliberately leave behind), which are
+    /// fair game to overwrite.
+    fn next_page_file_number(&self) -> u32 {
+        self.pages
+            .iter()
+            .filter_map(|page| {
+                page.file_name
+                    .strip_suffix(".png")
+                    .and_then(|stem| stem.parse::<u32>().ok())
+            })
+            .max()
+            .unwrap_or(0)
+            + 1
     }
 
     pub fn rotate(&mut self, index: usize, clockwise: bool) -> io::Result<()> {
@@ -970,6 +995,124 @@ mod remove_many_probe {
             .expect("remove_many with no indices");
 
         assert_eq!(document.pages().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+}
+
+#[cfg(test)]
+mod add_page_naming_probe {
+    use super::Document;
+    use image::{DynamicImage, Rgb, RgbImage};
+    use std::path::PathBuf;
+
+    fn temp_base_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "scanrpaper-add-page-naming-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    fn tagged_page(tag: u8) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, Rgb([tag, tag, tag])))
+    }
+
+    fn first_pixel(document: &Document, index: usize) -> u8 {
+        document
+            .load_page_image(index)
+            .expect("load page")
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0[0]
+    }
+
+    /// Regression test: `add_page` used to derive its filename from
+    /// `pages.len() + 1`, so deleting a middle page and scanning again
+    /// reused the deleted page's successor's name — overwriting a
+    /// still-referenced PNG and silently destroying that scan's pixels.
+    #[test]
+    fn rescanning_after_a_delete_never_overwrites_a_referenced_page_file() {
+        let base_dir = temp_base_dir("delete-rescan");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        for tag in 0..3u8 {
+            document.add_page(&tagged_page(tag)).expect("add page");
+        }
+        // Pages are now [0001.png = 0, 0002.png = 1, 0003.png = 2]; drop
+        // the middle one so len() shrinks below the largest number in use.
+        document.remove(1).expect("remove middle");
+
+        document
+            .add_page(&tagged_page(9))
+            .expect("re-add after delete");
+
+        assert_eq!(document.pages().len(), 3);
+        assert_eq!(
+            first_pixel(&document, 0),
+            0,
+            "earliest page must be untouched"
+        );
+        assert_eq!(
+            first_pixel(&document, 1),
+            2,
+            "the surviving later page must keep its own pixels — its file \
+             was the collision target under the old len()+1 naming"
+        );
+        assert_eq!(first_pixel(&document, 2), 9, "new page holds the new scan");
+
+        // The damage (when it happened) was invisible until reload too:
+        // the manifest kept pointing at the overwritten file. Prove the
+        // fix survives one.
+        let reloaded = Document::load(document.session_dir().to_path_buf()).expect("reload");
+        assert_eq!(first_pixel(&reloaded, 1), 2);
+        assert_eq!(first_pixel(&reloaded, 2), 9);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    /// Deleting the *last* page is the case where old len()+1 naming
+    /// happened to be safe; pin that removing pages can never make
+    /// `add_page` reuse any referenced name by also exercising a tail
+    /// delete plus rescan.
+    #[test]
+    fn rescanning_after_a_tail_delete_also_gets_a_fresh_name() {
+        let base_dir = temp_base_dir("tail-delete-rescan");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        for tag in 0..3u8 {
+            document.add_page(&tagged_page(tag)).expect("add page");
+        }
+        document.remove(2).expect("remove last");
+
+        document
+            .add_page(&tagged_page(7))
+            .expect("re-add after tail delete");
+
+        assert_eq!(document.pages().len(), 3);
+        assert_eq!(first_pixel(&document, 1), 1);
+        assert_eq!(first_pixel(&document, 2), 7);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    /// The no-delete path keeps the canonical `NNNN.png` scheme in scan
+    /// order — `app.rs`'s `load_all_pages_probe` (and any user habit)
+    /// relies on fresh sessions numbering from 0001 upward.
+    #[test]
+    fn fresh_sessions_still_number_files_from_one_in_scan_order() {
+        let base_dir = temp_base_dir("canonical");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        for tag in 0..3u8 {
+            document.add_page(&tagged_page(tag)).expect("add page");
+        }
+
+        let names: Vec<&str> = document
+            .pages()
+            .iter()
+            .map(|page| page.file_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["0001.png", "0002.png", "0003.png"]);
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }
