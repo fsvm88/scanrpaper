@@ -3,7 +3,7 @@
 > **Contents:** Candidate and committed crates/libraries for SANE access, imaging, OCR, and PDF/DjVu export, plus the libcosmic UI toolkit.
 > **When to read:** Adding a dependency; checking what's already committed.
 >
-> **Status:** UI, SANE (with live scan progress), PNG/PNM imaging, the file-based document model, PDF export (image-only and searchable), DjVu export (image-only and searchable), crop/pixel adjustments, `unpaper`-based cleanup, OCR, and structured (`thiserror`-based) error handling are all committed (as of 2026-08-18, Phase 6 in progress). Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
+> **Status:** UI, SANE (with live scan progress), PNG/PNM imaging, the file-based document model, PDF export (image-only and searchable), DjVu export (image-only and searchable), crop/pixel adjustments, `unpaper`-based cleanup, OCR, and structured (`thiserror`-based) error handling are all committed (as of 2026-08-23, Phase 6 done). Mark a choice **[committed]** and back it with an ADR or a note here once code depends on it.
 
 ## Language
 

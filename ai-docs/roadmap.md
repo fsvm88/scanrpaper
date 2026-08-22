@@ -51,15 +51,16 @@ Per user direction, built directly as a libcosmic app rather than CLI-first:
 - Found and fixed two real bugs along the way: (1) `image`'s default PNM "Dynamic" header strategy writes PAM (`P7`) for 8-bit grayscale images, which neither `c44` nor `unpaper` accept (classic PGM/`P5` only) — fixed in both `djvu.rs` and `unpaper.rs` (the latter had the same latent bug, just never exercised until a grayscale/thresholded-page test hit it); (2) `djvm` has no invocation that exits 0 (always prints usage and exits 1 without a real command), so `djvu::is_available()` checks that the process could be *spawned* rather than its exit status.
 - Verified: permanent, hardware-independent CI tests (`djvu.rs`'s `djvu_pipeline_probe`, `app.rs`'s `export_djvu`) exercise the full write→compress→merge→OCR→embed pipeline and the atomic-rename crash-safety property; a real DjVu was also rendered to PNG (`ddjvu`) and its text extracted (`djvutxt`) for visual/manual confirmation.
 
-## Phase 6 — polish toward parity (in progress, 2026-08-16)
+## Phase 6 — polish toward parity ✅ done (2026-08-23)
 
 A broad survey of scantpaper's full feature set (menus/dialogs beyond what
 earlier phases already covered) turned this from "a few remaining items"
-into a real backlog. Landing it as a sequence of small, independently
+into a real backlog. Landed as a sequence of small, independently
 verified/committed slices rather than one big change — each sub-item below
-gets its own commit once implemented+tested+doc-updated, per this phase's
-own working style. Roughly prioritized low-risk/high-value first;
-high-risk items (interactive canvas UI in particular) intentionally last.
+got its own commit once implemented+tested+doc-updated. The phase's sweep
+is complete as of the 2026-08-23 review session; what remains is either
+blocked (ADF: no hardware; canvas overlay: no click-testing) or tracked in
+**Backlog** below and `gaps.md`.
 
 **Delivered so far:**
 - ✅ Live scan progress (`sane::SaneContext::scan`'s `on_progress`
@@ -207,6 +208,14 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   before the (progress-hook-less) `qpdf` call, so the status text is
   never left stale from whichever phase ran before it — see
   `engineering-log.md` #46. Closes `gaps.md` #1 entirely.
+- ✅ Review-hardening slice (2026-08-23, closes Phase 6): fixed a real
+  data-loss bug (`add_page`'s `len()+1` filename could overwrite a
+  still-referenced page's PNG after deleting a middle page — regression-
+  tested, test proven to fail against the old naming), made thumbnails
+  stay index-aligned when a page image fails to load (placeholder instead
+  of silent drop), and reconciled docs that still claimed cut/copy/paste
+  shipped after commit 5a01128 deliberately removed it — see
+  `engineering-log.md` #47. 93 → 96 tests.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
 - Interactive canvas box overlay (drag/resize word boxes, confidence/
@@ -215,6 +224,13 @@ high-risk items (interactive canvas UI in particular) intentionally last.
 - Batch/ADF workflows (duplex, multi-pass sessions) — still blocked on not
   having ADF hardware to verify against; SANE option wiring can follow the
   existing `describe_options` pattern once there's a way to test it.
+- Thumbnail/statistics performance at scale (`engineering-log.md` #47's
+  deferred M3): `refresh_thumbnails` re-decodes and re-encodes every page
+  on each mutation (rotate/crop/adjust/scan/split) synchronously on the UI
+  thread, and the blank/dark selectors compute full-image statistics inline;
+  fine for small documents, jank-prone at 50+ pages of 600dpi. Incremental
+  thumbnail updates plus moving loads/stats into `spawn_blocking`; needs a
+  scoping pass before large-document use.
 
 **Out of scope for now:** Packaging (Flatpak and/or distro packages) —
 removed from scope per explicit user direction, 2026-08-20 (previously
