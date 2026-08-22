@@ -170,11 +170,12 @@ high-risk items (interactive canvas UI in particular) intentionally last.
   configurable thresholds (`Config::blank_threshold`/`dark_threshold`) —
   see `engineering-log.md` #41. Further narrows `gaps.md` #9. Not
   screenshot/click-verified.
-- ✅ Cut/copy/paste in-app clipboard: `Document::paste_pages` (clones
-  `Page` structs, no file copy needed), `AppModel::clipboard`, Cut/Copy/
-  Paste buttons in the selection row — see `engineering-log.md` #42.
-  Closes `gaps.md` #9 except the two OCR-state selectors (no scanrpaper
-  equivalent to select from). Not screenshot/click-verified.
+- Removed (was ✅): cut/copy/paste in-app clipboard — landed per
+  `engineering-log.md` #42 (`Document::paste_pages`, `AppModel::clipboard`)
+  and removed again later the same phase by commit 5a01128, per explicit
+  user direction: move-up/move-down reordering covers the same ground.
+  Deliberate out-of-scope call, not a regression — see the correction in
+  `gaps.md` #9.
 - ✅ OCR text-layer editor (persisted layer + correction UI): `document::
   Page::text_layer`, `ocr::word_boxes` (direct `tesseract ... tsv`, the
   only invocation that reports per-word confidence), a "Text layer…"

@@ -417,6 +417,8 @@ UI: "Cut"/"Copy"/"Paste" buttons in a third scrollable row of `selection_row`, b
 
 Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` all clean, 74 tests total (up from 70). New `document::paste_pages_probe` (4 tests): paste-at-position leaves the original untouched and shifts later pages correctly; pasting multiple pages preserves their relative order; a destination past the end clamps to appending; two `Page` entries sharing one `file_name` are genuinely independently editable (edits one copy's crop, confirms the other — and the file on disk — are unaffected, the actual property the whole no-file-copy design leans on). Not screenshot/click-verified — same standing gap as #39/#41, per the session's #40 finding that mouse input doesn't reach the app in this environment yet.
 
+**Update (2026-08-23):** everything above describes a state that no longer exists on `main` — kept verbatim per this file's closed-items-move-here convention. Later the same day, commit 5a01128 (first hands-on interactive-testing UI pass) removed the entire clipboard (`Document::paste_pages`, `AppModel::clipboard`, the Cut/Copy/Paste buttons and messages) per explicit user direction recorded in that commit's message: page reordering via move-up/move-down was judged to cover the same ground. The clipboard is a deliberate out-of-scope call again, not shipped — see the correction in `gaps.md` #9 before citing this entry.
+
 ## 43. OCR text-layer editor: persisted, correctable per-page text layer
 
 **Status:** partially closed (Phase 6, 2026-08-20) — narrows `gaps.md` #10; export wiring and the interactive canvas overlay still open
