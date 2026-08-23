@@ -181,6 +181,13 @@ struct Manifest {
 
 /// A scan session: a directory on disk holding one PNG per page plus a
 /// manifest recording order and per-page rotation.
+///
+/// `Clone` is cheap and deliberate: this struct is metadata only (a path
+/// plus small `Page` records), never decoded image bytes, so handing a
+/// clone to a background thumbnail-decode task (`app.rs`'s
+/// `refresh_thumbnails`) costs nothing more than cloning a `PathBuf` and a
+/// `Vec<Page>`.
+#[derive(Clone)]
 pub struct Document {
     session_dir: PathBuf,
     pages: Vec<Page>,

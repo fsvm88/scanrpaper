@@ -434,8 +434,19 @@ pub struct AppModel {
     /// `gaps.md` #9).
     selected_pages: HashSet<usize>,
     /// Cached small previews, one per page, kept in sync with `document`.
-    /// Reflects the full pipeline (rotation + crop + adjustments).
+    /// Reflects the full pipeline (rotation + crop + adjustments). Starts
+    /// as loading placeholders and fills in incrementally as
+    /// `Message::ThumbnailReady` arrives from the background decode task
+    /// — see `refresh_thumbnails`.
     thumbnails: Vec<widget::image::Handle>,
+    /// Bumped by `invalidate_thumbnails` every time `thumbnails` is reset
+    /// (a fresh `refresh_thumbnails` call, or a document swap that clears
+    /// it outright). Tags each in-flight decode task and its
+    /// `ThumbnailReady` messages, so results from a superseded refresh —
+    /// e.g. the user deletes a page, or swaps documents, while the
+    /// previous refresh is still decoding — land nowhere instead of
+    /// overwriting a newer, differently-indexed thumbnail list.
+    thumbnail_generation: u64,
     /// Cached preview of `selected_page` with only rotation applied — the
     /// crop/adjustment editing view shows the whole page (with a crop
     /// overlay rectangle), not the already-cropped result.
@@ -550,7 +561,16 @@ pub enum Message {
     ScanProgress(f32),
     ScanFinished(Result<ScanOutcome, AppError>),
     SelectPage(usize),
-    RotatePage { clockwise: bool },
+    /// One page's background-decoded thumbnail, tagged with the
+    /// generation it was decoded for — see `AppModel::thumbnail_generation`.
+    ThumbnailReady {
+        generation: u64,
+        index: usize,
+        handle: widget::image::Handle,
+    },
+    RotatePage {
+        clockwise: bool,
+    },
     DeletePage,
     MovePageUp,
     MovePageDown,
@@ -746,6 +766,7 @@ impl cosmic::Application for AppModel {
             selected_page: None,
             selected_pages: HashSet::new(),
             thumbnails: Vec::new(),
+            thumbnail_generation: 0,
             preview: None,
             preview_size: None,
             zoom: None,
@@ -2047,9 +2068,7 @@ impl cosmic::Application for AppModel {
                 self.busy = false;
                 self.scan_progress = None;
                 match result {
-                    Ok(outcome) => {
-                        self.add_scanned_page(outcome);
-                    }
+                    Ok(outcome) => return self.add_scanned_page(outcome),
                     Err(err) => {
                         self.status = fl!("status-error", message = err.to_string());
                     }
@@ -2061,13 +2080,27 @@ impl cosmic::Application for AppModel {
                 self.refresh_preview();
             }
 
+            Message::ThumbnailReady {
+                generation,
+                index,
+                handle,
+            } => {
+                apply_generational_update(
+                    &mut self.thumbnails,
+                    self.thumbnail_generation,
+                    generation,
+                    index,
+                    handle,
+                );
+            }
+
             Message::RotatePage { clockwise } => {
                 if let Some(index) = self.selected_page {
                     if let Err(err) = self.document.rotate(index, clockwise) {
                         self.status = fl!("status-error", message = err.to_string());
                     }
-                    self.refresh_thumbnails();
                     self.refresh_preview();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2083,8 +2116,8 @@ impl cosmic::Application for AppModel {
                     // comment) — cleared rather than re-indexed, to keep
                     // this simple for a first pass.
                     self.selected_pages.clear();
-                    self.refresh_thumbnails();
                     self.refresh_preview();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2095,8 +2128,8 @@ impl cosmic::Application for AppModel {
                     }
                     self.selected_page = Some(index.saturating_sub(1));
                     self.selected_pages.clear();
-                    self.refresh_thumbnails();
                     self.refresh_preview();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2108,8 +2141,8 @@ impl cosmic::Application for AppModel {
                     self.selected_page =
                         Some((index + 1).min(self.document.pages().len().saturating_sub(1)));
                     self.selected_pages.clear();
-                    self.refresh_thumbnails();
                     self.refresh_preview();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2133,7 +2166,7 @@ impl cosmic::Application for AppModel {
                         self.document = document;
                         self.selected_page = None;
                         self.selected_pages.clear();
-                        self.thumbnails.clear();
+                        self.invalidate_thumbnails();
                         self.preview = None;
                         self.preview_size = None;
                         self.status = fl!("status-idle");
@@ -2167,9 +2200,9 @@ impl cosmic::Application for AppModel {
                             self.selected_resumable_session = None;
                             self.selected_page = Some(0);
                             self.selected_pages.clear();
-                            self.refresh_thumbnails();
                             self.refresh_preview();
                             self.status = fl!("status-idle");
+                            return self.refresh_thumbnails();
                         }
                         Err(err) => {
                             tracing::error!("failed to resume session {session_dir:?}: {err}");
@@ -2331,7 +2364,7 @@ impl cosmic::Application for AppModel {
                     if let Err(err) = self.document.set_crop(index, Some(crop)) {
                         self.status = fl!("status-error", message = err.to_string());
                     }
-                    self.refresh_thumbnails();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2340,7 +2373,7 @@ impl cosmic::Application for AppModel {
                     if let Err(err) = self.document.set_crop(index, None) {
                         self.status = fl!("status-error", message = err.to_string());
                     }
-                    self.refresh_thumbnails();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2349,7 +2382,7 @@ impl cosmic::Application for AppModel {
                     if let Err(err) = self.document.set_adjustments(index, adjustments) {
                         self.status = fl!("status-error", message = err.to_string());
                     }
-                    self.refresh_thumbnails();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2413,8 +2446,8 @@ impl cosmic::Application for AppModel {
                     }
                     self.split_position = None;
                     self.selected_pages.clear();
-                    self.refresh_thumbnails();
                     self.refresh_preview();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2489,8 +2522,8 @@ impl cosmic::Application for AppModel {
                         .selected_page
                         .filter(|_| page_count > 0)
                         .map(|index| index.min(page_count - 1));
-                    self.refresh_thumbnails();
                     self.refresh_preview();
+                    return self.refresh_thumbnails();
                 }
             }
 
@@ -2593,8 +2626,8 @@ impl cosmic::Application for AppModel {
                             } else {
                                 self.status = fl!("status-idle");
                             }
-                            self.refresh_thumbnails();
                             self.refresh_preview();
+                            return self.refresh_thumbnails();
                         }
                     }
                     Err(err) => {
@@ -3286,7 +3319,7 @@ impl AppModel {
     /// through `spawn_blocking`), a page's PNG write + manifest rename is a
     /// few local-disk milliseconds, not worth another round-trip through the
     /// blocking-task pool.
-    fn add_scanned_page(&mut self, outcome: ScanOutcome) {
+    fn add_scanned_page(&mut self, outcome: ScanOutcome) -> Task<cosmic::Action<Message>> {
         match self.document.add_page(&outcome.image) {
             Ok(()) => {
                 let index = self.document.pages().len() - 1;
@@ -3306,11 +3339,12 @@ impl AppModel {
                     self.status.push_str(" — ");
                     self.status.push_str(&outcome.warnings.join("; "));
                 }
-                self.refresh_thumbnails();
                 self.refresh_preview();
+                self.refresh_thumbnails()
             }
             Err(err) => {
                 self.status = fl!("status-error", message = err.to_string());
+                Task::none()
             }
         }
     }
@@ -3323,22 +3357,58 @@ impl AppModel {
         load_all_pages(&self.document)
     }
 
-    fn refresh_thumbnails(&mut self) {
-        // One handle per page, always — a page whose image can't be loaded
-        // gets a placeholder rather than being dropped, so the list stays
-        // index-aligned with `document.pages()` (a dropped entry used to
-        // shift every later checkbox/image pairing). Export refuses to run
-        // on such a document (`load_all_pages`); this only degrades the
-        // preview.
-        self.thumbnails = (0..self.document.pages().len())
-            .map(|index| match self.document.load_page_image(index) {
-                Ok(image) => to_thumbnail_handle(&image),
-                Err(err) => {
-                    tracing::error!("failed to build thumbnail for page {}: {err}", index + 1);
-                    placeholder_thumbnail_handle()
-                }
-            })
-            .collect();
+    /// Bumps `thumbnail_generation` and resets `thumbnails` to loading
+    /// placeholders sized to the current page count. The single seam every
+    /// mutation site goes through — including the plain `thumbnails.clear()`
+    /// a new/resumed session used to do directly — so a decode result from
+    /// a since-superseded refresh can never land on a newer, differently
+    /// laid-out document (see `thumbnail_generation`'s doc comment).
+    fn invalidate_thumbnails(&mut self) -> u64 {
+        self.thumbnail_generation += 1;
+        self.thumbnails = vec![loading_thumbnail_handle(); self.document.pages().len()];
+        self.thumbnail_generation
+    }
+
+    /// Rebuilds `thumbnails` in the background. One `spawn_blocking` task
+    /// decodes pages sequentially — deliberately not one task per page,
+    /// since a page's decoded RGBA buffer is tens of MB and a large
+    /// document would otherwise hold that many in flight at once, the
+    /// exact memory regression this pipeline exists to avoid — and streams
+    /// each result back as `Message::ThumbnailReady` as soon as it's
+    /// ready, same `spawn_blocking` + channel shape as `StartScan`'s
+    /// progress stream. The UI stays responsive throughout, and thumbnails
+    /// fill in top-to-bottom rather than all appearing at once at the end.
+    ///
+    /// A page whose image can't be loaded still gets a (distinct, darker)
+    /// placeholder handle rather than being dropped, so the list stays
+    /// index-aligned with `document.pages()` (a dropped entry used to
+    /// shift every later checkbox/image pairing). Export refuses to run on
+    /// such a document (`load_all_pages`); this only degrades the preview.
+    fn refresh_thumbnails(&mut self) -> Task<cosmic::Action<Message>> {
+        let generation = self.invalidate_thumbnails();
+        if self.document.pages().is_empty() {
+            return Task::none();
+        }
+
+        let document = self.document.clone();
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        tokio::task::spawn_blocking(move || {
+            for index in 0..document.pages().len() {
+                let handle = match document.load_page_image(index) {
+                    Ok(image) => to_thumbnail_handle(&image),
+                    Err(err) => {
+                        tracing::error!("failed to build thumbnail for page {}: {err}", index + 1);
+                        error_thumbnail_handle()
+                    }
+                };
+                let _ = tx.unbounded_send(Message::ThumbnailReady {
+                    generation,
+                    index,
+                    handle,
+                });
+            }
+        });
+        cosmic::task::stream(rx)
     }
 
     fn refresh_preview(&mut self) {
@@ -3529,6 +3599,51 @@ fn sanitize_title_for_file_name(title: &str) -> Option<String> {
     }
     let trimmed = result.trim().trim_matches('.').trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(test)]
+mod thumbnail_update_probe {
+    // Regression coverage for `apply_generational_update`, the seam
+    // `Message::ThumbnailReady` goes through. Last session's M2 bug was
+    // thumbnails shifting out of alignment with `document.pages()` via a
+    // dropped `filter_map` entry; this is the same user-visible failure
+    // mode (a background result landing at the wrong slot, or landing at
+    // all after the document it was decoded for is gone) reintroduced by
+    // a different mechanism — async delivery racing a delete/reorder or a
+    // document swap.
+    use super::apply_generational_update;
+
+    #[test]
+    fn a_current_generation_result_lands_at_its_index() {
+        let mut items = vec![0, 0, 0];
+        let applied = apply_generational_update(&mut items, 1, 1, 1, 42);
+        assert!(applied);
+        assert_eq!(items, vec![0, 42, 0]);
+    }
+
+    #[test]
+    fn a_stale_generation_result_is_dropped() {
+        // Simulates a decode task from a superseded refresh (the document
+        // changed again before it finished) still delivering a message.
+        let mut items = vec![0, 0, 0];
+        let applied = apply_generational_update(&mut items, 2, 1, 1, 42);
+        assert!(!applied);
+        assert_eq!(
+            items,
+            vec![0, 0, 0],
+            "a stale result must not overwrite a live slot"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_index_is_dropped_instead_of_panicking() {
+        // Simulates a delete shrinking the vec while a same-generation
+        // decode for a since-removed page's index is still in flight.
+        let mut items = vec![0, 0, 0];
+        let applied = apply_generational_update(&mut items, 1, 1, 5, 42);
+        assert!(!applied);
+        assert_eq!(items, vec![0, 0, 0]);
+    }
 }
 
 #[cfg(test)]
@@ -4642,6 +4757,30 @@ fn dropdown_or_placeholder(
     }
 }
 
+/// Applies one background result tagged with the generation it was
+/// produced for, dropping it instead if it's stale (superseded by a later
+/// `invalidate_thumbnails` call) or out of range (a delete/reorder raced
+/// ahead of it and shrank the vec). Returns whether it was applied.
+/// Generic over `T` — not `widget::image::Handle` specifically — purely so
+/// this seam is unit-testable without needing `Handle` equality; the only
+/// real caller is `Message::ThumbnailReady`.
+fn apply_generational_update<T>(
+    items: &mut [T],
+    current_generation: u64,
+    message_generation: u64,
+    index: usize,
+    value: T,
+) -> bool {
+    if message_generation != current_generation {
+        return false;
+    }
+    let Some(slot) = items.get_mut(index) else {
+        return false;
+    };
+    *slot = value;
+    true
+}
+
 fn to_handle(image: &DynamicImage) -> widget::image::Handle {
     let rgba = image.to_rgba8();
     widget::image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
@@ -4652,14 +4791,28 @@ fn to_thumbnail_handle(image: &DynamicImage) -> widget::image::Handle {
     widget::image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
 }
 
-/// A neutral gray stand-in for a page whose image couldn't be loaded —
-/// see `refresh_thumbnails` for why a placeholder, not a dropped entry.
-fn placeholder_thumbnail_handle() -> widget::image::Handle {
+fn solid_thumbnail_handle(gray: u8) -> widget::image::Handle {
     widget::image::Handle::from_rgba(
         THUMBNAIL_SIZE,
         THUMBNAIL_SIZE,
-        vec![120u8; (THUMBNAIL_SIZE as usize) * (THUMBNAIL_SIZE as usize) * 4],
+        vec![gray; (THUMBNAIL_SIZE as usize) * (THUMBNAIL_SIZE as usize) * 4],
     )
+}
+
+/// A lighter-gray stand-in shown for a page whose thumbnail hasn't
+/// finished decoding yet — see `refresh_thumbnails`. Deliberately distinct
+/// from `error_thumbnail_handle`'s darker gray: unlike the old synchronous
+/// version, "still loading" is now a real, persistent, user-visible state,
+/// not just an instant before a decode result — conflating it with "failed
+/// to load" would make a slow page indistinguishable from a broken one.
+fn loading_thumbnail_handle() -> widget::image::Handle {
+    solid_thumbnail_handle(200)
+}
+
+/// A darker-gray stand-in for a page whose image couldn't be loaded — see
+/// `refresh_thumbnails` for why a placeholder, not a dropped entry.
+fn error_thumbnail_handle() -> widget::image::Handle {
+    solid_thumbnail_handle(120)
 }
 
 /// The page preview at a fixed display width, with the current crop
