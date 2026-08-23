@@ -3,8 +3,8 @@
 use crate::config::{Config, CustomPaper, ScanProfile};
 use crate::djvu;
 use crate::document::{
-    Adjustments, CropRect, Document, SplitDirection, TextWord, cap_resumable_sessions,
-    find_resumable_sessions,
+    Adjustments, CropRect, Document, PageStatistics, SplitDirection, TextWord,
+    cap_resumable_sessions, find_resumable_sessions,
 };
 use crate::export::{self, ImageExportFormat};
 use crate::fl;
@@ -447,6 +447,18 @@ pub struct AppModel {
     /// previous refresh is still decoding — land nowhere instead of
     /// overwriting a newer, differently-indexed thumbnail list.
     thumbnail_generation: u64,
+    /// Tags each in-flight background blank/dark-page statistics scan
+    /// (`Message::SelectBlankPages`/`SelectDarkPages`, via
+    /// `spawn_page_selection_scan`). Bumped both when a new scan starts
+    /// (cancelling a previous still-running one) and by
+    /// `invalidate_thumbnails` (any document mutation can change which
+    /// pages match, or shift/remove indices a scan already committed to
+    /// computing against) — either way, a scan whose generation no
+    /// longer matches has its whole result discarded rather than
+    /// partially applied, so `selected_pages` is never left holding a
+    /// selection computed against a document that no longer exists in
+    /// that shape.
+    selection_generation: u64,
     /// Cached preview of `selected_page` with only rotation applied — the
     /// crop/adjustment editing view shows the whole page (with a crop
     /// overlay rectangle), not the already-cropped result.
@@ -600,6 +612,13 @@ pub enum Message {
     SelectEvenPages,
     SelectBlankPages,
     SelectDarkPages,
+    /// The full result of a background blank/dark-page scan, tagged with
+    /// the generation it was computed for — see
+    /// `AppModel::selection_generation`.
+    PageSelectionScanFinished {
+        generation: u64,
+        matched: HashSet<usize>,
+    },
     SetBlankThreshold(f32),
     SetDarkThreshold(f32),
     DeleteSelectedPages,
@@ -767,6 +786,7 @@ impl cosmic::Application for AppModel {
             selected_pages: HashSet::new(),
             thumbnails: Vec::new(),
             thumbnail_generation: 0,
+            selection_generation: 0,
             preview: None,
             preview_size: None,
             zoom: None,
@@ -2480,24 +2500,24 @@ impl cosmic::Application for AppModel {
 
             Message::SelectBlankPages => {
                 let threshold = self.config.blank_threshold;
-                self.selected_pages = (0..self.document.pages().len())
-                    .filter(|&index| {
-                        self.document
-                            .page_statistics(index)
-                            .is_ok_and(|stats| stats.std_dev <= threshold)
-                    })
-                    .collect();
+                return self.spawn_page_selection_scan(move |stats| stats.std_dev <= threshold);
             }
 
             Message::SelectDarkPages => {
                 let threshold = self.config.dark_threshold;
-                self.selected_pages = (0..self.document.pages().len())
-                    .filter(|&index| {
-                        self.document
-                            .page_statistics(index)
-                            .is_ok_and(|stats| stats.mean <= threshold)
-                    })
-                    .collect();
+                return self.spawn_page_selection_scan(move |stats| stats.mean <= threshold);
+            }
+
+            Message::PageSelectionScanFinished {
+                generation,
+                matched,
+            } => {
+                apply_generational_replace(
+                    &mut self.selected_pages,
+                    self.selection_generation,
+                    generation,
+                    matched,
+                );
             }
 
             Message::SetBlankThreshold(threshold) => {
@@ -3366,6 +3386,13 @@ impl AppModel {
     fn invalidate_thumbnails(&mut self) -> u64 {
         self.thumbnail_generation += 1;
         self.thumbnails = vec![loading_thumbnail_handle(); self.document.pages().len()];
+        // Any document mutation can change which pages a blank/dark scan
+        // would match, or shift/remove the indices it's computing
+        // against — bumped here too so a same-generation-otherwise scan
+        // still in flight has its result discarded rather than applied
+        // against a document that's since changed shape. See
+        // `selection_generation`'s doc comment.
+        self.selection_generation += 1;
         self.thumbnail_generation
     }
 
@@ -3409,6 +3436,48 @@ impl AppModel {
             }
         });
         cosmic::task::stream(rx)
+    }
+
+    /// Runs `matches` against every page's `PageStatistics` in the
+    /// background (`Document::page_statistics` decodes the page fresh and
+    /// walks every pixel twice — real work for a large document, not
+    /// worth blocking the UI thread for) and replaces `selected_pages`
+    /// with the full match set once the whole scan completes.
+    ///
+    /// Deliberately one shot, not incremental like `refresh_thumbnails`:
+    /// the previous, synchronous version replaced `selected_pages`
+    /// atomically, and an incremental per-page insert would risk leaving
+    /// a *partial* selection behind if a document mutation invalidated
+    /// the scan partway through — something the old code could never
+    /// produce. Bumping `selection_generation` here, and again in
+    /// `invalidate_thumbnails`, means a stale result is discarded whole
+    /// rather than partially applied — see `selection_generation`'s doc
+    /// comment.
+    fn spawn_page_selection_scan(
+        &mut self,
+        matches: impl Fn(PageStatistics) -> bool + Send + 'static,
+    ) -> Task<cosmic::Action<Message>> {
+        self.selection_generation += 1;
+        let generation = self.selection_generation;
+        if self.document.pages().is_empty() {
+            self.selected_pages.clear();
+            return Task::none();
+        }
+
+        let document = self.document.clone();
+        cosmic::task::future(async move {
+            let matched = tokio::task::spawn_blocking(move || {
+                (0..document.pages().len())
+                    .filter(|&index| document.page_statistics(index).is_ok_and(&matches))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            Message::PageSelectionScanFinished {
+                generation,
+                matched,
+            }
+        })
     }
 
     fn refresh_preview(&mut self) {
@@ -3643,6 +3712,44 @@ mod thumbnail_update_probe {
         let applied = apply_generational_update(&mut items, 1, 1, 5, 42);
         assert!(!applied);
         assert_eq!(items, vec![0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod page_selection_scan_probe {
+    // Regression coverage for `apply_generational_replace`, the seam
+    // `Message::PageSelectionScanFinished` goes through. Unlike
+    // `apply_generational_update`'s per-slot writes, this seam exists
+    // specifically to avoid ever exposing a *partial* selection — a
+    // stale result must leave the target completely untouched, not
+    // half-applied.
+    use super::apply_generational_replace;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_current_generation_result_replaces_the_target() {
+        let mut selected: HashSet<usize> = [0].into_iter().collect();
+        let matched: HashSet<usize> = [1, 2].into_iter().collect();
+        let applied = apply_generational_replace(&mut selected, 3, 3, matched.clone());
+        assert!(applied);
+        assert_eq!(selected, matched);
+    }
+
+    #[test]
+    fn a_stale_generation_result_is_dropped_without_touching_the_target() {
+        // Simulates a document mutation (or a newer scan starting)
+        // invalidating a scan whose result arrives after the fact — the
+        // previous selection, whatever it was, must survive untouched
+        // rather than being partially or wholly replaced by stale data.
+        let mut selected: HashSet<usize> = [0, 4].into_iter().collect();
+        let stale_matched: HashSet<usize> = [1, 2].into_iter().collect();
+        let applied = apply_generational_replace(&mut selected, 4, 3, stale_matched);
+        assert!(!applied);
+        assert_eq!(
+            selected,
+            [0, 4].into_iter().collect(),
+            "a stale result must not touch the existing selection, not even partially"
+        );
     }
 }
 
@@ -4778,6 +4885,29 @@ fn apply_generational_update<T>(
         return false;
     };
     *slot = value;
+    true
+}
+
+/// Applies one whole-value background result tagged with the generation
+/// it was computed for, dropping it instead if stale (superseded by a
+/// later `spawn_page_selection_scan` call or document mutation). Returns
+/// whether it was applied. A separate function from
+/// `apply_generational_update` rather than a shared abstraction over
+/// both: that one targets one slot in a slice by index, this one
+/// replaces the whole target in one atomic write — deliberately, so a
+/// stale scan can never leave `selected_pages` holding a partial result
+/// (see `spawn_page_selection_scan`'s doc comment). The only real caller
+/// is `Message::PageSelectionScanFinished`.
+fn apply_generational_replace<T>(
+    target: &mut T,
+    current_generation: u64,
+    message_generation: u64,
+    value: T,
+) -> bool {
+    if message_generation != current_generation {
+        return false;
+    }
+    *target = value;
     true
 }
 
