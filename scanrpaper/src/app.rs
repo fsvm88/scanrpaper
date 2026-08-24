@@ -389,6 +389,15 @@ pub struct AppModel {
     devices: Vec<DeviceInfo>,
     /// Index into `devices` of the currently selected scanner.
     selected_device: Option<usize>,
+    /// Whether the start view (scanner/session picker) is showing instead
+    /// of the workspace. True on launch; dismissed by choosing a device,
+    /// resuming a session, or the auto-skip rule in `DevicesLoaded`
+    /// (exactly one device and nothing resumable). Deliberately a stage
+    /// in this one window, not a second window, and never re-entered
+    /// during a run: an unplugged scanner keeps the workspace showing the
+    /// stale device name (as before this field existed), and switching
+    /// devices happens in the Scanner card.
+    setup_view: bool,
     /// Mode/resolution values the selected device actually supports.
     capabilities: ScanCapabilities,
     selected_mode: Option<usize>,
@@ -657,6 +666,14 @@ pub enum Message {
     SetViewAfterExport(bool),
     SetFilenameTemplate(String),
     SelectResumableSession(usize),
+    /// One-click resume from the start view: selects the session, then
+    /// runs `ResumeSession` — the workspace's two-step (pick in the
+    /// dropdown, then press Resume) collapsed to the row's own button.
+    ResumeSessionAt(usize),
+    /// Same collapse for the start view's per-row delete: selects the
+    /// session, then runs `DeleteResumableSession` (which still asks for
+    /// confirmation before touching disk).
+    DeleteSessionAt(usize),
     ResumeSession,
     DeleteResumableSession,
     ConfirmDeleteResumableSession,
@@ -773,6 +790,7 @@ impl cosmic::Application for AppModel {
             sane_context,
             devices: Vec::new(),
             selected_device: None,
+            setup_view: true,
             capabilities: ScanCapabilities::default(),
             selected_mode: None,
             selected_resolution: None,
@@ -1029,6 +1047,9 @@ impl cosmic::Application for AppModel {
 
     /// Describes the interface based on the current state of the application model.
     fn view(&self) -> Element<'_, Self::Message> {
+        if self.setup_view {
+            return self.start_view();
+        }
         let space_s = cosmic::theme::spacing().space_s;
 
         // Both the panes row and the outer column need an explicit
@@ -1111,7 +1132,23 @@ impl cosmic::Application for AppModel {
                 self.busy = false;
                 match result {
                     Ok(devices) => {
-                        self.selected_device = (!devices.is_empty()).then_some(0);
+                        // Start view's auto-skip rule: exactly one device
+                        // and nothing resumable — there's nothing to ask,
+                        // so go straight to the workspace with it
+                        // selected. Otherwise leave `selected_device`
+                        // unset so the start view asks: zero devices have
+                        // nothing to select, several make the choice
+                        // matter, and a lone device alongside resumable
+                        // sessions means resuming may be the actual
+                        // intent. (This used to reset to device 0 on
+                        // every listing, even a manual refresh with a
+                        // different device already chosen — keeping an
+                        // existing selection is the friendlier read of
+                        // the same refresh.)
+                        if start_view_auto_skips(devices.len(), self.resumable_sessions.len()) {
+                            self.selected_device = Some(0);
+                            self.setup_view = false;
+                        }
                         self.status = if devices.is_empty() {
                             fl!("no-devices")
                         } else {
@@ -1149,6 +1186,7 @@ impl cosmic::Application for AppModel {
 
             Message::SelectDevice(index) => {
                 self.selected_device = Some(index);
+                self.setup_view = false;
                 self.capabilities = ScanCapabilities::default();
                 self.selected_mode = None;
                 self.selected_resolution = None;
@@ -1618,6 +1656,16 @@ impl cosmic::Application for AppModel {
                 self.selected_resumable_session = Some(index);
             }
 
+            Message::ResumeSessionAt(index) => {
+                self.selected_resumable_session = Some(index);
+                return self.update(Message::ResumeSession);
+            }
+
+            Message::DeleteSessionAt(index) => {
+                self.selected_resumable_session = Some(index);
+                return self.update(Message::DeleteResumableSession);
+            }
+
             Message::ResumeSession => {
                 if let Some(session_dir) = self
                     .selected_resumable_session
@@ -1627,6 +1675,7 @@ impl cosmic::Application for AppModel {
                     match Document::load(session_dir.clone()) {
                         Ok(document) => {
                             tracing::info!("resumed session {session_dir:?}");
+                            self.setup_view = false;
                             self.document = document;
                             self.resumable_sessions.retain(|dir| *dir != session_dir);
                             self.selected_resumable_session = None;
@@ -2577,6 +2626,106 @@ impl AppModel {
         .push(widget::divider::horizontal::default())
         .width(Length::Fill)
         .into()
+    }
+
+    /// The start view shown while `setup_view` is set: pick a scanner for
+    /// a new session, or resume a previous one — instead of landing on
+    /// the workspace's three rows of controls over empty sidebars. A
+    /// stage in this one window, not a second window: everything it needs
+    /// is already in the model, and libcosmic's multi-window mode would
+    /// double the state surface (a second view closure, focus/surface
+    /// plumbing, cross-window sync) for no gain. Auto-skipped entirely by
+    /// `DevicesLoaded` when exactly one device exists and nothing is
+    /// resumable.
+    fn start_view(&self) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+
+        // One row per discovered device — the row's Choose button is the
+        // action. (A whole-row custom button would need the same
+        // outer-widget width dance as the Scan button for no extra
+        // clarity; see `left_sidebar`'s scan-button comment.)
+        let mut device_rows = widget::column::with_capacity(self.devices.len());
+        if self.devices.is_empty() {
+            device_rows = device_rows.push(widget::text::body(fl!("no-devices")));
+        }
+        for (index, device) in self.devices.iter().enumerate() {
+            device_rows = device_rows.push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::text::body(format!("{} {}", device.vendor, device.model))
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        widget::button::suggested(fl!("setup-choose"))
+                            .on_press_maybe((!self.busy).then_some(Message::SelectDevice(index))),
+                    )
+                    .spacing(space_s)
+                    .align_y(Alignment::Center),
+            );
+        }
+        let scanner_card = titled_card(
+            fl!("scanner-label"),
+            widget::column::with_capacity(2)
+                .push(device_rows.spacing(space_s))
+                .push(
+                    widget::button::text(fl!("refresh-devices"))
+                        .class(warning_button_style())
+                        .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
+                )
+                .spacing(space_s),
+            Length::Fill,
+        );
+
+        let mut start_column = widget::column::with_capacity(5)
+            .push(widget::text::title2(fl!("setup-title")))
+            .push(widget::text::body(fl!("setup-subtitle")))
+            .push(scanner_card)
+            .spacing(space_s);
+
+        // Resumable sessions, one row each: label, then one-click
+        // Resume/Delete (`ResumeSessionAt`/`DeleteSessionAt` select the
+        // row's session, then run the same handlers the workspace's
+        // dropdown-driven buttons do — delete still confirms).
+        if !self.resumable_sessions.is_empty() {
+            let mut session_rows = widget::column::with_capacity(self.resumable_sessions.len());
+            for (index, dir) in self.resumable_sessions.iter().enumerate() {
+                session_rows = session_rows.push(
+                    widget::row::with_capacity(3)
+                        .push(widget::text::body(Document::session_label(dir)).width(Length::Fill))
+                        .push(
+                            widget::button::standard(fl!("resume-session-button")).on_press_maybe(
+                                (!self.busy).then_some(Message::ResumeSessionAt(index)),
+                            ),
+                        )
+                        .push(
+                            widget::button::destructive(fl!("delete-session-button"))
+                                .on_press_maybe(
+                                    (!self.busy).then_some(Message::DeleteSessionAt(index)),
+                                ),
+                        )
+                        .spacing(space_s)
+                        .align_y(Alignment::Center),
+                );
+            }
+            start_column = start_column.push(titled_card(
+                fl!("sessions-section"),
+                session_rows.spacing(space_s),
+                Length::Fill,
+            ));
+        }
+
+        // Listing progress and errors surface here — the only status
+        // line the start view needs.
+        start_column = start_column.push(widget::text::body(self.status.clone()));
+
+        widget::container(start_column)
+            .max_width(640)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .padding(space_s)
+            .into()
     }
 
     /// Left sidebar: the Scan button (deliberately huge — it's what
@@ -3755,6 +3904,33 @@ mod thumbnail_update_probe {
         let applied = apply_generational_update(&mut items, 1, 1, 5, 42);
         assert!(!applied);
         assert_eq!(items, vec![0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod start_view_auto_skip_probe {
+    // Pins the start view's auto-skip rule — a user-approved product
+    // decision (skip only when exactly one device exists and nothing is
+    // resumable; ask in every other case), not an implementation detail
+    // free to drift.
+    use super::start_view_auto_skips;
+
+    #[test]
+    fn one_device_and_nothing_resumable_skips() {
+        assert!(start_view_auto_skips(1, 0));
+    }
+
+    #[test]
+    fn a_lone_device_alongside_resumable_sessions_still_asks() {
+        assert!(!start_view_auto_skips(1, 1));
+        assert!(!start_view_auto_skips(1, 5));
+    }
+
+    #[test]
+    fn zero_or_several_devices_still_ask() {
+        assert!(!start_view_auto_skips(0, 0));
+        assert!(!start_view_auto_skips(2, 0));
+        assert!(!start_view_auto_skips(3, 2));
     }
 }
 
@@ -4981,6 +5157,17 @@ fn apply_generational_replace<T>(
     }
     *target = value;
     true
+}
+
+/// The start view's auto-skip rule: with exactly one discovered device
+/// and nothing resumable, there is nothing to ask — `DevicesLoaded`
+/// selects the device and dismisses the start view outright. Any other
+/// combination (zero or several devices; a lone device alongside
+/// resumable sessions) leaves the choice to the start view. Kept a pure
+/// function so the rule — a user-approved product decision, not an
+/// implementation detail — is pinned by test.
+fn start_view_auto_skips(device_count: usize, resumable_count: usize) -> bool {
+    device_count == 1 && resumable_count == 0
 }
 
 fn to_handle(image: &DynamicImage) -> widget::image::Handle {
