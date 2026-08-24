@@ -27,10 +27,14 @@ fn main() -> cosmic::iced::Result {
     // Settings for configuring the application window and iced runtime.
     // Cosmic's own default (1024x768) let the window shrink to a size
     // that clipped/wrapped the top bar's dropdowns and quick-export
-    // buttons — floor it at 25% bigger in both dimensions (1280x960) and
-    // open at that size by default, so the top bar always has room.
+    // buttons. Opened at 1600x1000 now: the top bar is titled cards, and
+    // long device names ("Brother DCP-L3520CDW" over eSCL) plus the
+    // profiles row want more width than the old 1280 default gave them;
+    // 1000 height still fits a 1080p panel with room to spare. The
+    // minimum stays at the old default so the top bar keeps its room
+    // even if the user shrinks the window.
     let settings = cosmic::app::Settings::default()
-        .size(cosmic::iced::Size::new(1280.0, 960.0))
+        .size(cosmic::iced::Size::new(1600.0, 1000.0))
         .size_limits(
             cosmic::iced::Limits::NONE
                 .min_width(1280.0)

@@ -1030,608 +1030,20 @@ impl cosmic::Application for AppModel {
     /// Describes the interface based on the current state of the application model.
     fn view(&self) -> Element<'_, Self::Message> {
         let space_s = cosmic::theme::spacing().space_s;
-        let space_xs = cosmic::theme::spacing().space_xs;
-        let space_xxs = cosmic::theme::spacing().space_xxs;
 
-        let device_names: Vec<String> = self
-            .devices
-            .iter()
-            .map(|d| format!("{} {}", d.vendor, d.model))
-            .collect();
-        let resolution_names: Vec<String> = self
-            .capabilities
-            .resolutions
-            .iter()
-            .map(|dpi| format!("{dpi} dpi"))
-            .collect();
-        let paper_formats = self.supported_paper_formats();
-        let paper_size_names: Vec<String> = std::iter::once(fl!("paper-manual"))
-            .chain(paper_formats.iter().map(|format| format.label()))
-            .collect();
-
-        // Resume-a-crashed-session, at the far left of the top bar: a
-        // dropdown of "YYYY-MM-DD HH:MM:SS" timestamps (`Document::
-        // session_label`) when any exist, otherwise a plain disabled-looking
-        // label — never an empty gap where the control would otherwise be.
-        let resume_widget: Element<'_, Message> = if self.resumable_sessions.is_empty() {
-            widget::text::body(fl!("no-crashed-session")).into()
-        } else {
-            let session_labels: Vec<String> = self
-                .resumable_sessions
-                .iter()
-                .map(|dir| Document::session_label(dir))
-                .collect();
-            let sessions_placeholder =
-                fl!("crashed-sessions-detected", count = session_labels.len());
-            widget::row::with_capacity(3)
-                .push(
-                    widget::dropdown::popup_dropdown(
-                        session_labels,
-                        self.selected_resumable_session,
-                        Message::SelectResumableSession,
-                        cosmic::iced::window::Id::RESERVED,
-                        Message::Surface,
-                        |message| message,
-                    )
-                    .placeholder(sessions_placeholder),
-                )
-                .push(
-                    widget::button::standard(fl!("resume-session-button")).on_press_maybe(
-                        (!self.busy && self.selected_resumable_session.is_some())
-                            .then_some(Message::ResumeSession),
-                    ),
-                )
-                .push(
-                    widget::button::destructive(fl!("delete-session-button")).on_press_maybe(
-                        (!self.busy && self.selected_resumable_session.is_some())
-                            .then_some(Message::DeleteResumableSession),
-                    ),
-                )
-                .spacing(space_s)
-                .align_y(Alignment::Center)
-                .into()
-        };
-
-        // Quick-export cluster, pinned to the bottom of the right sidebar
-        // (below the scrollable per-page tools, not inside it) — one
-        // button per format. Each just opens that format's settings modal
-        // (`dialog()`'s `export_dialog` branches) rather than exporting
-        // immediately; the modal's own "Export" action does what these
-        // used to do directly. Used to live at the far right of the top
-        // bar, but the device/mode/resolution/paper-size dropdowns already
-        // fill that row once a real device is selected — there was no
-        // room left for it there (confirmed via an interactive
-        // screenshot: the row demanded more width than the window had).
-        // `flex_row`, not a fixed `row`, for the same reason as the left
-        // sidebar's bulk-selection buttons: six buttons don't fit the
-        // sidebar's width on one line.
-        // PDF and DjVu share one button/dialog (`ExportDialogKind::Document`
-        // already offered both "Export as PDF"/"Export as DjVu" actions in
-        // one modal — see its doc comment) — labeling the launcher button
-        // "PDF" while it also produced DjVu was the actual mismatch this
-        // fixes, not a functional change to the dialog itself.
-        // Cosmic's default text-button metrics (height 32/space_l, padding
-        // [0, 16]/space_s, font 14, line-height 20) bumped 15% per explicit
-        // user direction, for a more prominent export cluster.
-        let export_button = |label: String, message: Option<Message>| {
-            widget::button::standard(label)
-                .height(Length::Fixed(37.0))
-                .padding([0.0, 18.0])
-                .font_size(16)
-                .line_height(23)
-                .on_press_maybe(message)
-        };
-        let mut export_buttons: Vec<Element<'static, Message>> = vec![
-            export_button(
-                if self.djvu_available {
-                    fl!("export-pdf-djvu")
-                } else {
-                    fl!("export-pdf")
-                },
-                (!self.busy && !self.document.is_empty())
-                    .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
-            )
-            .into(),
-            export_button(
-                fl!("export-tiff"),
-                (!self.busy && !self.document.is_empty())
-                    .then_some(Message::OpenExportDialog(ExportDialogKind::Tiff)),
-            )
-            .into(),
-            export_button(
-                fl!("export-png"),
-                (!self.busy && !self.document.is_empty())
-                    .then_some(Message::OpenExportDialog(ExportDialogKind::Png)),
-            )
-            .into(),
-            export_button(
-                fl!("export-jpeg"),
-                (!self.busy && !self.document.is_empty())
-                    .then_some(Message::OpenExportDialog(ExportDialogKind::Jpeg)),
-            )
-            .into(),
-        ];
-        if self.ocr_available {
-            export_buttons.push(
-                export_button(
-                    fl!("export-text"),
-                    (!self.busy && !self.document.is_empty())
-                        .then_some(Message::OpenExportDialog(ExportDialogKind::Text)),
-                )
-                .into(),
-            );
-        }
-        let export_quick_row = widget::flex_row(export_buttons)
-            .row_spacing(space_s)
-            .column_spacing(space_s)
-            .width(Length::Fill)
-            .justify_content(widget::JustifyContent::Center);
-
-        // --- Top bar: session/scanner/profile settings, below the header
-        // --- toolbar (moved out of the right sidebar — this is one row per
-        // group now that the top bar has the full window width to work
-        // with, instead of one dropdown per line in a 300px-wide column).
-        // Three rows, not one: session management (New Session/Resume/
-        // Delete), scanner+scan settings (device/mode/resolution/paper
-        // size/Refresh), and profiles, each its own concern — confirmed via
-        // an interactive screenshot that cramming session+scanner controls
-        // onto one row read as a single undifferentiated wall of controls.
-        let session_row = widget::row::with_capacity(2)
-            .push(
-                widget::button::suggested(fl!("new-session"))
-                    .on_press_maybe((!self.busy).then_some(Message::NewSession)),
-            )
-            .push(resume_widget)
-            .spacing(space_s)
-            .align_y(Alignment::Center);
-
-        let scanner_row = widget::row::with_capacity(6)
-            .push(
-                widget::button::text(fl!("refresh-devices"))
-                    .class(warning_button_style())
-                    .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
-            )
-            .push(dropdown_or_placeholder(
-                device_names.clone(),
-                self.selected_device,
-                fl!("no-devices"),
-                Message::SelectDevice,
-            ))
-            .push_maybe((!device_names.is_empty()).then(|| {
-                dropdown_or_placeholder(
-                    self.capabilities.modes.clone(),
-                    self.selected_mode,
-                    fl!("no-scan-mode"),
-                    Message::SelectMode,
-                )
-            }))
-            .push_maybe((!device_names.is_empty()).then(|| {
-                dropdown_or_placeholder(
-                    resolution_names,
-                    self.selected_resolution,
-                    fl!("no-resolution"),
-                    Message::SelectResolution,
-                )
-            }))
-            .push_maybe((!paper_formats.is_empty()).then(|| {
-                widget::row::with_capacity(2)
-                    .push(widget::dropdown::popup_dropdown(
-                        paper_size_names,
-                        Some(self.selected_paper_size),
-                        Message::SelectPaperSize,
-                        cosmic::iced::window::Id::RESERVED,
-                        Message::Surface,
-                        |message| message,
-                    ))
-                    .push(
-                        widget::button::standard(fl!("paper-edit"))
-                            .on_press(Message::EditPaperSizes),
-                    )
-                    .spacing(space_s)
-                    .align_y(Alignment::Center)
-            }))
-            .spacing(space_s)
-            .align_y(Alignment::Center);
-
-        let profile_names: Vec<String> = self
-            .config
-            .profiles
-            .iter()
-            .map(|p| p.name.clone())
-            .collect();
-        let profile_row = widget::row::with_capacity(4)
-            .push(dropdown_or_placeholder(
-                profile_names,
-                self.selected_profile,
-                fl!("no-profiles"),
-                Message::SelectProfile,
-            ))
-            .push(
-                widget::text_input(fl!("profile-name-placeholder"), &self.profile_name_input)
-                    .on_input(Message::SetProfileNameInput)
-                    // ~40 characters wide — a profile name is a short
-                    // label ("Home flatbed color"), not a paragraph, and
-                    // the field doesn't need to compete with the session
-                    // row now sharing its line for width.
-                    .width(Length::Fixed(240.0)),
-            )
-            .push(
-                widget::button::suggested(fl!("save-profile")).on_press_maybe(
-                    (!self.profile_name_input.trim().is_empty() && self.selected_device.is_some())
-                        .then_some(Message::SaveProfile),
-                ),
-            )
-            .push(
-                widget::button::destructive(fl!("delete-profile")).on_press_maybe(
-                    self.selected_profile
-                        .is_some()
-                        .then_some(Message::DeleteProfile),
-                ),
-            )
-            .spacing(space_s)
-            .align_y(Alignment::Center);
-
-        // Session management and profile management share one row —
-        // session controls flush left, profile controls flush right of the
-        // same line — since neither group is wide enough on its own to
-        // need a dedicated row, unlike the scanner/scan-settings row below
-        // it (device/mode/resolution/paper-size/Refresh, which does).
-        let session_and_profile_row = widget::row::with_capacity(3)
-            .push(session_row)
-            .push(widget::Space::new().width(Length::Fill))
-            .push(profile_row)
-            .spacing(space_s)
-            .align_y(Alignment::Center);
-
-        let mut top_bar = widget::column::with_capacity(3)
-            .spacing(space_s)
-            .padding(space_s);
-        if !self.missing_dependencies.is_empty() {
-            top_bar = top_bar.push(widget::text::body(fl!(
-                "missing-dependencies",
-                tools = self.missing_dependencies.join(", ")
-            )));
-        }
-        let top_bar = widget::container(
-            top_bar
-                .push(session_and_profile_row)
-                .push(scanner_row)
-                .push(widget::divider::horizontal::default()),
-        )
-        .width(Length::Fill);
-
-        // Bottom padding matters here specifically: this column sits
-        // inside a scrollable, so without it the last row (the unpaper
-        // "Clean up…" toggle) sits flush against the scroll viewport's
-        // bottom edge once scrolled all the way down — confirmed via an
-        // interactive screenshot.
-        let mut right_sidebar = widget::column::with_capacity(8)
-            .spacing(space_s)
-            .padding(space_s);
-
-        right_sidebar = right_sidebar.push(widget::text::body(self.status.clone()));
-
-        // --- Left sidebar: page thumbnails ---
-        // Each row pairs a bulk-selection checkbox with the existing
-        // click-to-preview thumbnail button — see `selected_pages`'s doc
-        // comment for why this is a separate control rather than
-        // ctrl/shift-click on the thumbnail itself.
-        let mut thumbnail_list = widget::column::with_capacity(self.thumbnails.len())
-            .spacing(space_s)
-            .padding(space_s);
-        for (index, handle) in self.thumbnails.iter().enumerate() {
-            let is_selected = self.selected_page == Some(index);
-            let is_checked = self.selected_pages.contains(&index);
-            thumbnail_list = thumbnail_list.push(
-                widget::row::with_capacity(2)
-                    .push(
-                        widget::checkbox(is_checked)
-                            .on_toggle(move |_| Message::ToggleSelectPage(index)),
-                    )
-                    .push(
-                        widget::button::custom(
-                            widget::image(handle.clone())
-                                .width(Length::Fixed(THUMBNAIL_SIZE as f32))
-                                .height(Length::Fixed(THUMBNAIL_SIZE as f32)),
-                        )
-                        .class(if is_selected {
-                            cosmic::theme::Button::Suggested
-                        } else {
-                            cosmic::theme::Button::Standard
-                        })
-                        .on_press(Message::SelectPage(index)),
-                    )
-                    .spacing(space_s)
-                    .align_y(Alignment::Center),
-            );
-        }
-
-        // "Scan" at the very top of the sidebar — it's what builds the page
-        // list, so it reads naturally above the list it's about to fill,
-        // rather than at the bottom next to the per-page tools. Deliberately
-        // huge: this is the app's single most important action, and it
-        // should be unmissable at a glance rather than reading like just
-        // another button in the sidebar.
-        //
-        // NOT `widget::button::suggested(...).width(Length::Fill)` — that
-        // text-button builder's `.width()` setter only reaches the *inner*
-        // label row (see `text::Button`'s `From` impl, which builds that
-        // row with `.width(builder.width)` but then wraps it in
-        // `super::custom(row)`, a fresh outer button whose own width stays
-        // the default `Length::Shrink`); the clickable/background area
-        // never actually grew, confirmed by both an interactive screenshot
-        // and reading the library source after the visual fix didn't take.
-        // `widget::button::custom` is the low-level constructor whose own
-        // `.width()` really does apply to the outer widget.
-        let left_sidebar = widget::column::with_capacity(5)
-            .push(
-                // A small horizontal margin (the outer container's padding)
-                // keeps the button's rounded corners clear of the sidebar's
-                // straight edge, instead of the two meeting flush — and a
-                // small, snug inner padding (not `space_l`, which read as
-                // too tall once the button was actually huge/full-width)
-                // keeps the height to just enough buffer around the text.
-                widget::container(
-                    widget::button::custom(
-                        widget::text::title3(fl!("scan-button"))
-                            .align_x(Horizontal::Center)
-                            .width(Length::Fill),
-                    )
-                    .class(cosmic::theme::Button::Suggested)
-                    .padding(space_xxs)
-                    .width(Length::Fill)
-                    .on_press_maybe((!self.busy && self.can_scan()).then_some(Message::StartScan)),
-                )
-                .padding(cosmic::iced::Padding::from([0.0, f32::from(space_xs)]))
-                .width(Length::Fill),
-            )
-            .push(widget::text::body(fl!(
-                "page-count",
-                count = self.document.pages().len()
-            )))
-            .push(section_toggle(
-                fl!("select-section"),
-                self.show_select_panel,
-                Message::ToggleSelectPanel,
-            ))
-            .push_maybe(self.show_select_panel.then(|| {
-                panel_frame(selection_row(
-                    space_s,
-                    self.selected_pages.len(),
-                    self.tools_enabled(),
-                    self.config.blank_threshold,
-                    self.config.dark_threshold,
-                ))
-            }))
-            .push(widget::scrollable(thumbnail_list).height(Length::Fill))
-            .width(Length::Fill)
-            .spacing(space_s);
-
-        // Move up/down for the selected page lives at the bottom, next to
-        // the list it acts on — Rotate/Delete moved to the preview toolbar,
-        // see `preview_toolbar`'s doc comment. Centered, not left-aligned,
-        // to match the export row's centering at the bottom of the right
-        // sidebar.
-        let left_sidebar = left_sidebar.push(
-            widget::container(move_page_row(
-                space_s,
-                self.selected_page,
-                self.document.pages().len(),
-            ))
-            .width(Length::Fill)
-            .align_x(Horizontal::Center),
-        );
-
-        let left_sidebar = widget::container(left_sidebar)
-            .width(Length::Fixed(260.0))
-            .height(Length::Fill);
-
-        // --- Center: current page preview ---
-        // The toolbar (Rotate/Delete + zoom) is a sibling of the scrollable
-        // image area, not a row inside it — anchoring it to the bottom of
-        // the center pane regardless of scroll position or how tall the
-        // page is, instead of floating immediately below the image
-        // (confirmed via an interactive screenshot: at anything less than
-        // "Fit" zoom, the toolbar sat wherever the image happened to end,
-        // not at a predictable spot).
-        let mut image_area = widget::column::with_capacity(1).padding(space_s);
-
-        if let Some(handle) = &self.preview {
-            let index = self.selected_page.unwrap_or(0);
-            let scale = self.zoom_scale();
-
-            // `.get(index)` rather than `[index]`: `self.preview`/
-            // `selected_page` are normally kept in sync with
-            // `document.pages()` by every mutating message handler (see
-            // `refresh_preview`), but `view()` runs every frame — a
-            // future handler that forgets that pairing should degrade to
-            // skipping the overlay, not panic and take down the whole GUI.
-            if let Some(page) = self.document.pages().get(index) {
-                let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
-                let crop = page.crop.unwrap_or(CropRect {
-                    x: 0,
-                    y: 0,
-                    width: base_w,
-                    height: base_h,
-                });
-                let split_line = self.show_split_panel.then(|| {
-                    let max = match self.split_direction {
-                        SplitDirection::Vertical => base_w,
-                        SplitDirection::Horizontal => base_h,
-                    };
-                    let position = self
-                        .split_position
-                        .unwrap_or(max / 2)
-                        .min(max.saturating_sub(1).max(1));
-                    (self.split_direction, position)
-                });
-                image_area = image_area.push(page_overlay(
-                    handle, base_w, base_h, crop, scale, split_line,
-                ));
-            }
-        } else {
-            image_area = image_area.push(widget::text::body(fl!("no-page-selected")));
-        }
-
-        let image_scroll = widget::container(
-            widget::scrollable(image_area)
-                .direction(cosmic::iced::widget::scrollable::Direction::Both {
-                    vertical: cosmic::iced::widget::scrollable::Scrollbar::new(),
-                    horizontal: cosmic::iced::widget::scrollable::Scrollbar::new(),
-                })
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Horizontal::Center)
-        .align_y(Vertical::Top);
-
-        let mut center_column = widget::column::with_capacity(2).push(image_scroll);
-        if self.preview.is_some() {
-            center_column = center_column.push(
-                widget::container(preview_toolbar(
-                    space_s,
-                    self.selected_page,
-                    self.zoom_scale(),
-                ))
-                .width(Length::Fill)
-                .padding(space_s)
-                .align_x(Horizontal::Center),
-            );
-        }
-
-        let center = widget::container(center_column)
-            .width(Length::FillPortion(3))
-            .height(Length::Fill);
-
-        // --- Right sidebar (continued): per-page tools (crop/adjustments/unpaper) ---
-        if let Some(_handle) = &self.preview {
-            let index = self.selected_page.unwrap_or(0);
-            // See the matching `.get(index)` above for why this isn't `[index]`.
-            if let Some(page) = self.document.pages().get(index) {
-                let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
-                let crop = page.crop.unwrap_or(CropRect {
-                    x: 0,
-                    y: 0,
-                    width: base_w,
-                    height: base_h,
-                });
-
-                right_sidebar = right_sidebar.push(section_toggle(
-                    fl!("crop-section"),
-                    self.show_crop_panel,
-                    Message::ToggleCropPanel,
-                ));
-                if self.show_crop_panel {
-                    right_sidebar = right_sidebar.push(panel_frame(crop_controls_row(
-                        space_s, base_w, base_h, crop,
-                    )));
-                }
-
-                right_sidebar = right_sidebar.push(section_toggle(
-                    fl!("adjustments-section"),
-                    self.show_adjustments_panel,
-                    Message::ToggleAdjustmentsPanel,
-                ));
-                if self.show_adjustments_panel {
-                    right_sidebar = right_sidebar
-                        .push(panel_frame(adjustments_panel(space_s, page.adjustments)));
-                }
-
-                right_sidebar = right_sidebar.push(section_toggle(
-                    fl!("split-section"),
-                    self.show_split_panel,
-                    Message::ToggleSplitPanel,
-                ));
-                if self.show_split_panel
-                    && let Ok((width, height)) = self.document.rotated_dimensions(index)
-                {
-                    let max = match self.split_direction {
-                        SplitDirection::Vertical => width,
-                        SplitDirection::Horizontal => height,
-                    };
-                    let position = self
-                        .split_position
-                        .unwrap_or(max / 2)
-                        .min(max.saturating_sub(1).max(1));
-                    right_sidebar = right_sidebar.push(panel_frame(split_controls_row(
-                        space_s,
-                        self.split_direction,
-                        position,
-                        max,
-                    )));
-                }
-
-                if self.unpaper_available {
-                    right_sidebar = right_sidebar.push(unpaper_panel(
-                        space_s,
-                        self.show_unpaper_panel,
-                        self.busy,
-                        self.unpaper_options,
-                    ));
-                }
-
-                if self.ocr_available {
-                    right_sidebar = right_sidebar.push(section_toggle(
-                        fl!("text-layer-section"),
-                        self.show_text_layer_panel,
-                        Message::ToggleTextLayerPanel,
-                    ));
-                    if self.show_text_layer_panel {
-                        right_sidebar = right_sidebar.push(panel_frame(text_layer_panel(
-                            space_s,
-                            self.busy,
-                            self.ocr_enabled,
-                            &self.ocr_languages,
-                            &self.selected_ocr_languages,
-                            page.text_layer.clone(),
-                        )));
-                    }
-                }
-            }
-        }
-
-        // Vertical-only, not `Direction::Both`: a scrollable with horizontal
-        // scrolling enabled hands its content an *unbounded* width limit
-        // (iced's `scrollable::layout` — horizontal scrolling means content
-        // may be wider than the viewport, so it can't also be width-clamped
-        // to it), which made every `Length::Fill` inside this sidebar
-        // collapse to its natural minimum width instead of stretching —
-        // the actual cause of the sidebar staying narrow after widening its
-        // container (confirmed via an interactive screenshot: labels were
-        // wrapping into a column a few characters wide despite a much wider
-        // window). Nothing in this sidebar needs to scroll sideways.
-        let right_sidebar = widget::container(
-            widget::column::with_capacity(2)
-                .push(
-                    widget::scrollable(right_sidebar.width(Length::Fill))
-                        .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
-                            cosmic::iced::widget::scrollable::Scrollbar::new(),
-                        ))
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                )
-                .push(widget::divider::horizontal::default())
-                .push(export_quick_row)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::FillPortion(2))
-        .height(Length::Fill);
-
-        // Both of these need an explicit `Length::Fill`, not just their
-        // FillPortion/Fill children: a Row/Column's own default width is
-        // Shrink, and without this the whole `panes` row (and everything
-        // under it, including the right sidebar) sized itself to content
-        // instead of the window — the right sidebar looked pinned to a
-        // fixed width off to the side no matter how wide the window got,
-        // even though its own `Length::FillPortion(2)` was correct in
-        // isolation (confirmed via an interactive screenshot).
+        // Both the panes row and the outer column need an explicit
+        // `Length::Fill`, not just their FillPortion/Fill children: a
+        // Row/Column's own default width is Shrink, and without this the
+        // whole `panes` row (and everything under it, including the right
+        // sidebar) sized itself to content instead of the window — the
+        // right sidebar looked pinned to a fixed width off to the side no
+        // matter how wide the window got, even though its own
+        // `Length::FillPortion(2)` was correct in isolation (confirmed via
+        // an interactive screenshot).
         let panes = widget::row::with_capacity(3)
-            .push(left_sidebar)
-            .push(center)
-            .push(right_sidebar)
+            .push(self.left_sidebar())
+            .push(self.center_pane())
+            .push(self.right_sidebar())
             .spacing(space_s)
             .width(Length::Fill)
             .height(Length::Fill);
@@ -1640,7 +1052,7 @@ impl cosmic::Application for AppModel {
         // sidebars/panes touched the window's left/right/bottom edges
         // directly, with only the top bar having its own internal padding.
         widget::column::with_capacity(2)
-            .push(top_bar)
+            .push(self.top_bar())
             .push(panes)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2960,6 +2372,637 @@ const ZOOM_MIN: f32 = 0.1;
 const ZOOM_MAX: f32 = 2.0;
 
 impl AppModel {
+    /// Top bar: the missing-dependencies notice (when tools are absent)
+    /// above three titled cards — Sessions, Profiles, Scanner — and a
+    /// divider before the panes. Cards, not bare rows: these same three
+    /// groups used to be undifferentiated rows of controls that read as
+    /// one wall of dropdowns (confirmed via an interactive screenshot);
+    /// shading each group as a cosmic-settings-style card makes its
+    /// extent obvious at a glance. Sessions and Profiles share the first
+    /// line — neither group is wide enough to need a dedicated one, but
+    /// each in its own labeled card so the two concerns (documents in
+    /// progress vs. scanner presets) read as separate blocks instead of
+    /// one blended row; Scanner gets the entire line below because device
+    /// names can be long ("Brother DCP-L3520CDW" over eSCL) and its row
+    /// already carries Refresh + four more controls.
+    fn top_bar(&self) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+
+        let device_names: Vec<String> = self
+            .devices
+            .iter()
+            .map(|d| format!("{} {}", d.vendor, d.model))
+            .collect();
+        let resolution_names: Vec<String> = self
+            .capabilities
+            .resolutions
+            .iter()
+            .map(|dpi| format!("{dpi} dpi"))
+            .collect();
+        let paper_formats = self.supported_paper_formats();
+        let paper_size_names: Vec<String> = std::iter::once(fl!("paper-manual"))
+            .chain(paper_formats.iter().map(|format| format.label()))
+            .collect();
+
+        // Resume-a-crashed-session, inside the Sessions card: a dropdown
+        // of "YYYY-MM-DD HH:MM:SS" timestamps (`Document::session_label`)
+        // when any exist, otherwise a plain disabled-looking label — never
+        // an empty gap where the control would otherwise be.
+        let resume_widget: Element<'_, Message> = if self.resumable_sessions.is_empty() {
+            widget::text::body(fl!("no-crashed-session")).into()
+        } else {
+            let session_labels: Vec<String> = self
+                .resumable_sessions
+                .iter()
+                .map(|dir| Document::session_label(dir))
+                .collect();
+            let sessions_placeholder =
+                fl!("crashed-sessions-detected", count = session_labels.len());
+            widget::row::with_capacity(3)
+                .push(
+                    widget::dropdown::popup_dropdown(
+                        session_labels,
+                        self.selected_resumable_session,
+                        Message::SelectResumableSession,
+                        cosmic::iced::window::Id::RESERVED,
+                        Message::Surface,
+                        |message| message,
+                    )
+                    .placeholder(sessions_placeholder),
+                )
+                .push(
+                    widget::button::standard(fl!("resume-session-button")).on_press_maybe(
+                        (!self.busy && self.selected_resumable_session.is_some())
+                            .then_some(Message::ResumeSession),
+                    ),
+                )
+                .push(
+                    widget::button::destructive(fl!("delete-session-button")).on_press_maybe(
+                        (!self.busy && self.selected_resumable_session.is_some())
+                            .then_some(Message::DeleteResumableSession),
+                    ),
+                )
+                .spacing(space_s)
+                .align_y(Alignment::Center)
+                .into()
+        };
+
+        let profile_names: Vec<String> = self
+            .config
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let sessions_card = titled_card(
+            fl!("sessions-section"),
+            widget::row::with_capacity(2)
+                .push(
+                    widget::button::suggested(fl!("new-session"))
+                        .on_press_maybe((!self.busy).then_some(Message::NewSession)),
+                )
+                .push(resume_widget)
+                .spacing(space_s)
+                .align_y(Alignment::Center),
+            Length::Shrink,
+        );
+        let profiles_card = titled_card(
+            fl!("profiles-section"),
+            widget::row::with_capacity(4)
+                .push(dropdown_or_placeholder(
+                    profile_names,
+                    self.selected_profile,
+                    fl!("no-profiles"),
+                    Message::SelectProfile,
+                ))
+                .push(
+                    widget::text_input(fl!("profile-name-placeholder"), &self.profile_name_input)
+                        .on_input(Message::SetProfileNameInput)
+                        // ~40 characters wide — a profile name is a short
+                        // label ("Home flatbed color"), not a paragraph.
+                        .width(Length::Fixed(240.0)),
+                )
+                .push(
+                    widget::button::suggested(fl!("save-profile")).on_press_maybe(
+                        (!self.profile_name_input.trim().is_empty()
+                            && self.selected_device.is_some())
+                        .then_some(Message::SaveProfile),
+                    ),
+                )
+                .push(
+                    widget::button::destructive(fl!("delete-profile")).on_press_maybe(
+                        self.selected_profile
+                            .is_some()
+                            .then_some(Message::DeleteProfile),
+                    ),
+                )
+                .spacing(space_s)
+                .align_y(Alignment::Center),
+            Length::Shrink,
+        );
+
+        // Scanner card — full row width (see this method's doc comment).
+        let scanner_card = titled_card(
+            fl!("scanner-label"),
+            widget::row::with_capacity(6)
+                .push(
+                    widget::button::text(fl!("refresh-devices"))
+                        .class(warning_button_style())
+                        .on_press_maybe((!self.busy).then_some(Message::RefreshDevices)),
+                )
+                .push(dropdown_or_placeholder(
+                    device_names.clone(),
+                    self.selected_device,
+                    fl!("no-devices"),
+                    Message::SelectDevice,
+                ))
+                .push_maybe((!device_names.is_empty()).then(|| {
+                    dropdown_or_placeholder(
+                        self.capabilities.modes.clone(),
+                        self.selected_mode,
+                        fl!("no-scan-mode"),
+                        Message::SelectMode,
+                    )
+                }))
+                .push_maybe((!device_names.is_empty()).then(|| {
+                    dropdown_or_placeholder(
+                        resolution_names,
+                        self.selected_resolution,
+                        fl!("no-resolution"),
+                        Message::SelectResolution,
+                    )
+                }))
+                .push_maybe((!paper_formats.is_empty()).then(|| {
+                    widget::row::with_capacity(2)
+                        .push(widget::dropdown::popup_dropdown(
+                            paper_size_names,
+                            Some(self.selected_paper_size),
+                            Message::SelectPaperSize,
+                            cosmic::iced::window::Id::RESERVED,
+                            Message::Surface,
+                            |message| message,
+                        ))
+                        .push(
+                            widget::button::standard(fl!("paper-edit"))
+                                .on_press(Message::EditPaperSizes),
+                        )
+                        .spacing(space_s)
+                        .align_y(Alignment::Center)
+                }))
+                .spacing(space_s)
+                .align_y(Alignment::Center),
+            Length::Fill,
+        );
+
+        let mut bar = widget::column::with_capacity(3).spacing(space_s);
+        if !self.missing_dependencies.is_empty() {
+            bar = bar.push(widget::text::body(fl!(
+                "missing-dependencies",
+                tools = self.missing_dependencies.join(", ")
+            )));
+        }
+        bar.push(
+            widget::row::with_capacity(3)
+                .push(sessions_card)
+                .push(widget::Space::new().width(Length::Fill))
+                .push(profiles_card)
+                // Fill, not Shrink: the spacer between the two cards only
+                // gets any width if the row itself claims the window's
+                // (see the panes comment in `view` for the underlying
+                // iced behavior).
+                .width(Length::Fill)
+                .spacing(space_s)
+                .align_y(Alignment::Center),
+        )
+        .push(scanner_card)
+        .push(widget::divider::horizontal::default())
+        .width(Length::Fill)
+        .into()
+    }
+
+    /// Left sidebar: the Scan button (deliberately huge — it's what
+    /// builds the page list, so it reads naturally above the list it's
+    /// about to fill, and it should be unmissable rather than reading
+    /// like just another button), the page count, the bulk-selection
+    /// panel and the scrollable thumbnail list it acts on, and the move
+    /// up/down controls for the selected page at the bottom, next to the
+    /// list they act on (Rotate/Delete live on the preview toolbar — see
+    /// `preview_toolbar`'s doc comment).
+    fn left_sidebar(&self) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+        let space_xs = cosmic::theme::spacing().space_xs;
+        let space_xxs = cosmic::theme::spacing().space_xxs;
+
+        // --- Page thumbnails ---
+        // Each row pairs a bulk-selection checkbox with the existing
+        // click-to-preview thumbnail button — see `selected_pages`'s doc
+        // comment for why this is a separate control rather than
+        // ctrl/shift-click on the thumbnail itself.
+        let mut thumbnail_list = widget::column::with_capacity(self.thumbnails.len())
+            .spacing(space_s)
+            .padding(space_s);
+        for (index, handle) in self.thumbnails.iter().enumerate() {
+            let is_selected = self.selected_page == Some(index);
+            let is_checked = self.selected_pages.contains(&index);
+            thumbnail_list = thumbnail_list.push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::checkbox(is_checked)
+                            .on_toggle(move |_| Message::ToggleSelectPage(index)),
+                    )
+                    .push(
+                        widget::button::custom(
+                            widget::image(handle.clone())
+                                .width(Length::Fixed(THUMBNAIL_SIZE as f32))
+                                .height(Length::Fixed(THUMBNAIL_SIZE as f32)),
+                        )
+                        .class(if is_selected {
+                            cosmic::theme::Button::Suggested
+                        } else {
+                            cosmic::theme::Button::Standard
+                        })
+                        .on_press(Message::SelectPage(index)),
+                    )
+                    .spacing(space_s)
+                    .align_y(Alignment::Center),
+            );
+        }
+
+        // NOT `widget::button::suggested(...).width(Length::Fill)` — that
+        // text-button builder's `.width()` setter only reaches the *inner*
+        // label row (see `text::Button`'s `From` impl, which builds that
+        // row with `.width(builder.width)` but then wraps it in
+        // `super::custom(row)`, a fresh outer button whose own width stays
+        // the default `Length::Shrink`); the clickable/background area
+        // never actually grew, confirmed by both an interactive screenshot
+        // and reading the library source after the visual fix didn't take.
+        // `widget::button::custom` is the low-level constructor whose own
+        // `.width()` really does apply to the outer widget.
+        //
+        // A small horizontal margin (the outer container's padding) keeps
+        // the button's rounded corners clear of the sidebar's straight
+        // edge, instead of the two meeting flush — and a small, snug inner
+        // padding (not `space_l`, which read as too tall once the button
+        // was actually huge/full-width) keeps the height to just enough
+        // buffer around the text.
+        let scan_button = widget::container(
+            widget::button::custom(
+                widget::text::title3(fl!("scan-button"))
+                    .align_x(Horizontal::Center)
+                    .width(Length::Fill),
+            )
+            .class(cosmic::theme::Button::Suggested)
+            .padding(space_xxs)
+            .width(Length::Fill)
+            .on_press_maybe((!self.busy && self.can_scan()).then_some(Message::StartScan)),
+        )
+        .padding(cosmic::iced::Padding::from([0.0, f32::from(space_xs)]))
+        .width(Length::Fill);
+
+        let sidebar = widget::column::with_capacity(5)
+            .push(scan_button)
+            .push(widget::text::body(fl!(
+                "page-count",
+                count = self.document.pages().len()
+            )))
+            .push(section_toggle(
+                fl!("select-section"),
+                self.show_select_panel,
+                Message::ToggleSelectPanel,
+            ))
+            .push_maybe(self.show_select_panel.then(|| {
+                card_frame(selection_row(
+                    space_s,
+                    self.selected_pages.len(),
+                    self.tools_enabled(),
+                    self.config.blank_threshold,
+                    self.config.dark_threshold,
+                ))
+            }))
+            .push(widget::scrollable(thumbnail_list).height(Length::Fill))
+            .width(Length::Fill)
+            .spacing(space_s);
+
+        // Centered, not left-aligned, to match the export row's centering
+        // at the bottom of the right sidebar.
+        let sidebar = sidebar.push(
+            widget::container(move_page_row(
+                space_s,
+                self.selected_page,
+                self.document.pages().len(),
+            ))
+            .width(Length::Fill)
+            .align_x(Horizontal::Center),
+        );
+
+        widget::container(sidebar)
+            .width(Length::Fixed(260.0))
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// Center pane: the current page's preview with its crop/split
+    /// overlays, and the preview toolbar (Rotate/Delete + zoom) pinned to
+    /// the bottom of the pane — a sibling of the scrollable image area,
+    /// not a row inside it, so it stays at a predictable spot regardless
+    /// of scroll position or how tall the page is (at anything less than
+    /// "Fit" zoom, the toolbar used to sit wherever the image happened to
+    /// end — confirmed via an interactive screenshot).
+    fn center_pane(&self) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+
+        let mut image_area = widget::column::with_capacity(1).padding(space_s);
+
+        if let Some(handle) = &self.preview {
+            let index = self.selected_page.unwrap_or(0);
+            let scale = self.zoom_scale();
+
+            // `.get(index)` rather than `[index]`: `self.preview`/
+            // `selected_page` are normally kept in sync with
+            // `document.pages()` by every mutating message handler (see
+            // `refresh_preview`), but `view()` runs every frame — a
+            // future handler that forgets that pairing should degrade to
+            // skipping the overlay, not panic and take down the whole GUI.
+            if let Some(page) = self.document.pages().get(index) {
+                let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
+                let crop = page.crop.unwrap_or(CropRect {
+                    x: 0,
+                    y: 0,
+                    width: base_w,
+                    height: base_h,
+                });
+                let split_line = self.show_split_panel.then(|| {
+                    let max = match self.split_direction {
+                        SplitDirection::Vertical => base_w,
+                        SplitDirection::Horizontal => base_h,
+                    };
+                    let position = self
+                        .split_position
+                        .unwrap_or(max / 2)
+                        .min(max.saturating_sub(1).max(1));
+                    (self.split_direction, position)
+                });
+                image_area = image_area.push(page_overlay(
+                    handle, base_w, base_h, crop, scale, split_line,
+                ));
+            }
+        } else {
+            image_area = image_area.push(widget::text::body(fl!("no-page-selected")));
+        }
+
+        let image_scroll = widget::container(
+            widget::scrollable(image_area)
+                .direction(cosmic::iced::widget::scrollable::Direction::Both {
+                    vertical: cosmic::iced::widget::scrollable::Scrollbar::new(),
+                    horizontal: cosmic::iced::widget::scrollable::Scrollbar::new(),
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Top);
+
+        let mut center_column = widget::column::with_capacity(2).push(image_scroll);
+        if self.preview.is_some() {
+            center_column = center_column.push(
+                widget::container(preview_toolbar(
+                    space_s,
+                    self.selected_page,
+                    self.zoom_scale(),
+                ))
+                .width(Length::Fill)
+                .padding(space_s)
+                .align_x(Horizontal::Center),
+            );
+        }
+
+        widget::container(center_column)
+            .width(Length::FillPortion(3))
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// Right sidebar: the status line, then the per-page tool panels
+    /// (crop/adjustments/split/unpaper/OCR), then — pinned below the
+    /// scrollable tools, since exporting is a document-level action
+    /// rather than a per-page one — the export cluster. The status line
+    /// and each expanded tool panel are shaded as cards (`card_frame`)
+    /// so several open panels still read as separate groups, and the
+    /// export cluster is a titled card so it reads as its own block
+    /// rather than the tail of the per-page tools above it.
+    fn right_sidebar(&self) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+
+        // Bottom padding matters here specifically: this column sits
+        // inside a scrollable, so without it the last row (the unpaper
+        // "Clean up…" toggle) sits flush against the scroll viewport's
+        // bottom edge once scrolled all the way down — confirmed via an
+        // interactive screenshot.
+        let mut tools = widget::column::with_capacity(8)
+            .spacing(space_s)
+            .padding(space_s);
+
+        // The status line shaded as a card so it reads as a distinct
+        // element at the top of the sidebar instead of a stray label the
+        // eye skips over.
+        tools = tools.push(card_frame(widget::text::body(self.status.clone())));
+
+        // --- Per-page tools (crop/adjustments/split/unpaper/OCR) ---
+        if let Some(_handle) = &self.preview {
+            let index = self.selected_page.unwrap_or(0);
+            // See the matching `.get(index)` in `center_pane` for why
+            // this isn't `[index]`.
+            if let Some(page) = self.document.pages().get(index) {
+                let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
+                let crop = page.crop.unwrap_or(CropRect {
+                    x: 0,
+                    y: 0,
+                    width: base_w,
+                    height: base_h,
+                });
+
+                tools = tools.push(section_toggle(
+                    fl!("crop-section"),
+                    self.show_crop_panel,
+                    Message::ToggleCropPanel,
+                ));
+                if self.show_crop_panel {
+                    tools =
+                        tools.push(card_frame(crop_controls_row(space_s, base_w, base_h, crop)));
+                }
+
+                tools = tools.push(section_toggle(
+                    fl!("adjustments-section"),
+                    self.show_adjustments_panel,
+                    Message::ToggleAdjustmentsPanel,
+                ));
+                if self.show_adjustments_panel {
+                    tools = tools.push(card_frame(adjustments_panel(space_s, page.adjustments)));
+                }
+
+                tools = tools.push(section_toggle(
+                    fl!("split-section"),
+                    self.show_split_panel,
+                    Message::ToggleSplitPanel,
+                ));
+                if self.show_split_panel
+                    && let Ok((width, height)) = self.document.rotated_dimensions(index)
+                {
+                    let max = match self.split_direction {
+                        SplitDirection::Vertical => width,
+                        SplitDirection::Horizontal => height,
+                    };
+                    let position = self
+                        .split_position
+                        .unwrap_or(max / 2)
+                        .min(max.saturating_sub(1).max(1));
+                    tools = tools.push(card_frame(split_controls_row(
+                        space_s,
+                        self.split_direction,
+                        position,
+                        max,
+                    )));
+                }
+
+                if self.unpaper_available {
+                    tools = tools.push(unpaper_panel(
+                        space_s,
+                        self.show_unpaper_panel,
+                        self.busy,
+                        self.unpaper_options,
+                    ));
+                }
+
+                if self.ocr_available {
+                    tools = tools.push(section_toggle(
+                        fl!("text-layer-section"),
+                        self.show_text_layer_panel,
+                        Message::ToggleTextLayerPanel,
+                    ));
+                    if self.show_text_layer_panel {
+                        tools = tools.push(card_frame(text_layer_panel(
+                            space_s,
+                            self.busy,
+                            self.ocr_enabled,
+                            &self.ocr_languages,
+                            &self.selected_ocr_languages,
+                            page.text_layer.clone(),
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Quick-export cluster, pinned to the bottom of the right sidebar
+        // (below the scrollable per-page tools, not inside it) — one
+        // button per format. Each just opens that format's settings modal
+        // (`dialog()`'s `export_dialog` branches) rather than exporting
+        // immediately; the modal's own "Export" action does what these
+        // used to do directly. Used to live at the far right of the top
+        // bar, but the device/mode/resolution/paper-size dropdowns already
+        // fill that row once a real device is selected — there was no
+        // room left for it there (confirmed via an interactive
+        // screenshot: the row demanded more width than the window had).
+        // `flex_row`, not a fixed `row`, for the same reason as the left
+        // sidebar's bulk-selection buttons: six buttons don't fit the
+        // sidebar's width on one line.
+        // PDF and DjVu share one button/dialog (`ExportDialogKind::Document`
+        // already offered both "Export as PDF"/"Export as DjVu" actions in
+        // one modal — see its doc comment) — labeling the launcher button
+        // "PDF" while it also produced DjVu was the actual mismatch this
+        // fixes, not a functional change to the dialog itself.
+        // Cosmic's default text-button metrics (height 32/space_l, padding
+        // [0, 16]/space_s, font 14, line-height 20) bumped 15% per explicit
+        // user direction, for a more prominent export cluster.
+        let export_button = |label: String, message: Option<Message>| {
+            widget::button::standard(label)
+                .height(Length::Fixed(37.0))
+                .padding([0.0, 18.0])
+                .font_size(16)
+                .line_height(23)
+                .on_press_maybe(message)
+        };
+        let mut export_buttons: Vec<Element<'static, Message>> = vec![
+            export_button(
+                if self.djvu_available {
+                    fl!("export-pdf-djvu")
+                } else {
+                    fl!("export-pdf")
+                },
+                (!self.busy && !self.document.is_empty())
+                    .then_some(Message::OpenExportDialog(ExportDialogKind::Document)),
+            )
+            .into(),
+            export_button(
+                fl!("export-tiff"),
+                (!self.busy && !self.document.is_empty())
+                    .then_some(Message::OpenExportDialog(ExportDialogKind::Tiff)),
+            )
+            .into(),
+            export_button(
+                fl!("export-png"),
+                (!self.busy && !self.document.is_empty())
+                    .then_some(Message::OpenExportDialog(ExportDialogKind::Png)),
+            )
+            .into(),
+            export_button(
+                fl!("export-jpeg"),
+                (!self.busy && !self.document.is_empty())
+                    .then_some(Message::OpenExportDialog(ExportDialogKind::Jpeg)),
+            )
+            .into(),
+        ];
+        if self.ocr_available {
+            export_buttons.push(
+                export_button(
+                    fl!("export-text"),
+                    (!self.busy && !self.document.is_empty())
+                        .then_some(Message::OpenExportDialog(ExportDialogKind::Text)),
+                )
+                .into(),
+            );
+        }
+        let export_quick_row = widget::flex_row(export_buttons)
+            .row_spacing(space_s)
+            .column_spacing(space_s)
+            .width(Length::Fill)
+            .justify_content(widget::JustifyContent::Center);
+
+        // Vertical-only, not `Direction::Both`: a scrollable with horizontal
+        // scrolling enabled hands its content an *unbounded* width limit
+        // (iced's `scrollable::layout` — horizontal scrolling means content
+        // may be wider than the viewport, so it can't also be width-clamped
+        // to it), which made every `Length::Fill` inside this sidebar
+        // collapse to its natural minimum width instead of stretching —
+        // the actual cause of the sidebar staying narrow after widening its
+        // container (confirmed via an interactive screenshot: labels were
+        // wrapping into a column a few characters wide despite a much wider
+        // window). Nothing in this sidebar needs to scroll sideways.
+        widget::container(
+            widget::column::with_capacity(2)
+                .push(
+                    widget::scrollable(tools.width(Length::Fill))
+                        .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
+                            cosmic::iced::widget::scrollable::Scrollbar::new(),
+                        ))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .push(widget::divider::horizontal::default())
+                .push(titled_card(
+                    fl!("export-section"),
+                    export_quick_row,
+                    Length::Fill,
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::FillPortion(2))
+        .height(Length::Fill)
+        .into()
+    }
+
     /// The PDF/DjVu metadata (Title/Author/Subject/Keywords) currently set
     /// in `Config`, as a `DocumentMetadata` ready to hand to `write_pdf`/
     /// `djvu::set_metadata` — `doc_keywords` is comma-separated in storage
@@ -4714,29 +4757,58 @@ fn panel_action_row<'a>(action: impl Into<Element<'a, Message>>) -> Element<'a, 
         .into()
 }
 
-/// Wraps an expanded right-sidebar panel's content in a visible border —
-/// the open/closed glyph on its `section_toggle` says a section is open,
-/// but gave no visual grouping to *which* controls belong to it once
-/// several sections were open at once (confirmed via an interactive
-/// screenshot: crop/adjustments/split all open at once read as one
-/// undifferentiated list). No background fill, just a 1px border in the
-/// theme's divider color, so it groups the panel without fighting the
-/// sidebar's own background.
-fn panel_frame<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+/// The shared cosmic-settings-style card look: the theme's component
+/// background — one step elevated from the window background, the same
+/// shade libcosmic's own card widget uses for its default `card_1` — plus
+/// a 1px divider border, so grouped controls read as one obvious block
+/// instead of floating directly on the window.
+fn card_container_style(theme: &cosmic::Theme) -> widget::container::Style {
+    let cosmic = theme.cosmic();
+    widget::container::Style {
+        background: Some(cosmic.background(false).component.hover.into()),
+        border: Border {
+            color: cosmic.bg_component_divider().into(),
+            width: 1.0,
+            radius: cosmic.corner_radii.radius_m.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Wraps an expanded panel's content in a card — the open/closed glyph on
+/// its `section_toggle` says a section is open, but gave no visual
+/// grouping to *which* controls belong to it once several sections were
+/// open at once (confirmed via an interactive screenshot:
+/// crop/adjustments/split all open at once read as one undifferentiated
+/// list). A 1px border alone grouped them but still read flat; the shaded
+/// card (`card_container_style`) makes each panel's extent obvious.
+fn card_frame<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(content.into())
         .padding(cosmic::theme::spacing().space_s)
-        .class(cosmic::theme::Container::custom(|theme| {
-            let cosmic = theme.cosmic();
-            widget::container::Style {
-                border: Border {
-                    color: cosmic.bg_component_divider().into(),
-                    width: 1.0,
-                    radius: cosmic.corner_radii.radius_s.into(),
-                },
-                ..Default::default()
-            }
-        }))
+        .class(cosmic::theme::Container::custom(card_container_style))
         .into()
+}
+
+/// A titled card for top-level control groups (top bar, export cluster):
+/// a small heading above the group's controls, the whole thing shaded via
+/// `card_container_style`. `width` is the card's own — `Length::Fill` for
+/// groups that should claim the full row (Scanner, Export), `Length::
+/// Shrink` for ones sized to their controls (Sessions, Profiles).
+fn titled_card<'a>(
+    title: String,
+    content: impl Into<Element<'a, Message>>,
+    width: Length,
+) -> Element<'a, Message> {
+    widget::container(
+        widget::column::with_capacity(2)
+            .push(widget::text::title4(title))
+            .push(content.into())
+            .spacing(cosmic::theme::spacing().space_xs),
+    )
+    .padding(cosmic::theme::spacing().space_s)
+    .width(width)
+    .class(cosmic::theme::Container::custom(card_container_style))
+    .into()
 }
 
 /// "Refresh" isn't destructive (red) or a primary action (blue) — it's a
@@ -5713,7 +5785,7 @@ fn unpaper_panel(
             .push(apply_row)
             .spacing(space_s);
 
-        column = column.push(panel_frame(panel_content));
+        column = column.push(card_frame(panel_content));
     }
 
     column.into()
