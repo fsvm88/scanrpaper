@@ -498,6 +498,15 @@ pub struct AppModel {
     show_crop_panel: bool,
     show_adjustments_panel: bool,
     show_split_panel: bool,
+    /// Typed-but-uncommitted text per `numeric_field` — while a draft
+    /// exists the field's text input shows it; `CommitNumericField`
+    /// parses/clamps/applies and removes it. Unparseable input just
+    /// drops the draft, reverting the display to the current value.
+    numeric_drafts: NumericDrafts,
+    /// In-progress crop drag on the preview overlay — `Some` only while
+    /// the button is held with the crop panel open; `CropDragReleased`
+    /// commits the rect (above a minimum size) through `SetCrop`.
+    crop_drag: Option<CropDrag>,
     /// Whether the left sidebar's bulk-selection panel (All/None/Invert/
     /// Odd/Even/Blank/Dark + thresholds) is expanded — same collapsed-by-
     /// default pattern as the right sidebar's per-page tool panels,
@@ -551,6 +560,45 @@ pub struct AppModel {
     /// `confirm_new_session`, since this permanently removes a session's
     /// scanned pages from disk rather than just leaving them unreferenced.
     confirm_delete_session: bool,
+}
+
+/// Identifies one typeable numeric field — the key for its in-flight
+/// draft text (`AppModel::numeric_drafts`) and the dispatch tag for
+/// committing it (`Message::CommitNumericField`). One variant per
+/// `numeric_field` call site; the two dialogs (paper-size editor,
+/// export) keep their plain spin_buttons for now.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum NumericField {
+    CropX,
+    CropY,
+    CropWidth,
+    CropHeight,
+    SplitPosition,
+    Brightness,
+    Contrast,
+    UnsharpenSigma,
+    UnsharpenThreshold,
+    ThresholdCutoff,
+    BlankThreshold,
+    DarkThreshold,
+    UnpaperMarginV,
+    UnpaperMarginH,
+    UnpaperWhiteThreshold,
+    UnpaperBlackThreshold,
+}
+
+/// Typed-but-uncommitted text per `numeric_field`, keyed by field.
+pub type NumericDrafts = HashMap<NumericField, String>;
+
+/// An in-progress crop drag on the preview overlay. `Pressed` between
+/// mousedown and the first move carries no anchor yet (iced's
+/// `mouse_area::on_press` is position-less — the anchor arrives with the
+/// first `on_move`); `Dragging` holds the anchor and the live rect, both
+/// in image-space pixels.
+#[derive(Clone, Copy, Debug)]
+pub enum CropDrag {
+    Pressed,
+    Dragging { anchor: (u32, u32), rect: CropRect },
 }
 
 /// Messages emitted by the application and its widgets.
@@ -666,6 +714,21 @@ pub enum Message {
     SetViewAfterExport(bool),
     SetFilenameTemplate(String),
     SelectResumableSession(usize),
+    /// Typed text in a `numeric_field` (`SetCrop`-style steppers stay
+    /// alongside; this is the text-entry half). Stored as a draft until
+    /// submit — see `NumericDrafts`.
+    SetNumericDraft(NumericField, String),
+    /// Enter pressed in a `numeric_field`: parse the draft, clamp it into
+    /// the field's range, apply it through the same message the steppers
+    /// use, and drop the draft. Unparseable input just drops the draft
+    /// (the field reverts to the current value).
+    CommitNumericField(NumericField),
+    /// Crop drag on the preview overlay, only live while the crop panel
+    /// is open: press (position-less — iced's `mouse_area` gives none),
+    /// move in image-space pixels, release (commits via `SetCrop`).
+    CropDragPressed,
+    CropDragMoved(u32, u32),
+    CropDragReleased,
     /// One-click resume from the start view: selects the session, then
     /// runs `ResumeSession` — the workspace's two-step (pick in the
     /// dropdown, then press Resume) collapsed to the row's own button.
@@ -819,6 +882,8 @@ impl cosmic::Application for AppModel {
             split_position: None,
             show_crop_panel: false,
             show_adjustments_panel: false,
+            numeric_drafts: HashMap::new(),
+            crop_drag: None,
             ocr_available: ocr::is_available(),
             ocr_languages: Vec::new(),
             selected_ocr_languages: HashSet::new(),
@@ -2075,6 +2140,222 @@ impl cosmic::Application for AppModel {
                 self.unpaper_options = options;
             }
 
+            Message::SetNumericDraft(field, text) => {
+                self.numeric_drafts.insert(field, text);
+            }
+
+            Message::CommitNumericField(field) => {
+                // No draft = submit on an untouched field; nothing to do.
+                let Some(text) = self.numeric_drafts.remove(&field) else {
+                    return Task::none();
+                };
+                // Every arm falls back to the field's current value when
+                // the draft doesn't parse — reverting the display, not
+                // guessing. Clamping matches the ± steppers' ranges.
+                match field {
+                    NumericField::CropX
+                    | NumericField::CropY
+                    | NumericField::CropWidth
+                    | NumericField::CropHeight => {
+                        let Some(index) = self.selected_page else {
+                            return Task::none();
+                        };
+                        let Some(page) = self.document.pages().get(index) else {
+                            return Task::none();
+                        };
+                        let Ok((max_w, max_h)) = self.document.rotated_dimensions(index) else {
+                            return Task::none();
+                        };
+                        let crop = page.crop.unwrap_or(CropRect {
+                            x: 0,
+                            y: 0,
+                            width: max_w,
+                            height: max_h,
+                        });
+                        let mut crop = crop;
+                        match field {
+                            NumericField::CropX => {
+                                crop.x = parse_clamped(&text, 0.0, (max_w.saturating_sub(1)) as f64)
+                                    .unwrap_or(crop.x as f64)
+                                    .round() as u32;
+                            }
+                            NumericField::CropY => {
+                                crop.y = parse_clamped(&text, 0.0, (max_h.saturating_sub(1)) as f64)
+                                    .unwrap_or(crop.y as f64)
+                                    .round() as u32;
+                            }
+                            NumericField::CropWidth => {
+                                crop.width = parse_clamped(&text, 1.0, max_w as f64)
+                                    .unwrap_or(crop.width as f64)
+                                    .round() as u32;
+                            }
+                            NumericField::CropHeight => {
+                                crop.height = parse_clamped(&text, 1.0, max_h as f64)
+                                    .unwrap_or(crop.height as f64)
+                                    .round() as u32;
+                            }
+                            _ => unreachable!("non-crop field in crop arm"),
+                        }
+                        return self.update(Message::SetCrop(crop));
+                    }
+                    NumericField::SplitPosition => {
+                        let Some(index) = self.selected_page else {
+                            return Task::none();
+                        };
+                        let Ok((width, height)) = self.document.rotated_dimensions(index) else {
+                            return Task::none();
+                        };
+                        let max = match self.split_direction {
+                            SplitDirection::Vertical => width,
+                            SplitDirection::Horizontal => height,
+                        }
+                        .saturating_sub(1)
+                        .max(1);
+                        let position = parse_clamped(&text, 1.0, max as f64)
+                            .map(|value| value.round() as u32)
+                            .unwrap_or_else(|| self.split_position.unwrap_or(max / 2));
+                        return self.update(Message::SetSplitPosition(position));
+                    }
+                    NumericField::Brightness
+                    | NumericField::Contrast
+                    | NumericField::UnsharpenSigma
+                    | NumericField::UnsharpenThreshold
+                    | NumericField::ThresholdCutoff => {
+                        let Some(index) = self.selected_page else {
+                            return Task::none();
+                        };
+                        let Some(page) = self.document.pages().get(index) else {
+                            return Task::none();
+                        };
+                        let mut adjustments = page.adjustments;
+                        let (unsharpen_sigma, unsharpen_threshold) =
+                            adjustments.unsharpen.unwrap_or((1.0, 5));
+                        let threshold_cutoff = adjustments.threshold.unwrap_or(128);
+                        match field {
+                            NumericField::Brightness => {
+                                adjustments.brightness = parse_clamped(&text, -255.0, 255.0)
+                                    .map(|value| value.round() as i32)
+                                    .unwrap_or(adjustments.brightness);
+                            }
+                            NumericField::Contrast => {
+                                adjustments.contrast = parse_clamped(&text, -100.0, 100.0)
+                                    .map(|value| value as f32)
+                                    .unwrap_or(adjustments.contrast);
+                            }
+                            NumericField::UnsharpenSigma => {
+                                let sigma = parse_clamped(&text, 0.0, 10.0)
+                                    .map(|value| value as f32)
+                                    .unwrap_or(unsharpen_sigma);
+                                adjustments.unsharpen = Some((sigma, unsharpen_threshold));
+                            }
+                            NumericField::UnsharpenThreshold => {
+                                let threshold = parse_clamped(&text, 0.0, 255.0)
+                                    .map(|value| value.round() as i32)
+                                    .unwrap_or(unsharpen_threshold);
+                                adjustments.unsharpen = Some((unsharpen_sigma, threshold));
+                            }
+                            NumericField::ThresholdCutoff => {
+                                let cutoff = parse_clamped(&text, 0.0, 255.0)
+                                    .map(|value| value.round() as u8)
+                                    .unwrap_or(threshold_cutoff);
+                                adjustments.threshold = Some(cutoff);
+                            }
+                            _ => unreachable!("non-adjustment field in adjustments arm"),
+                        }
+                        return self.update(Message::SetAdjustments(adjustments));
+                    }
+                    NumericField::BlankThreshold | NumericField::DarkThreshold => {
+                        let value = parse_clamped(&text, 0.0, 1.0);
+                        match field {
+                            NumericField::BlankThreshold => {
+                                if let Some(value) = value {
+                                    return self.update(Message::SetBlankThreshold(value as f32));
+                                }
+                            }
+                            _ => {
+                                if let Some(value) = value {
+                                    return self.update(Message::SetDarkThreshold(value as f32));
+                                }
+                            }
+                        }
+                    }
+                    NumericField::UnpaperMarginV
+                    | NumericField::UnpaperMarginH
+                    | NumericField::UnpaperWhiteThreshold
+                    | NumericField::UnpaperBlackThreshold => {
+                        let mut options = self.unpaper_options;
+                        match field {
+                            NumericField::UnpaperMarginV => {
+                                let (margin_v, margin_h) = options.border_margin;
+                                options.border_margin = (
+                                    parse_clamped(&text, 0.0, 1000.0).unwrap_or(margin_v),
+                                    margin_h,
+                                );
+                            }
+                            NumericField::UnpaperMarginH => {
+                                let (margin_v, margin_h) = options.border_margin;
+                                options.border_margin = (
+                                    margin_v,
+                                    parse_clamped(&text, 0.0, 1000.0).unwrap_or(margin_h),
+                                );
+                            }
+                            NumericField::UnpaperWhiteThreshold => {
+                                options.white_threshold = parse_clamped(&text, 0.0, 1.0)
+                                    .unwrap_or(options.white_threshold);
+                            }
+                            NumericField::UnpaperBlackThreshold => {
+                                options.black_threshold = parse_clamped(&text, 0.0, 1.0)
+                                    .unwrap_or(options.black_threshold);
+                            }
+                            _ => unreachable!("non-unpaper field in unpaper arm"),
+                        }
+                        return self.update(Message::SetUnpaperOptions(options));
+                    }
+                }
+            }
+
+            Message::CropDragPressed => {
+                // Gated on the crop panel: dragging the preview is a crop
+                // tool, not a general gesture — with the panel closed the
+                // press must stay inert (and `mouse_area` handlers aren't
+                // even attached then; this is belt-and-braces for a press
+                // that raced a panel toggle).
+                if self.show_crop_panel {
+                    self.crop_drag = Some(CropDrag::Pressed);
+                }
+            }
+
+            Message::CropDragMoved(x, y) => {
+                let Some(drag) = &mut self.crop_drag else {
+                    return Task::none();
+                };
+                match drag {
+                    CropDrag::Pressed => {
+                        *drag = CropDrag::Dragging {
+                            anchor: (x, y),
+                            rect: CropRect {
+                                x,
+                                y,
+                                width: 1,
+                                height: 1,
+                            },
+                        };
+                    }
+                    CropDrag::Dragging { anchor, rect } => {
+                        *rect = normalized_crop_rect(*anchor, (x, y));
+                    }
+                }
+            }
+
+            Message::CropDragReleased => {
+                if let Some(CropDrag::Dragging { rect, .. }) = self.crop_drag.take()
+                    && rect.width >= MIN_CROP_DRAG_PX
+                    && rect.height >= MIN_CROP_DRAG_PX
+                {
+                    return self.update(Message::SetCrop(rect));
+                }
+            }
+
             Message::RunUnpaper => {
                 let Some(index) = self.selected_page else {
                     return Task::none();
@@ -2825,6 +3106,7 @@ impl AppModel {
                     self.tools_enabled(),
                     self.config.blank_threshold,
                     self.config.dark_threshold,
+                    &self.numeric_drafts,
                 ))
             }))
             .push(widget::scrollable(thumbnail_list).height(Length::Fill))
@@ -2890,8 +3172,22 @@ impl AppModel {
                         .min(max.saturating_sub(1).max(1));
                     (self.split_direction, position)
                 });
+                // While a crop drag is live its rect renders instead of
+                // the committed crop; the drag handlers themselves only
+                // attach while the crop panel is open.
+                let drag_rect = match self.crop_drag {
+                    Some(CropDrag::Dragging { rect, .. }) => Some(rect),
+                    _ => None,
+                };
                 image_area = image_area.push(page_overlay(
-                    handle, base_w, base_h, crop, scale, split_line,
+                    handle,
+                    base_w,
+                    base_h,
+                    crop,
+                    scale,
+                    split_line,
+                    self.show_crop_panel,
+                    drag_rect,
                 ));
             }
         } else {
@@ -2977,8 +3273,13 @@ impl AppModel {
                     Message::ToggleCropPanel,
                 ));
                 if self.show_crop_panel {
-                    tools =
-                        tools.push(card_frame(crop_controls_row(space_s, base_w, base_h, crop)));
+                    tools = tools.push(card_frame(crop_controls_row(
+                        space_s,
+                        base_w,
+                        base_h,
+                        crop,
+                        &self.numeric_drafts,
+                    )));
                 }
 
                 tools = tools.push(section_toggle(
@@ -2987,7 +3288,11 @@ impl AppModel {
                     Message::ToggleAdjustmentsPanel,
                 ));
                 if self.show_adjustments_panel {
-                    tools = tools.push(card_frame(adjustments_panel(space_s, page.adjustments)));
+                    tools = tools.push(card_frame(adjustments_panel(
+                        space_s,
+                        page.adjustments,
+                        &self.numeric_drafts,
+                    )));
                 }
 
                 tools = tools.push(section_toggle(
@@ -3011,6 +3316,7 @@ impl AppModel {
                         self.split_direction,
                         position,
                         max,
+                        &self.numeric_drafts,
                     )));
                 }
 
@@ -3020,6 +3326,7 @@ impl AppModel {
                         self.show_unpaper_panel,
                         self.busy,
                         self.unpaper_options,
+                        &self.numeric_drafts,
                     ));
                 }
 
@@ -3908,6 +4215,57 @@ mod thumbnail_update_probe {
 }
 
 #[cfg(test)]
+mod parse_clamped_probe {
+    // The commit path for every typeable numeric field funnels through
+    // `parse_clamped` — pin the contract: parse, reject non-finite,
+    // clamp rather than reject in-range-but-extreme input.
+    use super::parse_clamped;
+
+    #[test]
+    fn plain_integers_and_floats_parse() {
+        assert_eq!(parse_clamped("42", 0.0, 100.0), Some(42.0));
+        assert_eq!(parse_clamped(" 7 ", 0.0, 100.0), Some(7.0));
+        assert_eq!(parse_clamped("0.125", 0.0, 1.0), Some(0.125));
+    }
+
+    #[test]
+    fn out_of_range_clamps_instead_of_reverting() {
+        assert_eq!(parse_clamped("3000", 0.0, 255.0), Some(255.0));
+        assert_eq!(parse_clamped("-10", 0.0, 255.0), Some(0.0));
+    }
+
+    #[test]
+    fn unparseable_or_non_finite_is_none() {
+        assert_eq!(parse_clamped("12px", 0.0, 255.0), None);
+        assert_eq!(parse_clamped("", 0.0, 255.0), None);
+        assert_eq!(parse_clamped("nan", 0.0, 255.0), None);
+        assert_eq!(parse_clamped("inf", 0.0, 255.0), None);
+    }
+}
+
+#[cfg(test)]
+mod normalized_crop_rect_probe {
+    // The crop drag's live-rect math: corners ordered regardless of drag
+    // direction, size never zero, and the whole rect stays in the
+    // coordinate space the callers already clamped points into.
+    use super::normalized_crop_rect;
+
+    #[test]
+    fn drags_in_any_direction_normalize_to_positive_rects() {
+        let a = normalized_crop_rect((10, 10), (50, 30));
+        assert_eq!((a.x, a.y, a.width, a.height), (10, 10, 41, 21));
+        let b = normalized_crop_rect((50, 30), (10, 10));
+        assert_eq!((b.x, b.y, b.width, b.height), (10, 10, 41, 21));
+    }
+
+    #[test]
+    fn zero_extent_drag_yields_a_one_pixel_rect() {
+        let r = normalized_crop_rect((7, 9), (7, 9));
+        assert_eq!((r.x, r.y, r.width, r.height), (7, 9, 1, 1));
+    }
+}
+
+#[cfg(test)]
 mod start_view_auto_skip_probe {
     // Pins the start view's auto-skip rule — a user-approved product
     // decision (skip only when exactly one device exists and nothing is
@@ -4731,6 +5089,7 @@ fn selection_row(
     tools_enabled: bool,
     blank_threshold: f32,
     dark_threshold: f32,
+    drafts: &NumericDrafts,
 ) -> Element<'static, Message> {
     // `flex_row` wraps buttons onto multiple lines as needed, instead of
     // the fixed-width `row` + horizontal-`scrollable` this used to be —
@@ -4779,14 +5138,17 @@ fn selection_row(
         .push(
             widget::row::with_capacity(2)
                 .push(widget::text::body(fl!("blank-threshold")))
-                .push(widget::spin_button(
+                .push(numeric_field(
+                    space_s,
+                    NumericField::BlankThreshold,
                     format!("{blank_threshold:.3}"),
-                    "blank threshold",
-                    blank_threshold,
-                    0.005,
-                    0.0,
-                    1.0,
-                    Message::SetBlankThreshold,
+                    drafts.get(&NumericField::BlankThreshold),
+                    Some(Message::SetBlankThreshold(
+                        (blank_threshold - 0.005).max(0.0),
+                    )),
+                    Some(Message::SetBlankThreshold(
+                        (blank_threshold + 0.005).min(1.0),
+                    )),
                 ))
                 .spacing(space_s)
                 .align_y(Alignment::Center),
@@ -4794,14 +5156,13 @@ fn selection_row(
         .push(
             widget::row::with_capacity(2)
                 .push(widget::text::body(fl!("dark-threshold")))
-                .push(widget::spin_button(
+                .push(numeric_field(
+                    space_s,
+                    NumericField::DarkThreshold,
                     format!("{dark_threshold:.3}"),
-                    "dark threshold",
-                    dark_threshold,
-                    0.01,
-                    0.0,
-                    1.0,
-                    Message::SetDarkThreshold,
+                    drafts.get(&NumericField::DarkThreshold),
+                    Some(Message::SetDarkThreshold((dark_threshold - 0.01).max(0.0))),
+                    Some(Message::SetDarkThreshold((dark_threshold + 0.01).min(1.0))),
                 ))
                 .spacing(space_s)
                 .align_y(Alignment::Center),
@@ -4930,6 +5291,68 @@ fn panel_action_row<'a>(action: impl Into<Element<'a, Message>>) -> Element<'a, 
     widget::container(action.into())
         .width(Length::Fill)
         .align_x(Horizontal::Right)
+        .into()
+}
+
+/// Parses user-typed text as a finite number clamped into
+/// `min..=max`. `None` = unparseable — the caller keeps the previous
+/// value and drops the draft rather than guessing what "1e999" or "12px"
+/// meant. Integral callers round the result.
+fn parse_clamped(text: &str, min: f64, max: f64) -> Option<f64> {
+    let value: f64 = text.trim().parse().ok()?;
+    value.is_finite().then(|| value.clamp(min, max))
+}
+
+/// The live rect for a crop drag from `anchor` to `point` (both
+/// image-space): corners ordered, size always at least 1px so a
+/// click-without-drag still yields a visible (if tiny) rect — the
+/// minimum-size guard on release, not this helper, filters accidents.
+fn normalized_crop_rect(anchor: (u32, u32), point: (u32, u32)) -> CropRect {
+    CropRect {
+        x: anchor.0.min(point.0),
+        y: anchor.1.min(point.1),
+        width: anchor.0.abs_diff(point.0) + 1,
+        height: anchor.1.abs_diff(point.1) + 1,
+    }
+}
+
+/// Releases below this size (in image-space px per axis) are treated as
+/// accidental clicks, not crop intents — a click shouldn't shrink the
+/// crop to nothing.
+const MIN_CROP_DRAG_PX: u32 = 4;
+
+/// A numeric control the user can type into: `[−] [text input] [+]`.
+/// libcosmic's `spin_button` renders its value as a static label —
+/// clicking it does nothing, so reaching a value not on the step grid
+/// meant dozens of clicks — so every main-window numeric control gets a
+/// real text entry, keeping ± steppers (precomputed by the caller, which
+/// owns the value/step/range math) for nudging. Typed text lands in
+/// `AppModel::numeric_drafts` via `SetNumericDraft` and is committed on
+/// Enter via `CommitNumericField`; until then the input shows the draft,
+/// otherwise the formatted current value.
+fn numeric_field<'a>(
+    space_s: u16,
+    field: NumericField,
+    value_display: String,
+    draft: Option<&String>,
+    step_down: Option<Message>,
+    step_up: Option<Message>,
+) -> Element<'a, Message> {
+    let text = draft.cloned().unwrap_or(value_display);
+    widget::row::with_capacity(3)
+        .push(widget::button::standard("−").on_press_maybe(step_down))
+        .push(
+            widget::text_input("", text)
+                // Wide enough for the largest value each field range
+                // can hold (e.g. "-255", "1000", "0.005"), narrow enough
+                // that two fields plus labels fit the sidebar row.
+                .width(Length::Fixed(76.0))
+                .on_input(move |value| Message::SetNumericDraft(field, value))
+                .on_submit(move |_| Message::CommitNumericField(field)),
+        )
+        .push(widget::button::standard("+").on_press_maybe(step_up))
+        .spacing(space_s)
+        .align_y(Alignment::Center)
         .into()
 }
 
@@ -5212,6 +5635,7 @@ fn error_thumbnail_handle() -> widget::image::Handle {
 /// `Stack` (rather than each building their own `Stack` around a second
 /// copy of the image) since two separately-stacked images would render
 /// the page twice, once per overlay.
+#[allow(clippy::too_many_arguments)]
 fn page_overlay(
     handle: &widget::image::Handle,
     base_w: u32,
@@ -5219,6 +5643,8 @@ fn page_overlay(
     crop: CropRect,
     scale: f32,
     split_line: Option<(SplitDirection, u32)>,
+    crop_drag_enabled: bool,
+    drag_rect: Option<CropRect>,
 ) -> Element<'static, Message> {
     let display_w = base_w as f32 * scale;
     let display_h = base_h as f32 * scale;
@@ -5227,10 +5653,15 @@ fn page_overlay(
         .width(Length::Fixed(display_w))
         .height(Length::Fixed(display_h));
 
+    // While a drag is in progress its live rect replaces the committed
+    // one — the red outline tracks the cursor, and the committed crop
+    // only changes on release (above `MIN_CROP_DRAG_PX`).
+    let shown = drag_rect.unwrap_or(crop);
+
     let rect = cosmic::iced::widget::container(
         widget::Space::new()
-            .width(Length::Fixed((crop.width as f32 * scale).max(1.0)))
-            .height(Length::Fixed((crop.height as f32 * scale).max(1.0))),
+            .width(Length::Fixed((shown.width as f32 * scale).max(1.0)))
+            .height(Length::Fixed((shown.height as f32 * scale).max(1.0))),
     )
     .style(|_theme| cosmic::iced::widget::container::Style {
         border: Border {
@@ -5245,8 +5676,8 @@ fn page_overlay(
         .width(Length::Fixed(display_w))
         .height(Length::Fixed(display_h))
         .padding(cosmic::iced::Padding {
-            top: crop.y as f32 * scale,
-            left: crop.x as f32 * scale,
+            top: shown.y as f32 * scale,
+            left: shown.x as f32 * scale,
             right: 0.0,
             bottom: 0.0,
         });
@@ -5291,18 +5722,44 @@ fn page_overlay(
         stack = stack.push(positioned_line);
     }
 
+    // Crop-panel-open only: dragging on the preview draws a new crop
+    // rect. iced's `mouse_area` gives no position on press/release (its
+    // `on_press`/`on_release` are static messages), so the anchor comes
+    // from the first `on_move` after the press and the release commits
+    // whatever rect the last move produced. `on_move`'s `Point` is
+    // widget-relative (`cursor.position_in(layout.bounds())`), so
+    // dividing by `scale` yields image-space pixels directly. The
+    // crosshair cursor advertises the tool while the panel is open.
+    if crop_drag_enabled {
+        return widget::mouse_area(stack)
+            .interaction(cosmic::iced::mouse::Interaction::Crosshair)
+            .on_press(Message::CropDragPressed)
+            .on_release(Message::CropDragReleased)
+            .on_move(move |point| {
+                let x = (point.x.max(0.0) / scale) as u32;
+                let y = (point.y.max(0.0) / scale) as u32;
+                Message::CropDragMoved(
+                    x.min(base_w.saturating_sub(1)),
+                    y.min(base_h.saturating_sub(1)),
+                )
+            })
+            .into();
+    }
+
     stack.into()
 }
 
 /// Numeric x/y/width/height crop controls, clamped to the page's rotated
 /// (pre-crop) dimensions. Two rows (x/y, then width/height) rather than
-/// one — four label+spin_button pairs plus a button don't fit a
-/// fixed-width sidebar as a single row.
+/// one — four label+numeric-field pairs plus a button don't fit a
+/// fixed-width sidebar as a single row. Each field is typeable (see
+/// `numeric_field`); the ± steppers step by `STEP`, clamped.
 fn crop_controls_row(
     space_s: u16,
     base_w: u32,
     base_h: u32,
     crop: CropRect,
+    drafts: &NumericDrafts,
 ) -> Element<'static, Message> {
     const STEP: u32 = 10;
     let max_w = base_w.max(1);
@@ -5310,48 +5767,68 @@ fn crop_controls_row(
 
     let xy_row = widget::row::with_capacity(4)
         .push(widget::text::body("X"))
-        .push(widget::spin_button(
+        .push(numeric_field(
+            space_s,
+            NumericField::CropX,
             crop.x.to_string(),
-            "crop x",
-            crop.x,
-            STEP,
-            0,
-            max_w.saturating_sub(1),
-            move |x| Message::SetCrop(CropRect { x, ..crop }),
+            drafts.get(&NumericField::CropX),
+            Some(Message::SetCrop(CropRect {
+                x: crop.x.saturating_sub(STEP),
+                ..crop
+            })),
+            Some(Message::SetCrop(CropRect {
+                x: (crop.x + STEP).min(max_w.saturating_sub(1)),
+                ..crop
+            })),
         ))
         .push(widget::text::body("Y"))
-        .push(widget::spin_button(
+        .push(numeric_field(
+            space_s,
+            NumericField::CropY,
             crop.y.to_string(),
-            "crop y",
-            crop.y,
-            STEP,
-            0,
-            max_h.saturating_sub(1),
-            move |y| Message::SetCrop(CropRect { y, ..crop }),
+            drafts.get(&NumericField::CropY),
+            Some(Message::SetCrop(CropRect {
+                y: crop.y.saturating_sub(STEP),
+                ..crop
+            })),
+            Some(Message::SetCrop(CropRect {
+                y: (crop.y + STEP).min(max_h.saturating_sub(1)),
+                ..crop
+            })),
         ))
         .spacing(space_s)
         .align_y(Alignment::Center);
 
     let wh_row = widget::row::with_capacity(4)
         .push(widget::text::body("W"))
-        .push(widget::spin_button(
+        .push(numeric_field(
+            space_s,
+            NumericField::CropWidth,
             crop.width.to_string(),
-            "crop width",
-            crop.width,
-            STEP,
-            1,
-            max_w,
-            move |width| Message::SetCrop(CropRect { width, ..crop }),
+            drafts.get(&NumericField::CropWidth),
+            Some(Message::SetCrop(CropRect {
+                width: crop.width.saturating_sub(STEP).max(1),
+                ..crop
+            })),
+            Some(Message::SetCrop(CropRect {
+                width: (crop.width + STEP).min(max_w),
+                ..crop
+            })),
         ))
         .push(widget::text::body("H"))
-        .push(widget::spin_button(
+        .push(numeric_field(
+            space_s,
+            NumericField::CropHeight,
             crop.height.to_string(),
-            "crop height",
-            crop.height,
-            STEP,
-            1,
-            max_h,
-            move |height| Message::SetCrop(CropRect { height, ..crop }),
+            drafts.get(&NumericField::CropHeight),
+            Some(Message::SetCrop(CropRect {
+                height: crop.height.saturating_sub(STEP).max(1),
+                ..crop
+            })),
+            Some(Message::SetCrop(CropRect {
+                height: (crop.height + STEP).min(max_h),
+                ..crop
+            })),
         ))
         .spacing(space_s)
         .align_y(Alignment::Center);
@@ -5400,17 +5877,19 @@ fn ocr_language_toggle_row(
         .into()
 }
 
-/// Direction toggle + position `spin_button` for the split panel, mirroring
-/// `crop_controls_row`'s numeric-field-first approach (see `gaps.md` #8) —
-/// no draggable divider yet, just the live `page_overlay` line plus this.
-/// `max` is the current axis length (page width for `Vertical`, height for
-/// `Horizontal`), already resolved by the caller since it depends on which
-/// direction is selected.
+/// Direction toggle + typeable position field for the split panel,
+/// mirroring `crop_controls_row`'s numeric-field-first approach (see
+/// `gaps.md` #8) — the draggable divider is still future work, just the
+/// live `page_overlay` line plus this. `max` is the current axis length
+/// (page width for `Vertical`, height for `Horizontal`), already
+/// resolved by the caller since it depends on which direction is
+/// selected.
 fn split_controls_row(
     space_s: u16,
     direction: SplitDirection,
     position: u32,
     max: u32,
+    drafts: &NumericDrafts,
 ) -> Element<'static, Message> {
     let direction_row = widget::row::with_capacity(2)
         .push(
@@ -5435,14 +5914,17 @@ fn split_controls_row(
 
     let position_row = widget::row::with_capacity(2)
         .push(widget::text::body(fl!("split-position")))
-        .push(widget::spin_button(
+        .push(numeric_field(
+            space_s,
+            NumericField::SplitPosition,
             position.to_string(),
-            "split position",
-            position,
-            10,
-            1,
-            max.saturating_sub(1).max(1),
-            Message::SetSplitPosition,
+            drafts.get(&NumericField::SplitPosition),
+            Some(Message::SetSplitPosition(
+                position.saturating_sub(10).max(1),
+            )),
+            Some(Message::SetSplitPosition(
+                (position + 10).min(max.saturating_sub(1).max(1)),
+            )),
         ))
         .spacing(space_s)
         .align_y(Alignment::Center);
@@ -5459,44 +5941,48 @@ fn split_controls_row(
 
 /// Brightness/contrast/negate/unsharpen/threshold controls. Each control
 /// sends the whole updated `Adjustments`, matching `Message::SetAdjustments`.
-fn adjustments_panel(space_s: u16, adjustments: Adjustments) -> Element<'static, Message> {
+fn adjustments_panel(
+    space_s: u16,
+    adjustments: Adjustments,
+    drafts: &NumericDrafts,
+) -> Element<'static, Message> {
     let (unsharpen_sigma, unsharpen_threshold) = adjustments.unsharpen.unwrap_or((1.0, 5));
     let threshold_cutoff = adjustments.threshold.unwrap_or(128);
 
     let brightness_row = widget::row::with_capacity(2)
         .push(widget::text::body(fl!("brightness")))
-        .push(widget::spin_button(
+        .push(numeric_field(
+            space_s,
+            NumericField::Brightness,
             adjustments.brightness.to_string(),
-            "brightness",
-            adjustments.brightness,
-            5,
-            -255,
-            255,
-            move |brightness| {
-                Message::SetAdjustments(Adjustments {
-                    brightness,
-                    ..adjustments
-                })
-            },
+            drafts.get(&NumericField::Brightness),
+            Some(Message::SetAdjustments(Adjustments {
+                brightness: adjustments.brightness.saturating_sub(5),
+                ..adjustments
+            })),
+            Some(Message::SetAdjustments(Adjustments {
+                brightness: (adjustments.brightness + 5).min(255),
+                ..adjustments
+            })),
         ))
         .spacing(space_s)
         .align_y(Alignment::Center);
 
     let contrast_row = widget::row::with_capacity(2)
         .push(widget::text::body(fl!("contrast")))
-        .push(widget::spin_button(
+        .push(numeric_field(
+            space_s,
+            NumericField::Contrast,
             format!("{:.0}", adjustments.contrast),
-            "contrast",
-            adjustments.contrast,
-            5.0,
-            -100.0,
-            100.0,
-            move |contrast| {
-                Message::SetAdjustments(Adjustments {
-                    contrast,
-                    ..adjustments
-                })
-            },
+            drafts.get(&NumericField::Contrast),
+            Some(Message::SetAdjustments(Adjustments {
+                contrast: (adjustments.contrast - 5.0).max(-100.0),
+                ..adjustments
+            })),
+            Some(Message::SetAdjustments(Adjustments {
+                contrast: (adjustments.contrast + 5.0).min(100.0),
+                ..adjustments
+            })),
         ))
         .spacing(space_s)
         .align_y(Alignment::Center);
@@ -5529,33 +6015,33 @@ fn adjustments_panel(space_s: u16, adjustments: Adjustments) -> Element<'static,
         )
         .push(
             widget::row::with_capacity(2)
-                .push(widget::spin_button(
+                .push(numeric_field(
+                    space_s,
+                    NumericField::UnsharpenSigma,
                     format!("{unsharpen_sigma:.1}"),
-                    "unsharpen sigma",
-                    unsharpen_sigma,
-                    0.5,
-                    0.0,
-                    10.0,
-                    move |sigma| {
-                        Message::SetAdjustments(Adjustments {
-                            unsharpen: Some((sigma, unsharpen_threshold)),
-                            ..adjustments
-                        })
-                    },
+                    drafts.get(&NumericField::UnsharpenSigma),
+                    Some(Message::SetAdjustments(Adjustments {
+                        unsharpen: Some(((unsharpen_sigma - 0.5).max(0.0), unsharpen_threshold)),
+                        ..adjustments
+                    })),
+                    Some(Message::SetAdjustments(Adjustments {
+                        unsharpen: Some(((unsharpen_sigma + 0.5).min(10.0), unsharpen_threshold)),
+                        ..adjustments
+                    })),
                 ))
-                .push(widget::spin_button(
+                .push(numeric_field(
+                    space_s,
+                    NumericField::UnsharpenThreshold,
                     unsharpen_threshold.to_string(),
-                    "unsharpen threshold",
-                    unsharpen_threshold,
-                    5,
-                    0,
-                    255,
-                    move |threshold| {
-                        Message::SetAdjustments(Adjustments {
-                            unsharpen: Some((unsharpen_sigma, threshold)),
-                            ..adjustments
-                        })
-                    },
+                    drafts.get(&NumericField::UnsharpenThreshold),
+                    Some(Message::SetAdjustments(Adjustments {
+                        unsharpen: Some((unsharpen_sigma, (unsharpen_threshold - 5).max(0))),
+                        ..adjustments
+                    })),
+                    Some(Message::SetAdjustments(Adjustments {
+                        unsharpen: Some((unsharpen_sigma, (unsharpen_threshold + 5).min(255))),
+                        ..adjustments
+                    })),
                 ))
                 .spacing(space_s)
                 .align_y(Alignment::Center),
@@ -5573,19 +6059,19 @@ fn adjustments_panel(space_s: u16, adjustments: Adjustments) -> Element<'static,
                     })
                 }),
         )
-        .push(widget::spin_button(
+        .push(numeric_field(
+            space_s,
+            NumericField::ThresholdCutoff,
             threshold_cutoff.to_string(),
-            "threshold cutoff",
-            threshold_cutoff,
-            5,
-            0,
-            255,
-            move |cutoff| {
-                Message::SetAdjustments(Adjustments {
-                    threshold: Some(cutoff),
-                    ..adjustments
-                })
-            },
+            drafts.get(&NumericField::ThresholdCutoff),
+            Some(Message::SetAdjustments(Adjustments {
+                threshold: Some(threshold_cutoff.saturating_sub(5)),
+                ..adjustments
+            })),
+            Some(Message::SetAdjustments(Adjustments {
+                threshold: Some(threshold_cutoff.saturating_add(5)),
+                ..adjustments
+            })),
         ))
         .spacing(space_s)
         .align_y(Alignment::Center);
@@ -5759,6 +6245,7 @@ fn unpaper_panel(
     expanded: bool,
     busy: bool,
     options: UnpaperOptions,
+    drafts: &NumericDrafts,
 ) -> Element<'static, Message> {
     let toggle = section_toggle(fl!("clean-up"), expanded, Message::ToggleUnpaperPanel);
 
@@ -5882,33 +6369,33 @@ fn unpaper_panel(
             .push(widget::text::body(fl!("unpaper-border-margin")))
             .push(
                 widget::row::with_capacity(2)
-                    .push(widget::spin_button(
+                    .push(numeric_field(
+                        space_s,
+                        NumericField::UnpaperMarginV,
                         format!("{margin_v:.0}"),
-                        "border margin vertical",
-                        margin_v,
-                        1.0,
-                        0.0,
-                        1000.0,
-                        move |margin_v| {
-                            Message::SetUnpaperOptions(UnpaperOptions {
-                                border_margin: (margin_v, margin_h),
-                                ..options
-                            })
-                        },
+                        drafts.get(&NumericField::UnpaperMarginV),
+                        Some(Message::SetUnpaperOptions(UnpaperOptions {
+                            border_margin: ((margin_v - 1.0).max(0.0), margin_h),
+                            ..options
+                        })),
+                        Some(Message::SetUnpaperOptions(UnpaperOptions {
+                            border_margin: ((margin_v + 1.0).min(1000.0), margin_h),
+                            ..options
+                        })),
                     ))
-                    .push(widget::spin_button(
+                    .push(numeric_field(
+                        space_s,
+                        NumericField::UnpaperMarginH,
                         format!("{margin_h:.0}"),
-                        "border margin horizontal",
-                        margin_h,
-                        1.0,
-                        0.0,
-                        1000.0,
-                        move |margin_h| {
-                            Message::SetUnpaperOptions(UnpaperOptions {
-                                border_margin: (margin_v, margin_h),
-                                ..options
-                            })
-                        },
+                        drafts.get(&NumericField::UnpaperMarginH),
+                        Some(Message::SetUnpaperOptions(UnpaperOptions {
+                            border_margin: (margin_v, (margin_h - 1.0).max(0.0)),
+                            ..options
+                        })),
+                        Some(Message::SetUnpaperOptions(UnpaperOptions {
+                            border_margin: (margin_v, (margin_h + 1.0).min(1000.0)),
+                            ..options
+                        })),
                     ))
                     .spacing(space_s)
                     .align_y(Alignment::Center),
@@ -5919,19 +6406,19 @@ fn unpaper_panel(
             .push(
                 widget::row::with_capacity(2)
                     .push(widget::text::body(fl!("unpaper-white-threshold")))
-                    .push(widget::spin_button(
+                    .push(numeric_field(
+                        space_s,
+                        NumericField::UnpaperWhiteThreshold,
                         format!("{:.2}", options.white_threshold),
-                        "white threshold",
-                        options.white_threshold,
-                        0.01,
-                        0.0,
-                        1.0,
-                        move |white_threshold| {
-                            Message::SetUnpaperOptions(UnpaperOptions {
-                                white_threshold,
-                                ..options
-                            })
-                        },
+                        drafts.get(&NumericField::UnpaperWhiteThreshold),
+                        Some(Message::SetUnpaperOptions(UnpaperOptions {
+                            white_threshold: (options.white_threshold - 0.01).max(0.0),
+                            ..options
+                        })),
+                        Some(Message::SetUnpaperOptions(UnpaperOptions {
+                            white_threshold: (options.white_threshold + 0.01).min(1.0),
+                            ..options
+                        })),
                     ))
                     .spacing(space_s)
                     .align_y(Alignment::Center),
@@ -5939,19 +6426,19 @@ fn unpaper_panel(
             .push(
                 widget::row::with_capacity(2)
                     .push(widget::text::body(fl!("unpaper-black-threshold")))
-                    .push(widget::spin_button(
+                    .push(numeric_field(
+                        space_s,
+                        NumericField::UnpaperBlackThreshold,
                         format!("{:.2}", options.black_threshold),
-                        "black threshold",
-                        options.black_threshold,
-                        0.01,
-                        0.0,
-                        1.0,
-                        move |black_threshold| {
-                            Message::SetUnpaperOptions(UnpaperOptions {
-                                black_threshold,
-                                ..options
-                            })
-                        },
+                        drafts.get(&NumericField::UnpaperBlackThreshold),
+                        Some(Message::SetUnpaperOptions(UnpaperOptions {
+                            black_threshold: (options.black_threshold - 0.01).max(0.0),
+                            ..options
+                        })),
+                        Some(Message::SetUnpaperOptions(UnpaperOptions {
+                            black_threshold: (options.black_threshold + 0.01).min(1.0),
+                            ..options
+                        })),
                     ))
                     .spacing(space_s)
                     .align_y(Alignment::Center),
