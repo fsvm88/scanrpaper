@@ -9,6 +9,8 @@ This is a **clone-and-modernize** project: match the gscan2pdf/scantpaper featur
 
 This file describes **how to behave** on this project. Project content — vision, architecture, terminology, decisions — lives in `ai-docs/`. Read `ai-docs/README.md` first to navigate.
 
+> Shared conventions (`ai-docs/` layout, ADRs, Rust code-quality gates, session-resume pattern, solo-project defaults, director-mode delegation to local LLMs) live in [claude-global](https://github.com/fsvm88/claude-global) — this file only covers what's specific to *scanrpaper*.
+
 ## Mindset
 
 - **Product clone, not research.** The destination is known: gscan2pdf's feature set, refined. Optimize for correctness and a workflow that feels at least as fast as the original, not for exploring novel designs. When gscan2pdf and "the idiomatic Rust/libcosmic way" conflict on *behavior*, behavior parity wins by default for anything a user would notice; implementation is free to diverge.
@@ -16,25 +18,16 @@ This file describes **how to behave** on this project. Project content — visio
 - **Real hardware, real files.** This is a tool people scan tax documents with. Robustness, correctness, and not corrupting/losing a scan matter from day one — unlike a research prototype, "small ugly demo" is not an acceptable end state for anything that touches user data. It's fine to grow features incrementally, but each landed feature should work reliably, not just on the happy path.
 - **libcosmic is a live target.** It's younger and less documented than Gtk. Where the ecosystem has a gap, prefer in this order: (1) use libcosmic/iced's built-in widget, (2) compose from existing widgets, (3) FFI/wrap a mature C/Rust lib (SANE, tesseract, poppler/leptonica), (4) write from scratch only when the surface is small and well-understood.
 
-## Documentation discipline
+## Documentation discipline (project-specific, on top of the global `ai-docs/` convention)
 
-Everything durable belongs in `ai-docs/`. Treat docs as the project's long-term memory; conversation context is not.
-
-- Non-obvious decisions get a short ADR in `ai-docs/decisions/NNNN-title.md` (sequentially numbered). Capture *why*, alternatives considered, and what would invalidate the decision.
 - Notes on gscan2pdf's existing behavior (how a feature works, edge cases, file formats) land in `ai-docs/research/<topic>.md` — cite the source file/line in the gscan2pdf tree when referencing its behavior.
-- Update `ai-docs/architecture.md` when system structure changes. It is the canonical mental model.
-- Define new terms in `ai-docs/glossary.md` once and link from elsewhere.
-- Keep `ai-docs/README.md` as the working index of what's where.
-- **Don't write speculative architecture into the foundation docs.** Speculation goes in `research/`, clearly marked. Foundation docs describe what *is* or what was just decided.
 - Honesty about state: if a subsystem is a stub or a feature is unimplemented relative to gscan2pdf, say so plainly (`ai-docs/gaps.md`). Aspirational docs are a liability here more than most projects, since users will hit the gap.
 
 ## Code conventions
 
 - `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test` before declaring work done — or just run `./scripts/ci.sh`, which runs exactly these (see "Continuous integration" below).
-- New deps: name 2–3 alternatives, pick one, justify in an ADR or `tech-stack.md` if non-obvious. Pin versions.
-- Workspace layout: a top-level Cargo workspace; split crates along architectural boundaries (`sane` backend, image pipeline, OCR, PDF/DjVu writers, UI) once those boundaries are real. Don't pre-create empty crates.
+- Workspace layout: split crates along architectural boundaries (`sane` backend, image pipeline, OCR, PDF/DjVu writers, UI) once those boundaries are real.
 - Tests scale with stakes: unit tests for image-processing and format-writing logic (deterministic, easy to fixture); integration tests for the SANE backend where a virtual/test scanner (`sane-test` backend) can substitute for real hardware; UI is smoke-tested manually until a libcosmic testing story exists.
-- Public APIs of shared crates get rustdoc. Internal modules: only when *why* is non-obvious.
 - No feature flags or compatibility shims for hypothetical future needs — this project has no external users yet. Change code directly.
 
 ## Continuous integration
@@ -55,10 +48,7 @@ This repo is indexed in the `codebase-memory` MCP server (project name `home-use
 
 ## Working with the user
 
-- Exploratory prompts ("how should we…", "what about X") get a recommendation + the main trade-off in a few sentences, not a finished plan. Wait for the go-ahead before implementing.
-- Before adding a new external dependency or starting a new top-level subsystem, name what's coming and check.
-- Updates and end-of-turn summaries stay short. Diffs and docs speak for themselves.
-- This is a one-developer project. There is no team to coordinate with, no external users yet, no SLAs — but treat scanned-document integrity as if there were.
+- Treat scanned-document integrity as if there were real external users, even though there aren't yet.
 
 ## Session resume
 
