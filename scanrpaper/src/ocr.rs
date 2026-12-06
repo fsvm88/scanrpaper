@@ -320,7 +320,10 @@ fn parse_word_boxes_tsv(tsv: &str) -> Vec<crate::document::TextWord> {
             else {
                 return None;
             };
-            if *level != "5" || text.is_empty() {
+            // `trim`: tesseract reports whitespace-only "words" (seen as
+            // " " boxes on a stripe pattern, log #52), which only add blank
+            // rows to the text-layer editor and the exported text layer.
+            if *level != "5" || text.trim().is_empty() {
                 return None;
             }
             Some(crate::document::TextWord {
@@ -338,6 +341,16 @@ fn parse_word_boxes_tsv(tsv: &str) -> Vec<crate::document::TextWord> {
 #[cfg(test)]
 mod word_boxes_probe {
     use super::{parse_word_boxes_tsv, word_boxes};
+
+    #[test]
+    fn whitespace_only_words_are_dropped() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                    5\t1\t1\t1\t1\t1\t0\t0\t787\t393\t95\t \n\
+                    5\t1\t1\t1\t1\t2\t10\t10\t50\t20\t91\tInvoice\n";
+        let words = parse_word_boxes_tsv(tsv);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words.first().map(|w| w.text.as_str()), Some("Invoice"));
+    }
 
     /// Pinned against the real `tesseract ocr-sample.png stdout --psm 3
     /// tsv` output captured against this crate's own fixture — proves the
