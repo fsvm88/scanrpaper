@@ -686,3 +686,24 @@ Tests in `pdf_encrypt_probe`:
 - **Resolution list:** a range scanner now gets only the standard resolutions inside its range and on its grid (its two ends if none fits). No number field for now. ADR 0006.
 - **Session cap:** deleting sessions past 5, exported or not, is intended: sessions are temporary, not storage. ADR 0007.
 
+
+## 53. Preparing to publish: history rewrite, polish, license notices
+
+**Status:** done locally (2026-12-06); the rewritten history is not pushed yet.
+
+- **History rewritten** with `git filter-repo`:
+  - `.claude/session-state.md` removed from every commit, and now gitignored (local only, see `CLAUDE.md`). The 16 commits that only touched it were dropped.
+  - Home paths, the login name and the scanner's LAN address replaced in every file and message.
+  - Author and committer email mapped to the GitHub noreply address; this repo's `user.email` is set to it.
+  - Commit hashes quoted in `ai-docs/` updated to the new ones.
+  - The pre-rewrite history is kept outside the repo as a git bundle.
+- **Data-loss bug found while staging the screenshot:** `Document::new` named a session after the current second and adopted an existing directory with that name, resetting its manifest. Two sessions started in the same second (two instances, or New Session right after launch) orphaned the first one's pages, and the next scan overwrote its `page-1.png`. Each session now claims a fresh directory (`session-<secs>-<n>` on a clash). `new_session_dir_probe`, mutation-checked.
+- **Polish:**
+  - an original app icon;
+  - a valid desktop entry and AppStream metainfo (`appstreamcli validate` passes; the only pedantic note is that no releases are listed);
+  - justfile install paths fixed (icon file name, `share/metainfo`, the workspace `target/`);
+  - the crate README rewritten;
+  - a screenshot of a made-up sample session.
+- **License:** a root `LICENSE` with the GPLv3 text and a README. The About page now shows the GPLv3 "Appropriate Legal Notices" (copyright, no warranty, license link) and credits gscan2pdf/scantpaper.
+  - Our UI strings were compared with the upstream message catalogs: the only exact matches are one- or two-word labels.
+  - No upstream code, icons or translations are in the repo.
