@@ -1512,16 +1512,27 @@ impl cosmic::Application for AppModel {
                         mode: mode.clone(),
                         resolution: *resolution,
                     };
-                    if let Some(existing) = self
+                    let index = match self
                         .config
                         .profiles
-                        .iter_mut()
-                        .find(|p| p.name == profile.name)
+                        .iter()
+                        .position(|p| p.name == profile.name)
                     {
-                        *existing = profile;
-                    } else {
-                        self.config.profiles.push(profile);
-                    }
+                        Some(index) => {
+                            if let Some(existing) = self.config.profiles.get_mut(index) {
+                                *existing = profile;
+                            }
+                            index
+                        }
+                        None => {
+                            self.config.profiles.push(profile);
+                            self.config.profiles.len() - 1
+                        }
+                    };
+                    // Show the profile just saved, instead of a dropdown with
+                    // nothing selected (log #52). Its settings are the current
+                    // ones, so there's nothing to apply.
+                    self.selected_profile = Some(index);
                     self.persist_config();
                     self.profile_name_input.clear();
                 }
