@@ -2560,7 +2560,7 @@ impl cosmic::Application for AppModel {
                     ImageExportFormat::Png => "png",
                     ImageExportFormat::Jpeg { .. } => "jpg",
                 };
-                let file_name = self.default_file_name(extension);
+                let file_name = self.document_file_name(extension);
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
@@ -2628,7 +2628,7 @@ impl cosmic::Application for AppModel {
                 self.busy = true;
                 self.status = fl!("status-exporting");
                 let compression = self.config.tiff_compression;
-                let file_name = self.default_file_name("tiff");
+                let file_name = self.document_file_name("tiff");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
@@ -2685,7 +2685,7 @@ impl cosmic::Application for AppModel {
                 self.export_dialog = None;
                 self.busy = true;
                 self.status = fl!("status-exporting");
-                let file_name = self.default_file_name("txt");
+                let file_name = self.document_file_name("txt");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
                         .title(fl!("export-dialog-title"))
@@ -3798,9 +3798,9 @@ impl AppModel {
         }
     }
 
-    /// The default filename offered in an export's save dialog:
-    /// `filename_template` expanded against the current local date/time,
-    /// plus `extension`.
+    /// The fallback export filename, used by `document_file_name` when the
+    /// Title is empty: `filename_template` expanded against the current
+    /// local date/time, plus `extension`.
     fn default_file_name(&self, extension: &str) -> String {
         format!(
             "{}.{extension}",
@@ -3808,7 +3808,7 @@ impl AppModel {
         )
     }
 
-    /// The default filename offered in the PDF/DjVu export's save dialog:
+    /// The default filename offered in every export's save dialog:
     /// the Title field (`doc-title-placeholder`, "Title (also default
     /// filename)"), sanitized for filesystem-unsafe characters — see
     /// `sanitize_title_for_file_name`. Falls back to `default_file_name`'s
@@ -3873,7 +3873,11 @@ impl AppModel {
     fn export_dialog_view(&self, kind: ExportDialogKind) -> Element<'_, Message> {
         let space_s = cosmic::theme::spacing().space_s;
         let filename_field = |extension: &str| {
-            let preview = self.default_file_name(extension);
+            // The name the save dialog will actually offer: every export
+            // names its file after the Title when one is set (log #52:
+            // TIFF used to offer an old template name while PDF used the
+            // title).
+            let preview = self.document_file_name(extension);
             widget::column::with_capacity(3)
                 .push(widget::text::body(fl!("filename-template")))
                 .push(
