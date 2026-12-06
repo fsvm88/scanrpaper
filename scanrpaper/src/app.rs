@@ -279,7 +279,7 @@ fn tiff_compression_label(compression: export::TiffCompression) -> String {
 /// sites and isn't attributable to any one subsystem, has one consistent
 /// place to land rather than needing its own variant duplicated into
 /// `SaneError`/`UnpaperError`/`ExportError`). Every non-`Arc`-wrapped leaf
-/// underneath here (`image::ImageError`, `printpdf::Error`,
+/// underneath here (`image::ImageError`, `std::io::Error`,
 /// `tiff::TiffError`, `libsane::Error`, ...) isn't `Clone`, and
 /// `cosmic::Application::Message` must be — wrapping each subsystem error
 /// in `Arc` (rather than deriving `Clone` on the subsystem error enums

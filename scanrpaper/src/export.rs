@@ -2,19 +2,17 @@
 
 //! Image-only PDF export (Phase 4 adds an OCR text layer), plus plain
 //! per-page image (PNG/JPEG) and multi-page TIFF export (Phase 6). PDF
-//! pages round-trip through PNG bytes rather than `Image::from_dynamic_image`
-//! because `printpdf` pins a different major `image` version than we do —
-//! see ADR 0003.
+//! writing goes through `printpdf` — see ADR 0003.
 
 use std::fs::File;
-use std::io::{BufWriter, Cursor};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
 use printpdf::{
-    BuiltinFont, Image, ImageTransform, IndirectFontRef, Mm, PdfDocument, PdfDocumentReference,
-    PdfLayerIndex, PdfPageIndex, TextRenderingMode,
+    BuiltinFont, Mm, Op, PdfDocument, PdfFontHandle, PdfPage, PdfParseErrorSeverity,
+    PdfSaveOptions, Point, Pt, RawImage, TextItem, TextRenderingMode, XObjectTransform,
 };
 use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
 
@@ -31,14 +29,7 @@ pub struct DocumentMetadata {
 }
 
 /// Everything that can go wrong writing a PDF/image/TIFF export or
-/// encrypting a PDF. Two distinct "decode/encode image" error sources
-/// appear here, not one: `image::ImageError` (our own `image = "0.25"`,
-/// used for encoding pages ourselves) and
-/// `printpdf::image_crate::ImageError` (printpdf's own pinned
-/// `image = "0.24.3"` re-export it uses internally for PDF embedding —
-/// see ADR 0003 for why printpdf pins a different major version) are
-/// genuinely different types, kept as separate variants rather than
-/// papered over.
+/// encrypting a PDF.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
     #[error("no pages to export")]
@@ -47,12 +38,12 @@ pub enum ExportError {
     CreateFile(#[source] std::io::Error),
     #[error("failed to encode image: {0}")]
     Encode(#[source] image::ImageError),
-    #[error("failed to decode image for PDF embedding: {0}")]
-    DecodeForPdf(#[source] printpdf::image_crate::ImageError),
+    /// printpdf reports this as a bare message (`RawImage::from_dynamic_image`
+    /// returns `Result<_, String>`), so there's no source error to keep.
     #[error("failed to embed image in PDF: {0}")]
-    EmbedImage(#[source] printpdf::image_crate::ImageError),
+    EmbedImage(String),
     #[error("failed to write PDF: {0}")]
-    WritePdf(#[source] printpdf::Error),
+    WritePdf(#[source] std::io::Error),
     #[error("failed to run qpdf: {0}")]
     SpawnQpdf(#[source] std::io::Error),
     #[error("qpdf failed: {stderr}")]
@@ -63,8 +54,6 @@ pub enum ExportError {
     CreateTiffEncoder(#[source] tiff::TiffError),
     #[error("failed to write TIFF page: {0}")]
     WriteTiffPage(#[source] tiff::TiffError),
-    #[error("failed to add font for invisible text layer: {0}")]
-    AddFont(#[source] printpdf::Error),
 }
 
 /// `downsample_dpi`, if lower than `dpi` (the scan's native resolution),
@@ -108,94 +97,130 @@ pub fn write_pdf(
 ) -> Result<(), ExportError> {
     let total = pages.len();
     tracing::info!("writing PDF to {path:?} ({total} page(s))");
-    let mut pages_iter = pages.iter();
-    let first = pages_iter.next().ok_or(ExportError::NoPages)?;
+    if pages.is_empty() {
+        return Err(ExportError::NoPages);
+    }
 
-    let (first_image, first_dpi) = effective_image_and_dpi(first, dpi, downsample_dpi);
-    let (page_w_mm, page_h_mm) = page_size_mm(&first_image, first_dpi);
     let title = if metadata.title.is_empty() {
         "scanrpaper document"
     } else {
         &metadata.title
     };
-    let (doc, page_id, layer_id) = PdfDocument::new(title, Mm(page_w_mm), Mm(page_h_mm), "Layer 1");
-    let doc = doc
-        .with_author(&metadata.author)
-        .with_subject(&metadata.subject)
-        .with_keywords(metadata.keywords.clone());
+    let mut doc = PdfDocument::new(title);
+    doc.metadata.info.author = metadata.author.clone();
+    doc.metadata.info.subject = metadata.subject.clone();
+    doc.metadata.info.keywords = metadata.keywords.clone();
 
-    // Only created if at least one page actually has stored text to embed
-    // — no point adding an unused font to every plain image-only export.
-    let invisible_text_font = stored_text_layers
-        .iter()
-        .any(|words| words.is_some())
-        .then(|| doc.add_builtin_font(BuiltinFont::Helvetica))
-        .transpose()
-        .map_err(ExportError::AddFont)?;
-
-    place_image(&doc, page_id, layer_id, &first_image, first_dpi)?;
-    if let Some(words) = stored_text_layers.first().and_then(|words| words.as_ref())
-        && let Some(font) = &invisible_text_font
-    {
-        place_invisible_text(&doc, page_id, layer_id, words, dpi, page_h_mm, font);
-    }
-    on_progress(1.0 / total as f32);
-
-    for (index, image) in pages_iter.enumerate() {
-        let (resized_image, effective_dpi) = effective_image_and_dpi(image, dpi, downsample_dpi);
-        let (page_w_mm, page_h_mm) = page_size_mm(&resized_image, effective_dpi);
-        let (page_id, layer_id) = doc.add_page(Mm(page_w_mm), Mm(page_h_mm), "Layer 1");
-        place_image(&doc, page_id, layer_id, &resized_image, effective_dpi)?;
-        // `index` is offset by one page (the first page above is handled
-        // separately), so the stored-layer lookup needs `index + 1`.
-        if let Some(words) = stored_text_layers
-            .get(index + 1)
-            .and_then(|words| words.as_ref())
-            && let Some(font) = &invisible_text_font
-        {
-            place_invisible_text(&doc, page_id, layer_id, words, dpi, page_h_mm, font);
+    let mut pdf_pages = Vec::with_capacity(total);
+    for (index, image) in pages.iter().enumerate() {
+        let (effective_image, effective_dpi) = effective_image_and_dpi(image, dpi, downsample_dpi);
+        let (page_w_mm, page_h_mm) = page_size_mm(&effective_image, effective_dpi);
+        let image_id = doc.add_image(&to_raw_image(effective_image)?);
+        // printpdf sizes the placed image as `pixels * 72 / dpi` pt
+        // (`XObjectTransform::get_ctms`), the same pixels/DPI invariant
+        // `page_size_mm` uses — so the image exactly fills its page.
+        let mut ops = vec![Op::UseXobject {
+            id: image_id,
+            transform: XObjectTransform {
+                dpi: Some(effective_dpi),
+                ..Default::default()
+            },
+        }];
+        // A standard font is only written into the file if some page's
+        // ops actually select it, so a plain image-only export (the
+        // overwhelming common case) gets no unused font object.
+        if let Some(words) = stored_text_layers.get(index).and_then(Option::as_ref) {
+            push_invisible_text(&mut ops, words, dpi, page_h_mm);
         }
-        on_progress((index + 2) as f32 / total as f32);
+        pdf_pages.push(PdfPage::new(Mm(page_w_mm), Mm(page_h_mm), ops));
+        on_progress((index + 1) as f32 / total as f32);
+    }
+    doc.with_pages(pdf_pages);
+
+    // `image_optimization: None` is load-bearing: printpdf's default
+    // re-encodes color images as JPEG (quality 0.85) and nearest-neighbour
+    // downscales any image over 2 MB uncompressed — silent, lossy
+    // degradation of the scan. `None` writes raw pixels, which the
+    // (default-on) `optimize` pass then Flate-compresses losslessly.
+    let options = PdfSaveOptions {
+        image_optimization: None,
+        ..Default::default()
+    };
+    let mut warnings = Vec::new();
+    let bytes = doc.save(&options, &mut warnings);
+    for warning in &warnings {
+        match warning.severity {
+            PdfParseErrorSeverity::Info => tracing::debug!("printpdf: {}", warning.msg),
+            _ => tracing::warn!("printpdf: {}", warning.msg),
+        }
     }
 
-    let mut writer = BufWriter::new(File::create(path).map_err(ExportError::CreateFile)?);
-    match doc.save(&mut writer).map_err(ExportError::WritePdf) {
+    // Written here rather than via `PdfDocument::save_writer`, which
+    // documents that it does not report the writer's I/O errors — a full
+    // disk must fail the export, not leave a truncated PDF behind.
+    let mut file = File::create(path).map_err(ExportError::CreateFile)?;
+    match file.write_all(&bytes).and_then(|()| file.flush()) {
         Ok(()) => {
             tracing::info!("wrote PDF to {path:?}");
             Ok(())
         }
         Err(err) => {
             tracing::error!("failed to write PDF to {path:?}: {err}");
-            Err(err)
+            Err(ExportError::WritePdf(err))
         }
     }
 }
 
-/// Embeds `words` on one page as invisible (searchable/selectable, not
-/// visibly rendered) text — see `write_pdf`'s doc comment. `dpi` must be
-/// the *original* (pre-downsample) DPI the word boxes were captured at,
-/// since `document::TextWord` coordinates are in that native pixel space
-/// regardless of whether this particular page ended up downsampled for
-/// export (downsampling shrinks pixels but keeps the physical page size,
-/// so word positions converted via the original `dpi` still land in the
-/// right place in mm). Font size is derived from each word's own box
-/// height, not a fixed value — an approximation of true glyph metrics
-/// (this is invisible text; only search/copy positioning is affected, not
-/// appearance), same spirit as `ocrmypdf`'s own "sandwich" mode.
-fn place_invisible_text(
-    doc: &PdfDocumentReference,
-    page_id: PdfPageIndex,
-    layer_id: PdfLayerIndex,
+/// Converts a page to printpdf's pixel buffer. Scanned pages are always
+/// `Luma8`/`Rgb8` (`sane.rs`), which `RawImage::from_dynamic_image` takes
+/// as-is; anything else (e.g. a 16-bit image) is narrowed to the matching
+/// 8-bit layout first, since that's all `from_dynamic_image` accepts.
+fn to_raw_image(image: std::borrow::Cow<'_, DynamicImage>) -> Result<RawImage, ExportError> {
+    let image = match image.into_owned() {
+        image @ (DynamicImage::ImageLuma8(_)
+        | DynamicImage::ImageLumaA8(_)
+        | DynamicImage::ImageRgb8(_)
+        | DynamicImage::ImageRgba8(_)) => image,
+        other => {
+            let color = other.color();
+            match (color.has_color(), color.has_alpha()) {
+                (true, true) => DynamicImage::ImageRgba8(other.to_rgba8()),
+                (true, false) => DynamicImage::ImageRgb8(other.to_rgb8()),
+                (false, true) => DynamicImage::ImageLumaA8(other.to_luma_alpha8()),
+                (false, false) => DynamicImage::ImageLuma8(other.to_luma8()),
+            }
+        }
+    };
+    RawImage::from_dynamic_image(image).map_err(ExportError::EmbedImage)
+}
+
+/// Appends ops embedding `words` on one page as invisible (searchable/
+/// selectable, not visibly rendered) text — see `write_pdf`'s doc comment.
+/// `dpi` must be the *original* (pre-downsample) DPI the word boxes were
+/// captured at, since `document::TextWord` coordinates are in that native
+/// pixel space regardless of whether this particular page ended up
+/// downsampled for export (downsampling shrinks pixels but keeps the
+/// physical page size, so word positions converted via the original `dpi`
+/// still land in the right place in mm). Font size is derived from each
+/// word's own box height, not a fixed value — an approximation of true
+/// glyph metrics (this is invisible text; only search/copy positioning is
+/// affected, not appearance), same spirit as `ocrmypdf`'s own "sandwich"
+/// mode.
+///
+/// Each word gets its own text object (`BT … ET`): printpdf writes
+/// `SetTextCursor` as `Td`, which moves *relative* to the current line
+/// start, so several cursor moves inside one text object would accumulate.
+/// A fresh `BT` resets the text matrix, making each `Td` absolute.
+fn push_invisible_text(
+    ops: &mut Vec<Op>,
     words: &[crate::document::TextWord],
     dpi: f32,
     page_h_mm: f32,
-    font: &IndirectFontRef,
 ) {
     const MM_PER_INCH: f32 = 25.4;
     const POINTS_PER_INCH: f32 = 72.0;
 
-    let layer = doc.get_page(page_id).get_layer(layer_id);
-    layer.set_text_rendering_mode(TextRenderingMode::Invisible);
+    ops.push(Op::SaveGraphicsState);
     for word in words {
         if word.text.is_empty() {
             continue;
@@ -220,8 +245,25 @@ fn place_invisible_text(
         let font_size_from_width = box_width_pt / (char_count * AVG_CHAR_WIDTH_FACTOR);
         let font_size_pt = font_size_from_height.min(font_size_from_width).max(1.0);
 
-        layer.use_text(word.text.clone(), font_size_pt, Mm(x_mm), Mm(y_mm), font);
+        ops.extend([
+            Op::StartTextSection,
+            Op::SetTextRenderingMode {
+                mode: TextRenderingMode::Invisible,
+            },
+            Op::SetFont {
+                font: PdfFontHandle::Builtin(BuiltinFont::Helvetica),
+                size: Pt(font_size_pt),
+            },
+            Op::SetTextCursor {
+                pos: Point::new(Mm(x_mm), Mm(y_mm)),
+            },
+            Op::ShowText {
+                items: vec![TextItem::Text(word.text.clone())],
+            },
+            Op::EndTextSection,
+        ]);
     }
+    ops.push(Op::RestoreGraphicsState);
 }
 
 /// Whether the `qpdf` binary was found on `$PATH` — same `--version`-
@@ -299,33 +341,6 @@ fn page_size_mm(image: &DynamicImage, dpi: f32) -> (f32, f32) {
         image.width() as f32 / dpi * MM_PER_INCH,
         image.height() as f32 / dpi * MM_PER_INCH,
     )
-}
-
-fn place_image(
-    doc: &printpdf::PdfDocumentReference,
-    page_id: PdfPageIndex,
-    layer_id: PdfLayerIndex,
-    image: &DynamicImage,
-    dpi: f32,
-) -> Result<(), ExportError> {
-    let mut png_bytes = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-        .map_err(ExportError::Encode)?;
-
-    let decoder = printpdf::image_crate::codecs::png::PngDecoder::new(Cursor::new(&png_bytes))
-        .map_err(ExportError::DecodeForPdf)?;
-    let pdf_image = Image::try_from(decoder).map_err(ExportError::EmbedImage)?;
-
-    let layer = doc.get_page(page_id).get_layer(layer_id);
-    pdf_image.add_to_layer(
-        layer,
-        ImageTransform {
-            dpi: Some(dpi),
-            ..Default::default()
-        },
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -584,6 +599,78 @@ mod pdf_metadata_probe {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Guards against printpdf's default `PdfSaveOptions`, which re-encode
+/// color images as JPEG and nearest-neighbour downscale anything over 2 MB
+/// uncompressed (see `write_pdf`). The shared `ocr-sample.png` fixture is
+/// small and grayscale, so it would sail past both — this uses a color page
+/// above that threshold, with per-pixel noise JPEG can't reproduce exactly.
+#[cfg(test)]
+mod pdf_lossless_probe {
+    use super::{DocumentMetadata, write_pdf};
+    use image::{DynamicImage, RgbImage};
+    use std::process::Command;
+
+    #[test]
+    fn a_large_color_page_is_embedded_pixel_for_pixel() {
+        // 1200x900 RGB8 = 3.24 MB uncompressed, past printpdf's 2 MB default.
+        let page = DynamicImage::ImageRgb8(RgbImage::from_fn(1200, 900, |x, y| {
+            let n = x
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(y.wrapping_mul(40_503));
+            image::Rgb([(n >> 3) as u8, (n >> 11) as u8, (n >> 19) as u8])
+        }));
+        let dir = std::env::temp_dir().join(format!(
+            "scanrpaper-pdf-lossless-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pdf_path = dir.join("page.pdf");
+
+        write_pdf(
+            std::slice::from_ref(&page),
+            300.0,
+            None,
+            &pdf_path,
+            &DocumentMetadata::default(),
+            &[],
+            &mut |_| {},
+        )
+        .expect("write_pdf");
+
+        let list = Command::new("pdfimages")
+            .arg("-list")
+            .arg(&pdf_path)
+            .output()
+            .expect("run pdfimages -list");
+        let list = String::from_utf8_lossy(&list.stdout);
+        let row: Vec<&str> = list
+            .lines()
+            .nth(2)
+            .unwrap_or_else(|| panic!("no image row in: {list:?}"))
+            .split_whitespace()
+            .collect();
+        // columns: page num type width height color comp bpc enc ...
+        assert_eq!((row[3], row[4]), ("1200", "900"), "image was rescaled");
+        assert_eq!(row[8], "image", "expected Flate (lossless), got {}", row[8]);
+
+        let prefix = dir.join("extracted");
+        let status = Command::new("pdfimages")
+            .arg("-png")
+            .arg(&pdf_path)
+            .arg(&prefix)
+            .status()
+            .expect("run pdfimages -png");
+        assert!(status.success());
+        let extracted = image::open(dir.join("extracted-000.png")).expect("open extracted image");
+        assert!(
+            extracted.to_rgb8() == page.to_rgb8(),
+            "embedded pixels differ from the source page"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
