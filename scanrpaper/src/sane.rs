@@ -144,9 +144,11 @@ impl SaneContext {
             }
         })?;
 
+        let (resolutions, resolution_range) = option_numeric_values(&mut device, "resolution")?;
         Ok(ScanCapabilities {
             modes: option_string_values(&mut device, "mode")?,
-            resolutions: option_numeric_values(&mut device, "resolution")?,
+            resolutions,
+            resolution_range,
             geometry_bounds_mm: geometry_bounds_mm(&mut device),
         })
     }
@@ -307,6 +309,10 @@ pub struct DeviceInfo {
 pub struct ScanCapabilities {
     pub modes: Vec<String>,
     pub resolutions: Vec<i32>,
+    /// `Some((min, max))` when the device accepts any resolution in that
+    /// range and `resolutions` lists only the standard steps within it
+    /// (ADR 0006), so the UI can say so.
+    pub resolution_range: Option<(i32, i32)>,
     /// The device's scannable area, if it exposes `tl-x`/`tl-y`/`br-x`/`br-y`
     /// as active millimeter-unit options — `None` disables the paper-size
     /// selector rather than guessing (e.g. a device exposing those options
@@ -374,6 +380,12 @@ const STANDARD_DPI: [i32; 13] = [
 /// all gave hundreds of entries (1, 2, 3, ... dpi), even thinned. If
 /// no standard value fits, the range's two ends are offered, so the
 /// list is only empty for inverted or non-finite bounds.
+fn range_option(min: f64, max: f64, quant: f64) -> NumericValues {
+    let values = range_values(min, max, quant);
+    let range = (!values.is_empty()).then_some((min as i32, max as i32));
+    (values, range)
+}
+
 fn range_values(min: f64, max: f64, quant: f64) -> Vec<i32> {
     if !(min.is_finite() && max.is_finite()) || min > max {
         return Vec::new();
@@ -403,10 +415,14 @@ fn range_values(min: f64, max: f64, quant: f64) -> Vec<i32> {
     ends
 }
 
+/// The values a numeric option offers, plus its `(min, max)` when it is a
+/// range that `range_values` reduced to standard steps.
+type NumericValues = (Vec<i32>, Option<(i32, i32)>);
+
 fn option_numeric_values<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
-) -> Result<Vec<i32>, SaneError> {
+) -> Result<NumericValues, SaneError> {
     let index = find_option(device, name).ok_or_else(|| SaneError::OptionNotFound {
         name: name.to_string(),
     })?;
@@ -416,16 +432,16 @@ fn option_numeric_values<S: WithSane>(
             name: name.to_string(),
         })?;
     match opt.constraint() {
-        Some(DeviceOptionConstraint::ListInt(values)) => Ok(values.to_vec()),
+        Some(DeviceOptionConstraint::ListInt(values)) => Ok((values.to_vec(), None)),
         Some(DeviceOptionConstraint::ListFixed(values)) => {
-            Ok(values.iter().map(|f| f64::from(*f) as i32).collect())
+            Ok((values.iter().map(|f| f64::from(*f) as i32).collect(), None))
         }
-        Some(DeviceOptionConstraint::RangeInt { min, max, quant }) => Ok(range_values(
+        Some(DeviceOptionConstraint::RangeInt { min, max, quant }) => Ok(range_option(
             f64::from(min),
             f64::from(max),
             f64::from(quant),
         )),
-        Some(DeviceOptionConstraint::RangeFixed { min, max, quant }) => Ok(range_values(
+        Some(DeviceOptionConstraint::RangeFixed { min, max, quant }) => Ok(range_option(
             f64::from(min),
             f64::from(max),
             f64::from(quant),
@@ -688,7 +704,13 @@ fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, SaneErr
 
 #[cfg(test)]
 mod range_values_probe {
-    use super::range_values;
+    use super::{range_option, range_values};
+
+    #[test]
+    fn a_range_reports_its_bounds_for_the_ui() {
+        assert_eq!(range_option(1.0, 1200.0, 1.0).1, Some((1, 1200)));
+        assert_eq!(range_option(10.0, 5.0, 1.0), (Vec::new(), None));
+    }
 
     #[test]
     fn a_fine_range_offers_only_the_standard_steps() {

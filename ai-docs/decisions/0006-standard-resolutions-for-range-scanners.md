@@ -28,6 +28,10 @@ device never ends up with an empty list. A saved profile whose
 resolution isn't offered falls back to the nearest one
 (`nearest_resolution`).
 
+The resolution dropdown gets a tooltip saying so ("This scanner
+accepts any resolution from 1 to 1200 dpi. Only the standard steps are
+listed."), driven by `ScanCapabilities::resolution_range`.
+
 No number field / spin box for now.
 
 ## Alternatives considered

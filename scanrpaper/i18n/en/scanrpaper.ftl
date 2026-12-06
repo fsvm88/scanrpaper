@@ -131,6 +131,7 @@ crashed-sessions-detected = { $count } previous { $count ->
 } detected
 no-scan-mode = No scan mode detected
 no-resolution = No resolution detected
+resolution-range-tooltip = This scanner accepts any resolution from { $min } to { $max } dpi. Only the standard steps are listed.
 no-profiles = No profiles exist
 no-ocr-languages = No OCR languages installed
 pdf-downsample = Downsample PDF to DPI

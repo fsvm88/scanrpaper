@@ -3080,12 +3080,27 @@ impl AppModel {
                     )
                 }))
                 .push_maybe((!device_names.is_empty()).then(|| {
-                    dropdown_or_placeholder(
+                    let dropdown = dropdown_or_placeholder(
                         resolution_names,
                         self.selected_resolution,
                         fl!("no-resolution"),
                         Message::SelectResolution,
-                    )
+                    );
+                    // The device takes any value in a range, but only the
+                    // standard steps are listed (ADR 0006): say so.
+                    match self.capabilities.resolution_range {
+                        Some((min, max)) => widget::tooltip(
+                            dropdown,
+                            widget::text::body(fl!(
+                                "resolution-range-tooltip",
+                                min = min,
+                                max = max
+                            )),
+                            widget::tooltip::Position::Bottom,
+                        )
+                        .into(),
+                        None => dropdown,
+                    }
                 }))
                 // Shown whenever the device has a scan area, even if no paper
                 // size fits it yet: the editor is how a fitting custom size
