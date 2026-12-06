@@ -5983,8 +5983,16 @@ fn to_handle(image: &DynamicImage) -> widget::image::Handle {
 }
 
 fn to_thumbnail_handle(image: &DynamicImage) -> widget::image::Handle {
-    let rgba = image::imageops::thumbnail(&image.to_rgba8(), THUMBNAIL_SIZE, THUMBNAIL_SIZE);
+    let rgba = thumbnail_rgba(image);
     widget::image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
+}
+
+/// The page scaled to fit a `THUMBNAIL_SIZE` square, keeping its shape.
+/// `DynamicImage::thumbnail`, not `imageops::thumbnail`: the latter resizes
+/// to exactly the size given, which squashed every non-square page (any
+/// A4 scan) into a square (log #52).
+fn thumbnail_rgba(image: &DynamicImage) -> image::RgbaImage {
+    image.thumbnail(THUMBNAIL_SIZE, THUMBNAIL_SIZE).to_rgba8()
 }
 
 fn solid_thumbnail_handle(gray: u8) -> widget::image::Handle {
@@ -6943,6 +6951,31 @@ mod swap_resumable_session_probe {
         assert_eq!(
             sessions.last(),
             Some(&PathBuf::from(format!("s{}", MAX_RESUMABLE_SESSIONS - 1)))
+        );
+    }
+}
+
+#[cfg(test)]
+mod thumbnail_probe {
+    use super::{THUMBNAIL_SIZE, thumbnail_rgba};
+    use image::{DynamicImage, RgbImage};
+
+    #[test]
+    fn a_portrait_page_keeps_its_shape() {
+        // A4 at 100 dpi.
+        let page = DynamicImage::ImageRgb8(RgbImage::new(827, 1169));
+        let thumb = thumbnail_rgba(&page);
+        assert_eq!(thumb.height(), THUMBNAIL_SIZE);
+        assert_eq!(thumb.width(), 85);
+    }
+
+    #[test]
+    fn a_landscape_page_keeps_its_shape() {
+        let page = DynamicImage::ImageRgb8(RgbImage::new(800, 400));
+        let thumb = thumbnail_rgba(&page);
+        assert_eq!(
+            (thumb.width(), thumb.height()),
+            (THUMBNAIL_SIZE, THUMBNAIL_SIZE / 2)
         );
     }
 }
