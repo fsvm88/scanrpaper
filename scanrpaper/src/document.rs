@@ -225,8 +225,27 @@ impl Document {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let session_dir = base_dir.join(format!("session-{session_name}"));
-        fs::create_dir_all(&session_dir)?;
+        fs::create_dir_all(base_dir)?;
+        // Never reuse a directory: a second session started within the same
+        // second (two app instances, New Session right after launch) used
+        // to adopt the first one's directory and reset its manifest,
+        // orphaning its pages and later overwriting `page-1.png`. Each
+        // session claims a fresh directory, suffixed on a name clash.
+        let mut attempt = 0u32;
+        let session_dir = loop {
+            let name = match attempt {
+                0 => format!("session-{session_name}"),
+                n => format!("session-{session_name}-{n}"),
+            };
+            let candidate = base_dir.join(name);
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => {
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let document = Document {
             session_dir,
             pages: Vec::new(),
@@ -263,6 +282,8 @@ impl Document {
             .and_then(|name| name.to_str())
             .unwrap_or("session");
         name.strip_prefix("session-")
+            // `session-<secs>` or, after a same-second clash, `session-<secs>-<n>`.
+            .and_then(|rest| rest.split('-').next())
             .and_then(|secs| secs.parse::<i64>().ok())
             .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
             .map(|utc| {
@@ -1546,5 +1567,56 @@ mod resumable_sessions_probe {
         }
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+}
+
+#[cfg(test)]
+mod new_session_dir_probe {
+    use super::Document;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A session directory that already exists under the name the next
+    /// session would take keeps its manifest and pages.
+    #[test]
+    fn a_new_session_never_adopts_an_existing_directory() {
+        let base = std::env::temp_dir().join(format!("scanrpaper-newdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Cover the second we're in and the next, in case it ticks over.
+        let manifest = r#"{"pages":[{"file_name":"page-1.png","rotation":"None"}]}"#;
+        for secs in [now, now + 1] {
+            let dir = base.join(format!("session-{secs}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        }
+
+        let first = Document::new(&base).unwrap();
+        let second = Document::new(&base).unwrap();
+
+        assert_ne!(first.session_dir(), second.session_dir());
+        for secs in [now, now + 1] {
+            let dir = base.join(format!("session-{secs}"));
+            assert_ne!(first.session_dir(), dir);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("manifest.json")).unwrap(),
+                manifest
+            );
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_suffixed_session_is_labelled_with_its_time() {
+        let plain = std::path::Path::new("/x/session-1796594948");
+        let suffixed = std::path::Path::new("/x/session-1796594948-2");
+        assert_eq!(
+            Document::session_label(suffixed),
+            Document::session_label(plain)
+        );
+        assert_ne!(Document::session_label(plain), "session-1796594948");
     }
 }
