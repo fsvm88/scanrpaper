@@ -358,27 +358,22 @@ fn option_string_values<S: WithSane>(
     }
 }
 
-/// Most thinned-out entries `range_values` will list for one range
-/// option (standard resolutions are merged in on top, see below).
-const MAX_RANGE_VALUES: usize = 256;
-
-/// Resolutions people actually pick. `range_values` always keeps those
-/// a range allows, however it thins the rest.
+/// The resolutions offered for a scanner whose `resolution` option is a
+/// range rather than a list (ADR 0006).
 const STANDARD_DPI: [i32; 13] = [
     75, 100, 150, 200, 240, 300, 400, 600, 1200, 2400, 4800, 9600, 19200,
 ];
 
-/// Expands a SANE range constraint (`min..=max` in steps of `quant`;
-/// `quant <= 0` means "any value", treated as 1) into a dropdown list.
-/// The only numeric option expanded this way is `resolution`.
+/// Turns a SANE range constraint (`min..=max` in steps of `quant`;
+/// `quant <= 0` means "any value", treated as 1) into the dropdown list.
+/// The only numeric option read this way is `resolution`.
 ///
-/// The step is widened to a whole multiple of `quant` when needed so the
-/// list stays within `MAX_RANGE_VALUES`: a backend reporting, say,
-/// 50..=9600 dpi in steps of 1 would otherwise produce ~9,500 entries,
-/// and a tiny fixed-point `quant` millions. Thinning alone would drop
-/// 300 and 600 dpi (50 + 38k never lands on them), so every
-/// `STANDARD_DPI` value inside the range and on the backend's grid is
-/// merged back in. Inverted or non-finite bounds give an empty list.
+/// A range scanner is offered the same standard steps a list scanner
+/// usually has, not every value it accepts: the `STANDARD_DPI` values
+/// inside the range and on the backend's grid (ADR 0006). Listing them
+/// all gave hundreds of entries (1, 2, 3, ... dpi), even thinned. If
+/// no standard value fits, the range's two ends are offered, so the
+/// list is only empty for inverted or non-finite bounds.
 fn range_values(min: f64, max: f64, quant: f64) -> Vec<i32> {
     if !(min.is_finite() && max.is_finite()) || min > max {
         return Vec::new();
@@ -388,29 +383,24 @@ fn range_values(min: f64, max: f64, quant: f64) -> Vec<i32> {
     } else {
         1.0
     };
-    let steps = ((max - min) / quant).floor();
-    let stride = (steps / (MAX_RANGE_VALUES - 1) as f64).ceil().max(1.0);
-    let step = quant * stride;
-    let mut values: Vec<i32> = (0..MAX_RANGE_VALUES)
-        .map(|i| min + i as f64 * step)
-        .take_while(|value| *value <= max)
-        .map(|value| value as i32)
-        .collect();
     let on_grid = |dpi: f64| {
         let k = (dpi - min) / quant;
         (k - k.round()).abs() < 1e-6
     };
-    values.extend(
-        STANDARD_DPI
-            .iter()
-            .copied()
-            .filter(|&dpi| (min..=max).contains(&f64::from(dpi)) && on_grid(f64::from(dpi))),
-    );
-    values.sort_unstable();
-    // Fixed-point steps below 1 can truncate to the same integer, and a
-    // standard value may already be on the thinned grid.
-    values.dedup();
-    values
+    let standard: Vec<i32> = STANDARD_DPI
+        .iter()
+        .copied()
+        .filter(|&dpi| (min..=max).contains(&f64::from(dpi)) && on_grid(f64::from(dpi)))
+        .collect();
+    tracing::info!("resolution is a range {min}..={max} (step {quant}): offering {standard:?}");
+    if !standard.is_empty() {
+        return standard;
+    }
+    let last = min + ((max - min) / quant).floor() * quant;
+    let mut ends = vec![min as i32, last as i32];
+    // A range narrower than one dpi truncates both ends to the same value.
+    ends.dedup();
+    ends
 }
 
 fn option_numeric_values<S: WithSane>(
@@ -696,65 +686,44 @@ fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, SaneErr
     }
 }
 
-/// CI/local smoke test against SANE's `test` backend (`man sane-test`) — no
-/// real scanner needed. Exercises the same `SaneContext` code path real
-/// hardware does: device enumeration, option-constraint discovery (the
-/// test backend's `resolution` option is a `RangeFixed`, unlike our
-/// Brother device's `ListInt` — this is what caught `option_numeric_values`
-/// missing that branch entirely, now fixed above), and a full scan.
 #[cfg(test)]
 mod range_values_probe {
-    use super::{MAX_RANGE_VALUES, STANDARD_DPI, range_values};
+    use super::range_values;
 
     #[test]
-    fn a_coarse_range_lists_every_step() {
-        assert_eq!(range_values(75.0, 300.0, 75.0), vec![75, 150, 225, 300]);
-    }
-
-    #[test]
-    fn a_fine_range_is_thinned_but_stays_on_the_grid() {
-        let values = range_values(50.0, 9600.0, 1.0);
-        let extra = STANDARD_DPI.len();
-        assert!(
-            values.len() <= MAX_RANGE_VALUES + extra,
-            "{} values",
-            values.len()
+    fn a_fine_range_offers_only_the_standard_steps() {
+        assert_eq!(
+            range_values(50.0, 9600.0, 1.0),
+            vec![
+                75, 100, 150, 200, 240, 300, 400, 600, 1200, 2400, 4800, 9600
+            ]
         );
-        assert_eq!(values.first(), Some(&50));
-        assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(*values.last().unwrap() > 9500);
-    }
-
-    /// Thinning 50..=9600 by 38 would otherwise skip 300 and 600, and
-    /// the app then defaulted to the first entry (50 dpi).
-    #[test]
-    fn thinning_keeps_the_standard_resolutions() {
-        for (min, max) in [(50.0, 9600.0), (1.0, 1200.0)] {
-            let values = range_values(min, max, 1.0);
-            for dpi in [75, 100, 150, 200, 300, 600, 1200] {
-                assert!(values.contains(&dpi), "{dpi} missing from {min}..={max}");
-            }
-        }
+        assert_eq!(
+            range_values(1.0, 1200.0, 0.0),
+            vec![75, 100, 150, 200, 240, 300, 400, 600, 1200]
+        );
     }
 
     #[test]
     fn off_grid_standard_resolutions_are_not_invented() {
-        // 50, 125, 200, ...: 100 and 300 aren't settable here, 200 and 650 are.
-        let values = range_values(50.0, 1200.0, 75.0);
-        assert!(values.contains(&200) && values.contains(&650));
-        assert!(!values.contains(&100) && !values.contains(&300));
+        // 50, 125, 200, 275, ...: of the standard values only 200 is settable.
+        assert_eq!(range_values(50.0, 1200.0, 75.0), vec![200]);
     }
 
     #[test]
-    fn a_tiny_fixed_point_step_stays_bounded() {
-        let values = range_values(0.0, 1200.0, 0.0001);
-        assert!(values.len() <= MAX_RANGE_VALUES + STANDARD_DPI.len());
-        assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
+    fn a_tiny_fixed_point_step_still_hits_the_standard_values() {
+        assert_eq!(
+            range_values(0.0, 300.0, 0.0001),
+            vec![75, 100, 150, 200, 240, 300]
+        );
     }
 
     #[test]
-    fn a_non_positive_quant_means_any_value() {
-        assert_eq!(range_values(1.0, 4.0, 0.0), vec![1, 2, 3, 4]);
+    fn a_range_with_no_standard_value_offers_its_ends() {
+        assert_eq!(range_values(50.0, 70.0, 1.0), vec![50, 70]);
+        // 130, 137: the grid stops short of max.
+        assert_eq!(range_values(130.0, 140.0, 7.0), vec![130, 137]);
+        assert_eq!(range_values(60.0, 60.0, 1.0), vec![60]);
     }
 
     #[test]
@@ -764,6 +733,12 @@ mod range_values_probe {
     }
 }
 
+/// CI/local smoke test against SANE's `test` backend (`man sane-test`) — no
+/// real scanner needed. Exercises the same `SaneContext` code path real
+/// hardware does: device enumeration, option-constraint discovery (the
+/// test backend's `resolution` option is a `RangeFixed`, unlike our
+/// Brother device's `ListInt` — this is what caught `option_numeric_values`
+/// missing that branch entirely, now fixed above), and a full scan.
 #[cfg(test)]
 mod sane_test_backend {
     use super::{PaperGeometry, SaneContext, ScanRequest};
