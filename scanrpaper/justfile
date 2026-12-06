@@ -8,7 +8,8 @@ rootdir := ''
 # The prefix for the `/usr` directory.
 prefix := '/usr'
 # The location of the cargo target directory.
-cargo-target-dir := env('CARGO_TARGET_DIR', 'target')
+# The crate is a workspace member, so cargo builds into the workspace's target/.
+cargo-target-dir := env('CARGO_TARGET_DIR', '../target')
 
 # Application's appstream metadata
 appdata := appid + '.metainfo.xml'
