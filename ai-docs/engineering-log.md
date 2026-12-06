@@ -609,3 +609,57 @@ Tests in `pdf_encrypt_probe`:
 - `scanrpaper/clippy.toml` exempts tests from unwrap/expect/panic.
 - `build.rs` is exempt, because a build script fails the build by panicking.
 - `scripts/ci.sh` already runs clippy with `-D warnings`, so a regression fails CI.
+
+## 52. Exploratory UI pass: findings (no code change yet)
+
+**Status:** findings only (2026-12-06). Driven with ydotool against the SANE test backend, using a scratch `test.conf` with `test-picture "Color pattern"` so rotation and splits are visible. Test sessions were removed and the app config restored afterwards.
+
+**Breaking.**
+- **The View menu (About, Debug log) does nothing.**
+  - Clicking an item closes the menu, but `ToggleContextPage` never arrives (confirmed with a temporary log line). The keyboard (Down, Enter) fails the same way.
+  - Dropdown items do work through ydotool, so this isn't a test artifact.
+  - Likely cause, not yet confirmed: `header_start` builds `menu::bar` without `.on_surface_action(...)` and `.window_id_maybe(core.main_window_id())`. libcosmic's own `responsive_menu_bar` passes both, and our `popup_dropdown`s already route through `Message::Surface`.
+  - The menu widget changed between libcosmic `1f8d878` and `93eb5d7`. The item-dispatch function (`process_menu_events`) is identical in both, and there's no record of the menu ever being checked before the bump, so it's unknown whether this is a regression.
+  - Impact: the Debug log is the only in-app view of the errors the hardening pass (#51) now logs.
+
+**Session handling.**
+- **Resume drops the outgoing session from the in-app list.**
+  - `Message::ResumeSession` replaces `self.document` but never re-inserts the old session dir, which `ConfirmNewSession` does.
+  - The session stays on disk and comes back on the next launch. Until then it looks lost.
+  - Resume also skips the discard prompt that New Session shows.
+- **The Delete button slides under the cursor.**
+  - Picking a session shrinks the dropdown from "N previous sessions detected" to the date. That shifts Resume and Delete left, and the red Delete lands where Resume was.
+  - This happened during the pass; the confirmation dialog caught it. A fixed-width dropdown would stop the shift.
+- **Delete Selected / the page trash icon remove pages at once, with no confirmation.**
+  - The PNGs stay on disk (`Document::remove_many` only edits the manifest), but nothing in the app can bring them back. See gaps.md #4 (no undo).
+  - Related: `cap_resumable_sessions` permanently deletes sessions beyond 5 from disk, exported or not.
+
+**Cosmetic / minor.**
+- **Squashed thumbnails:** non-square pages (every A4 scan) get square thumbnails. `imageops::thumbnail(img, 120, 120)` resizes to exactly 120×120. `DynamicImage::thumbnail` keeps the aspect ratio.
+- **Blank OCR words:** OCR keeps whitespace-only words. The TSV filter checks `text.is_empty()`, not `trim().is_empty()`, so blank rows appear in the OCR panel and in the text layer.
+- **Inaccurate discard prompt:** it says pages "have not been exported" even right after an export; it only checks for pages.
+- **Different default filenames:** TIFF/PNG/JPEG/Text prefill the stored `filename_template` (an older document's name), while PDF prefills the current title.
+- **No extension added:** a save name typed without an extension is written as-is (no `.pdf`).
+- **Blank profile dropdown:** after Save Profile, the profile dropdown shows nothing selected.
+- **Identical device names:** both test devices show "Noname frontend-tester", indistinguishable. One real scanner reachable through two backends will look the same.
+- **Hidden paper-size editor:** "Edit paper sizes" is hidden together with the paper dropdown when no standard size fits the device, so a fitting custom size can't be added.
+- **Long resolution list:** about 256 entries for a fine-grained range. gscan2pdf uses a spin box.
+
+**Worked:**
+- Scanning; the resolution, mode and device dropdowns.
+- Rotate; zoom in, 1:1 and Fit; maximize and narrow resize.
+- Move down, and Select… (Odd, Invert).
+- Crop and Adjust fields (#51); Split (both directions).
+- unpaper Apply and Run OCR.
+- PDF export through the portal file chooser: 2 pages, correct size, metadata embedded.
+- The New Session prompt.
+- Profiles: save, select, delete.
+- Resume.
+
+**Not exercised:**
+- Drag-to-crop on the preview.
+- Editing text-layer words (no real words to edit).
+- DjVu, PNG, JPEG and Text exports, and finishing a TIFF export.
+- The toolbar trash icon.
+- Confirming Delete Session.
+- Keyboard-only navigation.
