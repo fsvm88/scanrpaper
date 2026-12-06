@@ -564,6 +564,9 @@ pub struct AppModel {
     /// `confirm_new_session`, since this permanently removes a session's
     /// scanned pages from disk rather than just leaving them unreferenced.
     confirm_delete_session: bool,
+    /// Set by `Message::ResumeSession` when the current session has pages:
+    /// the same "are you leaving these pages?" question `NewSession` asks.
+    confirm_resume_session: bool,
 }
 
 /// Identifies one typeable numeric field — the key for its in-flight
@@ -742,6 +745,10 @@ pub enum Message {
     /// confirmation before touching disk).
     DeleteSessionAt(usize),
     ResumeSession,
+    /// Resumes the selected session after the user confirmed leaving a
+    /// current session that has pages (`confirm_resume_session`).
+    ConfirmResumeSession,
+    CancelResumeSession,
     DeleteResumableSession,
     ConfirmDeleteResumableSession,
     CancelDeleteResumableSession,
@@ -911,6 +918,7 @@ impl cosmic::Application for AppModel {
             missing_dependencies: Vec::new(),
             confirm_new_session: false,
             confirm_delete_session: false,
+            confirm_resume_session: false,
         };
         if !app.unpaper_available {
             app.missing_dependencies.push("unpaper".to_string());
@@ -1015,6 +1023,23 @@ impl cosmic::Application for AppModel {
                     )
                     .secondary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::CancelNewSession),
+                    )
+                    .into(),
+            );
+        }
+
+        if self.confirm_resume_session {
+            return Some(
+                widget::dialog()
+                    .title(fl!("resume-session-confirm-title"))
+                    .body(fl!("resume-session-confirm-body"))
+                    .primary_action(
+                        widget::button::suggested(fl!("resume-session-confirm-resume"))
+                            .on_press(Message::ConfirmResumeSession),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel"))
+                            .on_press(Message::CancelResumeSession),
                     )
                     .into(),
             );
@@ -1742,6 +1767,19 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ResumeSession => {
+                if self.selected_resumable_session.is_some() && !self.document.pages().is_empty() {
+                    self.confirm_resume_session = true;
+                    return Task::none();
+                }
+                return self.update(Message::ConfirmResumeSession);
+            }
+
+            Message::CancelResumeSession => {
+                self.confirm_resume_session = false;
+            }
+
+            Message::ConfirmResumeSession => {
+                self.confirm_resume_session = false;
                 if let Some(session_dir) = self
                     .selected_resumable_session
                     .and_then(|index| self.resumable_sessions.get(index))
@@ -1751,8 +1789,13 @@ impl cosmic::Application for AppModel {
                         Ok(document) => {
                             tracing::info!("resumed session {session_dir:?}");
                             self.setup_view = false;
-                            self.document = document;
-                            self.resumable_sessions.retain(|dir| *dir != session_dir);
+                            let previous = std::mem::replace(&mut self.document, document);
+                            swap_resumable_session(
+                                &mut self.resumable_sessions,
+                                &session_dir,
+                                (!previous.pages().is_empty())
+                                    .then(|| previous.session_dir().to_path_buf()),
+                            );
                             self.selected_resumable_session = None;
                             self.selected_page = Some(0);
                             self.selected_pages.clear();
@@ -5865,6 +5908,23 @@ fn start_view_auto_skips(device_count: usize, resumable_count: usize) -> bool {
     device_count == 1 && resumable_count == 0
 }
 
+/// Updates the resumable-session list when `resumed` becomes the open
+/// session: `resumed` leaves the list, and `outgoing` (the session being
+/// left, when it has pages) goes to the front. Removing first means a swap
+/// never pushes the list over `MAX_RESUMABLE_SESSIONS`, so it can't make
+/// `cap_resumable_sessions` delete the oldest session from disk.
+fn swap_resumable_session(
+    sessions: &mut Vec<std::path::PathBuf>,
+    resumed: &std::path::Path,
+    outgoing: Option<std::path::PathBuf>,
+) {
+    sessions.retain(|dir| dir != resumed);
+    if let Some(outgoing) = outgoing {
+        sessions.insert(0, outgoing);
+        cap_resumable_sessions(sessions);
+    }
+}
+
 fn to_handle(image: &DynamicImage) -> widget::image::Handle {
     let rgba = image.to_rgba8();
     widget::image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
@@ -6780,5 +6840,48 @@ mod nearest_resolution_probe {
     #[test]
     fn an_empty_list_has_no_resolution() {
         assert_eq!(nearest_resolution(&[], 300), None);
+    }
+}
+
+#[cfg(test)]
+mod swap_resumable_session_probe {
+    use super::swap_resumable_session;
+    use crate::document::MAX_RESUMABLE_SESSIONS;
+    use std::path::PathBuf;
+
+    fn dirs(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn the_session_left_goes_to_the_front_and_the_resumed_one_leaves() {
+        let mut sessions = dirs(&["b", "c"]);
+        swap_resumable_session(&mut sessions, &PathBuf::from("b"), Some("a".into()));
+        assert_eq!(sessions, dirs(&["a", "c"]));
+    }
+
+    #[test]
+    fn an_empty_session_left_is_not_listed() {
+        let mut sessions = dirs(&["b", "c"]);
+        swap_resumable_session(&mut sessions, &PathBuf::from("b"), None);
+        assert_eq!(sessions, dirs(&["c"]));
+    }
+
+    #[test]
+    fn a_swap_on_a_full_list_deletes_nothing() {
+        // Names that aren't `session-*`, so if the cap did try to delete one,
+        // `delete_session` would refuse rather than touch the disk; the list
+        // length is what this test checks.
+        let full: Vec<String> = (0..MAX_RESUMABLE_SESSIONS)
+            .map(|i| format!("s{i}"))
+            .collect();
+        let mut sessions: Vec<PathBuf> = full.iter().map(PathBuf::from).collect();
+        swap_resumable_session(&mut sessions, &PathBuf::from("s2"), Some("new".into()));
+        assert_eq!(sessions.len(), MAX_RESUMABLE_SESSIONS);
+        assert_eq!(sessions.first(), Some(&PathBuf::from("new")));
+        assert_eq!(
+            sessions.last(),
+            Some(&PathBuf::from(format!("s{}", MAX_RESUMABLE_SESSIONS - 1)))
+        );
     }
 }
