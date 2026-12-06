@@ -1296,18 +1296,13 @@ impl cosmic::Application for AppModel {
                     Ok(capabilities) => {
                         if let Some((mode, resolution)) = self.pending_profile_settings.take() {
                             self.selected_mode = capabilities.modes.iter().position(|m| *m == mode);
-                            self.selected_resolution = capabilities
-                                .resolutions
-                                .iter()
-                                .position(|dpi| *dpi == resolution);
+                            self.selected_resolution =
+                                nearest_resolution(&capabilities.resolutions, resolution);
                         } else {
                             self.selected_mode =
                                 capabilities.modes.iter().position(|m| m == "Color");
-                            self.selected_resolution = capabilities
-                                .resolutions
-                                .iter()
-                                .position(|dpi| *dpi == DEFAULT_DPI)
-                                .or(Some(0));
+                            self.selected_resolution =
+                                nearest_resolution(&capabilities.resolutions, DEFAULT_DPI);
                         }
                         if self.selected_mode.is_none() && !capabilities.modes.is_empty() {
                             self.selected_mode = Some(0);
@@ -5530,6 +5525,19 @@ fn parse_clamped(text: &str, min: f64, max: f64) -> Option<f64> {
     value.is_finite().then(|| value.clamp(min, max))
 }
 
+/// Index of `target` in `resolutions`, or of the closest listed value
+/// (the lower one on a tie) when it isn't listed exactly; `None` only
+/// for an empty list. A profile saved against another device, or a
+/// device whose range doesn't include 300 dpi, then still gets a
+/// sensible resolution, not entry 0 or nothing.
+fn nearest_resolution(resolutions: &[i32], target: i32) -> Option<usize> {
+    resolutions
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &dpi)| (dpi.abs_diff(target), dpi))
+        .map(|(index, _)| index)
+}
+
 /// `parse_clamped` for a whole-pixel field: rounds, and since the clamp
 /// bounds are themselves `u32`, the cast back can't truncate or wrap.
 fn parse_clamped_u32(text: &str, min: u32, max: u32) -> Option<u32> {
@@ -6745,5 +6753,26 @@ impl menu::action::MenuAction for MenuAction {
             MenuAction::About => Message::ToggleContextPage(ContextPage::About),
             MenuAction::DebugLog => Message::ToggleContextPage(ContextPage::DebugLog),
         }
+    }
+}
+
+#[cfg(test)]
+mod nearest_resolution_probe {
+    use super::nearest_resolution;
+
+    #[test]
+    fn an_exact_match_wins() {
+        assert_eq!(nearest_resolution(&[75, 150, 300, 600], 300), Some(2));
+    }
+
+    #[test]
+    fn a_missing_value_picks_the_closest_and_the_lower_on_a_tie() {
+        assert_eq!(nearest_resolution(&[50, 88, 316, 582], 300), Some(2));
+        assert_eq!(nearest_resolution(&[200, 400], 300), Some(0));
+    }
+
+    #[test]
+    fn an_empty_list_has_no_resolution() {
+        assert_eq!(nearest_resolution(&[], 300), None);
     }
 }

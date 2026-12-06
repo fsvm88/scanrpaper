@@ -554,7 +554,7 @@ Tests in `pdf_encrypt_probe`:
 
 ## 51. Hardening pass: panics, wildcards, ignored errors, unsafe
 
-**Status:** done (2026-12-06). Local CI is green: 140 tests, plus 1 ignored on purpose (the SANE test body, which a child process runs). Driven by a user request to find anything not safe (`unsafe`, `expect`, `unwrap`, default-matched match arms) and harden it. **The `CommitNumericField` refactor was not driven hands-on.** It is a mechanical restructure, reviewed arm by arm against the old code.
+**Status:** done (2026-12-06). Local CI is green: 145 tests, plus 1 ignored on purpose (the SANE test body, which a child process runs). Driven by a user request to find anything not safe (`unsafe`, `expect`, `unwrap`, default-matched match arms) and harden it. **The `CommitNumericField` refactor was not driven hands-on.** It is a mechanical restructure, reviewed arm by arm against the old code.
 
 **Method.**
 - `cargo clippy --bins` (production code only) with restriction lints: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `indexing_slicing`, `string_slice`, `wildcard_enum_match_arm`, `let_underscore_must_use`, the `cast_*` family and `arithmetic_side_effects`. That gave 218 hits to triage.
@@ -566,7 +566,11 @@ Tests in `pdf_encrypt_probe`:
   - The old `set_crop` clamp also allowed `x == width`, which gives width 0.
   - New `CropRect::clamped_to` forces a rect inside the image with a 1×1 minimum. It's used by `set_crop`, `load_page_image`, and the view's overlay and fields, so they all agree with what export applies.
   - 5 tests in `crop_clamp_probe`. The rotation test was mutation-checked: it fails with the render-time clamp removed.
-- **SANE range options could expand to millions of dropdown entries.** A `RangeFixed` with a tiny `quant`, or 50..=9600 dpi in steps of 1, expanded unbounded. The new `range_values` widens the step to a whole multiple of `quant`, so the list stays within 256 entries and every value stays on the backend's grid. 5 tests in `range_values_probe`.
+- **SANE range options could expand to millions of dropdown entries.** A `RangeFixed` with a tiny `quant`, or 50..=9600 dpi in steps of 1, expanded unbounded.
+  - The new `range_values` widens the step to a whole multiple of `quant`, so the thinned list stays within 256 entries and every value stays on the backend's grid.
+  - Thinning alone dropped 300 and 600 dpi: 50 + 38k never lands on them, so the app then defaulted to entry 0, which is 50 dpi. This was caught in review before release. The fix merges every `STANDARD_DPI` value inside the range and on the grid back in.
+  - Selection no longer needs an exact match: `nearest_resolution` picks the closest listed value for a profile's resolution and for the 300 dpi default. Before, a profile's resolution that wasn't listed selected nothing, and a missing 300 selected entry 0.
+  - 7 tests in `range_values_probe`, 3 in `nearest_resolution_probe`.
 - **DjVu hidden text from a stored text layer used unchecked `u32` math.** `x + width` and `height - (y + height)` could wrap into negative or garbage coordinates for a box hanging off the page, and the text layer is read back from the on-disk manifest. Boxes are now clamped into the page with saturating math. 2 tests in `stored_words_sexp_probe`.
 - **The one `unsafe` block was a real data race.** A test called `std::env::set_var("SANE_CONFIG_DIR")` under a SAFETY comment claiming it ran single-threaded. The harness runs tests on parallel threads, many of which read the environment (`std::env::temp_dir()`). The SANE test now re-runs its body (`scan_against_test_backend`, `#[ignore]`d) in a child copy of the test binary, with the variable set at spawn. There is no `unsafe` left anywhere in the crate.
 
@@ -575,7 +579,9 @@ Tests in `pdf_encrypt_probe`:
 - Explicit arms instead of `_` for `PdfParseErrorSeverity` (`Error` is now logged as an error, not a warning), the SANE range-bounds constraint, and `Option<CropDrag>`.
 - `paths[0]` → `paths.first()`; `self.pages[index]` → `get_mut`; OCR TSV `columns[i]` → a slice pattern; DjVu tag parsing `find` + byte-slicing → `split_once`; SANE read `chunk[..n]` → `n.min(len)` + `get`.
 - `ocr.rs`'s `expect("stderr was piped")` → an error that also kills and reaps the child.
-- `sane::find_option` no longer calls libsane-rs's `option_count()`, which panics (`expect`, `panic!`, `unwrap`) when option 0 is missing or unreadable. It walks descriptors until `None`, capped at 4096. SANE calls already run in `spawn_blocking`, so this was a "task panicked" error and not a crash; now it reads as "option not found".
+- `sane::find_option` no longer calls libsane-rs's `option_count()`, which panics (`expect`, `panic!`, `unwrap`) when option 0 is missing or unreadable. It reads option 0's count itself, capped at 4096, and iterates `1..count`.
+  - It never probes past `count`: libsane-rs hands indices straight to the C backend without a bounds check.
+  - A backend with no readable count reads as "option not found". SANE calls already run in `spawn_blocking`, so before this it was a "task panicked" error and not a crash.
 - `delete_session` (a recursive `remove_dir_all`) refuses any directory not named `session-*`. 1 test.
 
 **Ignored errors now logged.**

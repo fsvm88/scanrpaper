@@ -358,17 +358,27 @@ fn option_string_values<S: WithSane>(
     }
 }
 
-/// Most entries `range_values` will list for one range option.
+/// Most thinned-out entries `range_values` will list for one range
+/// option (standard resolutions are merged in on top, see below).
 const MAX_RANGE_VALUES: usize = 256;
+
+/// Resolutions people actually pick. `range_values` always keeps those
+/// a range allows, however it thins the rest.
+const STANDARD_DPI: [i32; 13] = [
+    75, 100, 150, 200, 240, 300, 400, 600, 1200, 2400, 4800, 9600, 19200,
+];
 
 /// Expands a SANE range constraint (`min..=max` in steps of `quant`;
 /// `quant <= 0` means "any value", treated as 1) into a dropdown list.
+/// The only numeric option expanded this way is `resolution`.
+///
 /// The step is widened to a whole multiple of `quant` when needed so the
 /// list stays within `MAX_RANGE_VALUES`: a backend reporting, say,
 /// 50..=9600 dpi in steps of 1 would otherwise produce ~9,500 entries,
-/// and a tiny fixed-point `quant` millions. Every value listed is still
-/// on the backend's grid. Inverted or
-/// non-finite bounds give an empty list.
+/// and a tiny fixed-point `quant` millions. Thinning alone would drop
+/// 300 and 600 dpi (50 + 38k never lands on them), so every
+/// `STANDARD_DPI` value inside the range and on the backend's grid is
+/// merged back in. Inverted or non-finite bounds give an empty list.
 fn range_values(min: f64, max: f64, quant: f64) -> Vec<i32> {
     if !(min.is_finite() && max.is_finite()) || min > max {
         return Vec::new();
@@ -386,7 +396,19 @@ fn range_values(min: f64, max: f64, quant: f64) -> Vec<i32> {
         .take_while(|value| *value <= max)
         .map(|value| value as i32)
         .collect();
-    // Fixed-point steps below 1 can truncate to the same integer.
+    let on_grid = |dpi: f64| {
+        let k = (dpi - min) / quant;
+        (k - k.round()).abs() < 1e-6
+    };
+    values.extend(
+        STANDARD_DPI
+            .iter()
+            .copied()
+            .filter(|&dpi| (min..=max).contains(&f64::from(dpi)) && on_grid(f64::from(dpi))),
+    );
+    values.sort_unstable();
+    // Fixed-point steps below 1 can truncate to the same integer, and a
+    // standard value may already be on the thinned grid.
     values.dedup();
     values
 }
@@ -518,20 +540,25 @@ fn to_sane_string(s: &str) -> Result<SaneString, SaneError> {
 /// escl backend for a Brother DCP-L3520CDW has a "Geometry" group between
 /// its value options and crashed here before this guard was added.
 ///
-/// Walks descriptors until the backend returns none, rather than calling
-/// libsane-rs's `option_count()`, which panics (`expect`/`panic!`/
-/// `unwrap`) if option 0 is missing or unreadable. A misbehaving backend
-/// then reads as "option not found" instead of a panicked task.
-/// `MAX_OPTIONS` bounds the walk against a backend that never stops.
+/// Iterates `1..count`, where `count` comes from option 0 (SANE's "number
+/// of options" option, per the spec). It is read directly rather than
+/// through libsane-rs's `option_count()`, which panics (`expect`/`panic!`/
+/// `unwrap`) if option 0 is missing or unreadable. Indices are never
+/// probed past `count`: libsane-rs hands them straight to the C backend,
+/// and a backend that doesn't bounds-check would read out of bounds. A
+/// backend with no readable count reads as "option not found".
+/// `MAX_OPTIONS` caps an absurd count.
 fn find_option<S: WithSane>(device: &mut DeviceHandle<S>, name: &str) -> Option<u32> {
     const MAX_OPTIONS: u32 = 4096;
-    for i in 1..MAX_OPTIONS {
-        let opt = device.option(i)?;
-        if opt.type_().is_value() && opt.name().to_string() == name {
-            return Some(i);
-        }
-    }
-    None
+    let count = match device.option(0)?.get() {
+        Ok(Some(libsane::OwnedValue::Int(count))) => u32::try_from(count).ok()?,
+        _ => return None,
+    };
+    (1..count.min(MAX_OPTIONS)).find(|&i| {
+        device
+            .option(i)
+            .is_some_and(|opt| opt.type_().is_value() && opt.name().to_string() == name)
+    })
 }
 
 /// Sets an option, returning a human-readable warning if the device
@@ -677,7 +704,7 @@ fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, SaneErr
 /// missing that branch entirely, now fixed above), and a full scan.
 #[cfg(test)]
 mod range_values_probe {
-    use super::{MAX_RANGE_VALUES, range_values};
+    use super::{MAX_RANGE_VALUES, STANDARD_DPI, range_values};
 
     #[test]
     fn a_coarse_range_lists_every_step() {
@@ -687,17 +714,41 @@ mod range_values_probe {
     #[test]
     fn a_fine_range_is_thinned_but_stays_on_the_grid() {
         let values = range_values(50.0, 9600.0, 1.0);
-        assert!(values.len() <= MAX_RANGE_VALUES, "{} values", values.len());
+        let extra = STANDARD_DPI.len();
+        assert!(
+            values.len() <= MAX_RANGE_VALUES + extra,
+            "{} values",
+            values.len()
+        );
         assert_eq!(values.first(), Some(&50));
         assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(values.iter().all(|value| (value - 50) % 38 == 0));
         assert!(*values.last().unwrap() > 9500);
+    }
+
+    /// Thinning 50..=9600 by 38 would otherwise skip 300 and 600, and
+    /// the app then defaulted to the first entry (50 dpi).
+    #[test]
+    fn thinning_keeps_the_standard_resolutions() {
+        for (min, max) in [(50.0, 9600.0), (1.0, 1200.0)] {
+            let values = range_values(min, max, 1.0);
+            for dpi in [75, 100, 150, 200, 300, 600, 1200] {
+                assert!(values.contains(&dpi), "{dpi} missing from {min}..={max}");
+            }
+        }
+    }
+
+    #[test]
+    fn off_grid_standard_resolutions_are_not_invented() {
+        // 50, 125, 200, ...: 100 and 300 aren't settable here, 200 and 650 are.
+        let values = range_values(50.0, 1200.0, 75.0);
+        assert!(values.contains(&200) && values.contains(&650));
+        assert!(!values.contains(&100) && !values.contains(&300));
     }
 
     #[test]
     fn a_tiny_fixed_point_step_stays_bounded() {
         let values = range_values(0.0, 1200.0, 0.0001);
-        assert!(values.len() <= MAX_RANGE_VALUES);
+        assert!(values.len() <= MAX_RANGE_VALUES + STANDARD_DPI.len());
         assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
