@@ -30,6 +30,13 @@ struct Localizations;
 pub static LANGUAGE_LOADER: LazyLock<FluentLanguageLoader> = LazyLock::new(|| {
     let loader: FluentLanguageLoader = fluent_language_loader!();
 
+    // The fallback language is embedded at compile time, so this can only
+    // fail on a broken build; `fallback_probe` turns that into a test
+    // failure rather than a crash at first launch.
+    #[allow(
+        clippy::expect_used,
+        reason = "embedded at build time; covered by fallback_probe"
+    )]
     loader
         .load_fallback_language(&Localizations)
         .expect("Error while loading fallback language");
@@ -47,4 +54,16 @@ macro_rules! fl {
     ($message_id:literal, $($args:expr),*) => {{
         i18n_embed_fl::fl!($crate::i18n::LANGUAGE_LOADER, $message_id, $($args), *)
     }};
+}
+
+#[cfg(test)]
+mod fallback_probe {
+    /// `LANGUAGE_LOADER` `expect`s the embedded fallback language to load;
+    /// that can only fail on a broken build (bad `.ftl` syntax, missing
+    /// folder), and this turns that into a test failure, not a crash at
+    /// first launch.
+    #[test]
+    fn the_embedded_fallback_language_loads() {
+        assert!(super::LANGUAGE_LOADER.has("scan-button"));
+    }
 }

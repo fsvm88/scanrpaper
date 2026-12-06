@@ -167,7 +167,8 @@ pub fn write_pdf(
     for warning in &warnings {
         match warning.severity {
             PdfParseErrorSeverity::Info => tracing::debug!("printpdf: {}", warning.msg),
-            _ => tracing::warn!("printpdf: {}", warning.msg),
+            PdfParseErrorSeverity::Warning => tracing::warn!("printpdf: {}", warning.msg),
+            PdfParseErrorSeverity::Error => tracing::error!("printpdf: {}", warning.msg),
         }
     }
 

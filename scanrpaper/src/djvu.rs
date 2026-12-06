@@ -422,11 +422,11 @@ fn add_text_layer_inner(
         let stored = stored_text_layers
             .get(index)
             .and_then(|words| words.as_ref());
-        let sexp = match stored {
-            Some(words) if index < pages.len() => {
-                stored_words_to_djvu_sexp(words, pages[index].width(), pages[index].height())
+        let sexp = match (stored, pages.get(index)) {
+            (Some(words), Some(page)) => {
+                stored_words_to_djvu_sexp(words, page.width(), page.height())
             }
-            _ => text_page.to_djvu_sexp(dpi),
+            (Some(_), None) | (None, _) => text_page.to_djvu_sexp(dpi),
         };
         let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
         let txt_path = std::env::temp_dir().join(format!(
@@ -552,13 +552,19 @@ fn stored_words_to_djvu_sexp(
     width_px: u32,
     height_px: u32,
 ) -> String {
-    let height_px = height_px as i32;
     let mut sexp = format!("(page 0 0 {width_px} {height_px}\n");
     for word in words {
-        let x1 = word.x as i32;
-        let x2 = (word.x + word.width) as i32;
-        let y1 = height_px - (word.y + word.height) as i32;
-        let y2 = height_px - word.y as i32;
+        // Clamped into the page: a stored text layer comes back from the
+        // manifest on disk and can be user-edited, so a box hanging off
+        // the page (or `x + width` overflowing) must not wrap into
+        // negative or garbage DjVu coordinates.
+        let x1 = word.x.min(width_px);
+        let x2 = word.x.saturating_add(word.width).min(width_px);
+        let top = word.y.min(height_px);
+        let bottom = word.y.saturating_add(word.height).min(height_px);
+        // DjVu's origin is bottom-left; both are <= height_px, so no underflow.
+        let y1 = height_px - bottom;
+        let y2 = height_px - top;
         let escaped = word.text.replace('\\', "\\\\").replace('"', "\\\"");
         let _ = writeln!(sexp, " (line {x1} {y1} {x2} {y2}");
         let _ = writeln!(sexp, "  (word {x1} {y1} {x2} {y2} \"{escaped}\")");
@@ -639,28 +645,28 @@ fn extract_elements<'a>(text: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
     let open = format!("<{tag} ");
     let close = format!("</{tag}>");
     let mut elements = Vec::new();
+    // `split_once` rather than `find` + byte-index slicing: it can't
+    // panic on an index inside a multi-byte character, whatever text
+    // `pdftotext` emits.
     let mut rest = text;
-    while let Some(start) = rest.find(&open) {
-        let Some(tag_end) = rest[start..].find('>') else {
+    while let Some((_, after_open)) = rest.split_once(open.as_str()) {
+        let Some((attrs, after_attrs)) = after_open.split_once('>') else {
             break;
         };
-        let attrs = &rest[start..start + tag_end];
-        let body_start = start + tag_end + 1;
-        let Some(close_offset) = rest[body_start..].find(&close) else {
+        let Some((body, after_close)) = after_attrs.split_once(close.as_str()) else {
             break;
         };
-        let body = &rest[body_start..body_start + close_offset];
         elements.push((attrs, body));
-        rest = &rest[body_start + close_offset + close.len()..];
+        rest = after_close;
     }
     elements
 }
 
 fn attr_f32(tag: &str, name: &str) -> Option<f32> {
     let needle = format!("{name}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let end = start + tag[start..].find('"')?;
-    tag[start..end].parse().ok()
+    let (_, after) = tag.split_once(needle.as_str())?;
+    let (value, _) = after.split_once('"')?;
+    value.parse().ok()
 }
 
 fn unescape_xml(text: &str) -> String {
@@ -680,6 +686,44 @@ fn temp_pair(prefix: &str, ext_a: &str, ext_b: &str) -> (PathBuf, PathBuf) {
         temp_dir.join(format!("scanrpaper-{prefix}-{pid}-{unique}-a.{ext_a}")),
         temp_dir.join(format!("scanrpaper-{prefix}-{pid}-{unique}-b.{ext_b}")),
     )
+}
+
+#[cfg(test)]
+mod stored_words_sexp_probe {
+    use super::stored_words_to_djvu_sexp;
+    use crate::document::TextWord;
+
+    fn word(x: u32, y: u32, width: u32, height: u32) -> TextWord {
+        TextWord {
+            text: "w".to_string(),
+            x,
+            y,
+            width,
+            height,
+            confidence: 90.0,
+        }
+    }
+
+    #[test]
+    fn an_in_page_word_flips_to_a_bottom_left_origin() {
+        let sexp = stored_words_to_djvu_sexp(&[word(10, 20, 30, 5)], 100, 200);
+        assert!(sexp.contains("(word 10 175 40 180 \"w\")"), "{sexp}");
+    }
+
+    /// A box hanging off the page, and one whose `x + width` would
+    /// overflow `u32`, both stay inside `0..=width`/`0..=height`
+    /// instead of wrapping to negative or huge coordinates.
+    #[test]
+    fn off_page_and_overflowing_boxes_are_clamped_into_the_page() {
+        let sexp = stored_words_to_djvu_sexp(
+            &[word(90, 190, 50, 50), word(u32::MAX - 1, 0, 10, 10)],
+            100,
+            200,
+        );
+        assert!(sexp.contains("(word 90 0 100 10 \"w\")"), "{sexp}");
+        assert!(sexp.contains("(word 100 190 100 200 \"w\")"), "{sexp}");
+        assert!(!sexp.contains('-'), "no negative coordinates: {sexp}");
+    }
 }
 
 #[cfg(test)]

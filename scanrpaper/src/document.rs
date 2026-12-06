@@ -77,6 +77,29 @@ pub struct CropRect {
     pub height: u32,
 }
 
+impl CropRect {
+    /// This rect forced inside a `max_w`×`max_h` image and at least 1×1:
+    /// the origin is pulled inside, then the size is trimmed to fit.
+    /// `None` for a zero-sized image, which has no valid crop at all.
+    /// Used both when a crop is set and when one is applied, since a
+    /// stored rect can go stale: rotation swaps the page's width and
+    /// height without touching the crop, and the manifest is read
+    /// from disk.
+    pub fn clamped_to(self, max_w: u32, max_h: u32) -> Option<CropRect> {
+        if max_w == 0 || max_h == 0 {
+            return None;
+        }
+        let x = self.x.min(max_w - 1);
+        let y = self.y.min(max_h - 1);
+        Some(CropRect {
+            x,
+            y,
+            width: self.width.clamp(1, max_w - x),
+            height: self.height.clamp(1, max_h - y),
+        })
+    }
+}
+
 /// Non-destructive pixel adjustments, applied fresh to the untouched
 /// scanned PNG on every load — never baked in, same rationale as
 /// [`Rotation`]. `Default` is a no-op pipeline.
@@ -272,7 +295,12 @@ impl Document {
     pub fn load_page_image(&self, index: usize) -> io::Result<DynamicImage> {
         let (page, base) = self.load_page_base(index)?;
         let mut image = base;
-        if let Some(crop) = page.crop {
+        // Re-clamped here, not just in `set_crop`: see `CropRect::clamped_to`.
+        // Without it a stale rect could crop to a 0-pixel image.
+        if let Some(crop) = page
+            .crop
+            .and_then(|crop| crop.clamped_to(image.width(), image.height()))
+        {
             image = image.crop_imm(crop.x, crop.y, crop.width, crop.height);
         }
         Ok(page.adjustments.apply(image))
@@ -407,12 +435,7 @@ impl Document {
     pub fn set_crop(&mut self, index: usize, crop: Option<CropRect>) -> io::Result<()> {
         let (max_w, max_h) = self.rotated_dimensions(index)?;
         if let Some(page) = self.pages.get_mut(index) {
-            page.crop = crop.map(|c| CropRect {
-                x: c.x.min(max_w),
-                y: c.y.min(max_h),
-                width: c.width.min(max_w.saturating_sub(c.x)),
-                height: c.height.min(max_h.saturating_sub(c.y)),
-            });
+            page.crop = crop.and_then(|c| c.clamped_to(max_w, max_h));
         }
         self.persist_manifest()
     }
@@ -475,7 +498,9 @@ impl Document {
         cleaned
             .save(self.session_dir.join(&file_name))
             .map_err(io::Error::other)?;
-        let page = &mut self.pages[index];
+        let Some(page) = self.pages.get_mut(index) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such page"));
+        };
         page.file_name = file_name;
         page.rotation = Rotation::None;
         page.crop = None;
@@ -552,7 +577,10 @@ impl Document {
         // coordinates are relative to the pre-split page, and re-cropping
         // them per half (rather than simply dropping them) isn't
         // implemented yet — the user re-runs OCR on either half instead.
-        self.pages[index] = Page {
+        let Some(page) = self.pages.get_mut(index) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no such page"));
+        };
+        *page = Page {
             file_name: first_name,
             rotation: Rotation::None,
             crop: None,
@@ -662,7 +690,22 @@ pub fn find_resumable_sessions(base_dir: &Path, exclude: &Path) -> Vec<PathBuf> 
 /// ConfirmDeleteResumableSession`, which gates this behind a confirmation
 /// dialog since it's unrecoverable — unlike `Message::NewSession`, which
 /// only stops referencing a session's directory, never deletes it.
+///
+/// Refuses any directory not named `session-*` (the shape `Document::new`
+/// creates), as a guard on a recursive delete that sits next to the
+/// user's scans: a bug that passed the sessions base directory, or some
+/// other path, gets an error instead of wiping it.
 pub fn delete_session(session_dir: &Path) -> io::Result<()> {
+    let is_session_dir = session_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("session-"));
+    if !is_session_dir {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to delete {session_dir:?}: not a session directory"),
+        ));
+    }
     fs::remove_dir_all(session_dir)
 }
 
@@ -676,13 +719,14 @@ pub const MAX_RESUMABLE_SESSIONS: usize = 5;
 /// many app launches left an ever-growing pile of resumable sessions with
 /// no way to age out — confirmed as real user-visible clutter in the
 /// "N previous sessions detected" dropdown. Best-effort: a delete failure
-/// for one directory is silently skipped rather than aborting the rest,
-/// same trade-off `persist_config` and other best-effort disk writes in
-/// this codebase already make.
+/// for one directory is logged and skipped rather than aborting the
+/// rest, same trade-off `persist_config` makes.
 pub fn cap_resumable_sessions(sessions: &mut Vec<PathBuf>) {
     while sessions.len() > MAX_RESUMABLE_SESSIONS {
-        if let Some(oldest) = sessions.pop() {
-            let _ = delete_session(&oldest);
+        if let Some(oldest) = sessions.pop()
+            && let Err(err) = delete_session(&oldest)
+        {
+            tracing::warn!("could not delete old session {oldest:?}: {err}");
         }
     }
 }
@@ -1126,6 +1170,74 @@ mod add_page_naming_probe {
 }
 
 #[cfg(test)]
+mod crop_clamp_probe {
+    use super::{CropRect, Document};
+    use image::{DynamicImage, RgbImage};
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> CropRect {
+        CropRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn an_in_bounds_rect_is_unchanged() {
+        assert_eq!(
+            rect(10, 20, 30, 40).clamped_to(100, 100),
+            Some(rect(10, 20, 30, 40))
+        );
+    }
+
+    #[test]
+    fn an_origin_on_the_far_edge_still_keeps_one_pixel() {
+        // The old `set_crop` clamp allowed x == width, giving width 0.
+        assert_eq!(
+            rect(100, 100, 50, 50).clamped_to(100, 100),
+            Some(rect(99, 99, 1, 1))
+        );
+    }
+
+    #[test]
+    fn an_oversized_or_zero_size_is_trimmed_into_range() {
+        assert_eq!(
+            rect(60, 0, 500, 0).clamped_to(100, 80),
+            Some(rect(60, 0, 40, 1))
+        );
+    }
+
+    #[test]
+    fn a_zero_sized_image_has_no_crop() {
+        assert_eq!(rect(0, 0, 1, 1).clamped_to(0, 10), None);
+    }
+
+    /// The stale-crop case: a crop near the bottom of a portrait page,
+    /// then a rotation makes the page shorter than the crop's `y`. The
+    /// render must still produce a real, non-empty image.
+    #[test]
+    fn a_crop_made_stale_by_rotation_still_renders_a_non_empty_page() {
+        let base_dir =
+            std::env::temp_dir().join(format!("scanrpaper-crop-clamp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let mut document = Document::new(&base_dir).expect("new document");
+        document
+            .add_page(&DynamicImage::ImageRgb8(RgbImage::new(40, 100)))
+            .expect("add page");
+        document
+            .set_crop(0, Some(rect(0, 80, 40, 20)))
+            .expect("set crop");
+        document.rotate(0, true).expect("rotate");
+
+        let image = document.load_page_image(0).expect("load");
+        assert!(image.width() >= 1 && image.height() >= 1);
+        assert!(image.width() <= 100 && image.height() <= 40);
+        std::fs::remove_dir_all(&base_dir).ok();
+    }
+}
+
+#[cfg(test)]
 mod split_page_probe {
     use super::{Document, SplitDirection};
     use image::{DynamicImage, Rgb, RgbImage};
@@ -1354,6 +1466,17 @@ mod resumable_sessions_probe {
         let _ = std::fs::remove_dir_all(&base_dir);
 
         assert!(find_resumable_sessions(&base_dir, &base_dir.join("session-x")).is_empty());
+    }
+
+    #[test]
+    fn delete_session_refuses_a_directory_not_named_like_a_session() {
+        let base_dir = temp_base_dir("delete-guard");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(base_dir.join("keep")).expect("create dir");
+        assert!(delete_session(&base_dir).is_err());
+        assert!(delete_session(&base_dir.join("keep")).is_err());
+        assert!(base_dir.join("keep").exists());
+        std::fs::remove_dir_all(&base_dir).ok();
     }
 
     #[test]

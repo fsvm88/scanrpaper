@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a build script fails the build by panicking"
+)]
 use std::{env, fs, path::Path};
 use xdgen::{App, Context, FluentString};
 

@@ -1,0 +1,5 @@
+# Tests may unwrap/expect/panic freely: a failing test *should* panic.
+# Production code may not (see the [lints] table in Cargo.toml).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

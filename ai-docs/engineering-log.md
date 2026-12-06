@@ -551,3 +551,47 @@ Tests in `pdf_encrypt_probe`:
 - `encrypting_between_hidden_tmp_paths_works` reproduces the failing shape. It only fails where AppArmor is enforced, i.e. in CI, not on the Arch dev machine.
 
 `ocrmypdf` was unaffected: it uses pikepdf (the library), not the `qpdf` binary, and has no profile.
+
+## 51. Hardening pass: panics, wildcards, ignored errors, unsafe
+
+**Status:** done (2026-12-06). Local CI is green: 140 tests, plus 1 ignored on purpose (the SANE test body, which a child process runs). Driven by a user request to find anything not safe (`unsafe`, `expect`, `unwrap`, default-matched match arms) and harden it. **The `CommitNumericField` refactor was not driven hands-on.** It is a mechanical restructure, reviewed arm by arm against the old code.
+
+**Method.**
+- `cargo clippy --bins` (production code only) with restriction lints: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `indexing_slicing`, `string_slice`, `wildcard_enum_match_arm`, `let_underscore_must_use`, the `cast_*` family and `arithmetic_side_effects`. That gave 218 hits to triage.
+- There was no `unwrap()` and no `unsafe` in production code to begin with.
+
+**Real bugs found and fixed.**
+- **A crop made stale by rotation rendered a 0-pixel page.**
+  - `rotate` leaves the crop as it was, and `load_page_image` applied it as stored. `crop_imm` clamps the rect, so a crop near the bottom of a portrait page became 0 high once rotated to landscape.
+  - The old `set_crop` clamp also allowed `x == width`, which gives width 0.
+  - New `CropRect::clamped_to` forces a rect inside the image with a 1×1 minimum. It's used by `set_crop`, `load_page_image`, and the view's overlay and fields, so they all agree with what export applies.
+  - 5 tests in `crop_clamp_probe`. The rotation test was mutation-checked: it fails with the render-time clamp removed.
+- **SANE range options could expand to millions of dropdown entries.** A `RangeFixed` with a tiny `quant`, or 50..=9600 dpi in steps of 1, expanded unbounded. The new `range_values` widens the step to a whole multiple of `quant`, so the list stays within 256 entries and every value stays on the backend's grid. 5 tests in `range_values_probe`.
+- **DjVu hidden text from a stored text layer used unchecked `u32` math.** `x + width` and `height - (y + height)` could wrap into negative or garbage coordinates for a box hanging off the page, and the text layer is read back from the on-disk manifest. Boxes are now clamped into the page with saturating math. 2 tests in `stored_words_sexp_probe`.
+- **The one `unsafe` block was a real data race.** A test called `std::env::set_var("SANE_CONFIG_DIR")` under a SAFETY comment claiming it ran single-threaded. The harness runs tests on parallel threads, many of which read the environment (`std::env::temp_dir()`). The SANE test now re-runs its body (`scan_against_test_backend`, `#[ignore]`d) in a child copy of the test binary, with the variable set at spawn. There is no `unsafe` left anywhere in the crate.
+
+**Panics and wildcards made impossible or explicit.**
+- `CommitNumericField`: three nested matches ending in `unreachable!` became one flat, exhaustive match over `NumericField`, with `commit_crop_field` / `commit_adjustment_field` helpers and `parse_clamped_u32`.
+- Explicit arms instead of `_` for `PdfParseErrorSeverity` (`Error` is now logged as an error, not a warning), the SANE range-bounds constraint, and `Option<CropDrag>`.
+- `paths[0]` → `paths.first()`; `self.pages[index]` → `get_mut`; OCR TSV `columns[i]` → a slice pattern; DjVu tag parsing `find` + byte-slicing → `split_once`; SANE read `chunk[..n]` → `n.min(len)` + `get`.
+- `ocr.rs`'s `expect("stderr was piped")` → an error that also kills and reaps the child.
+- `sane::find_option` no longer calls libsane-rs's `option_count()`, which panics (`expect`, `panic!`, `unwrap`) when option 0 is missing or unreadable. It walks descriptors until `None`, capped at 4096. SANE calls already run in `spawn_blocking`, so this was a "task panicked" error and not a crash; now it reads as "option not found".
+- `delete_session` (a recursive `remove_dir_all`) refuses any directory not named `session-*`. 1 test.
+
+**Ignored errors now logged.**
+- The three inline config writes go through `persist_config`, which logs failures.
+- `cosmic_config::Config::new` failing, and keys unreadable at load (which silently fell back to their defaults), are logged too.
+- "Open after export" failures and failed old-session deletions in `cap_resumable_sessions` are logged.
+
+**Kept on purpose, with reasons.**
+- `let _ =` on temp-file cleanup, progress sends to a possibly closed channel, `writeln!` into a `String` (which can't fail), and the logger's own writes.
+- `_` arms over `image::DynamicImage`: it is `#[non_exhaustive]`, and each such arm is a deliberate convert-to-RGB8 fallback.
+- The catch-all `value_type =>` arms in `sane.rs` already return a typed error.
+- Float-to-int `as` casts (Rust saturates them), and arithmetic on values bounded by image dimensions.
+- `i18n.rs`'s `expect` on the embedded fallback language. It can only fail on a broken build, is `#[allow]`ed with a reason, and is covered by a new `fallback_probe` test.
+
+**Enforced from now on.**
+- `scanrpaper/Cargo.toml` `[lints]`: `unsafe_code = "forbid"`; clippy `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo` and `unimplemented` = `deny`.
+- `scanrpaper/clippy.toml` exempts tests from unwrap/expect/panic.
+- `build.rs` is exempt, because a build script fails the build by panicking.
+- `scripts/ci.sh` already runs clippy with `-D warnings`, so a regression fails CI.

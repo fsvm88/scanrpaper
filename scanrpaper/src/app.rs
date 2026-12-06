@@ -832,12 +832,22 @@ impl cosmic::Application for AppModel {
         // Optional configuration file for an application. `config_handler`
         // is kept around (not just the loaded `config` data) so profile
         // save/delete can write back to it later.
-        let config_handler = cosmic_config::Config::new(Self::APP_ID, Config::VERSION).ok();
+        let config_handler = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
+            .inspect_err(|err| {
+                tracing::error!("settings unavailable, nothing will be saved this session: {err}");
+            })
+            .ok();
         let config = config_handler
             .as_ref()
             .map(|handler| match Config::get_entry(handler) {
                 Ok(config) => config,
-                Err((_errors, config)) => config,
+                Err((errors, config)) => {
+                    // Unreadable keys fall back to their defaults; say which.
+                    for err in &errors {
+                        tracing::warn!("settings: using default for an unreadable entry: {err}");
+                    }
+                    config
+                }
             })
             .unwrap_or_default();
 
@@ -1407,9 +1417,7 @@ impl cosmic::Application for AppModel {
             Message::ApplyPaperSizes => {
                 if let Some(editing) = self.editing_paper_sizes.take() {
                     self.config.custom_papers = editing;
-                    if let Some(handler) = &self.config_handler {
-                        let _ = self.config.write_entry(handler);
-                    }
+                    self.persist_config();
                     // The supported-format list this index was chosen
                     // against may have just changed shape (sizes
                     // added/removed/resized) — reset to Manual rather than
@@ -1455,9 +1463,7 @@ impl cosmic::Application for AppModel {
                     } else {
                         self.config.profiles.push(profile);
                     }
-                    if let Some(handler) = &self.config_handler {
-                        let _ = self.config.write_entry(handler);
-                    }
+                    self.persist_config();
                     self.profile_name_input.clear();
                 }
             }
@@ -1484,9 +1490,7 @@ impl cosmic::Application for AppModel {
                     && index < self.config.profiles.len()
                 {
                     self.config.profiles.remove(index);
-                    if let Some(handler) = &self.config_handler {
-                        let _ = self.config.write_entry(handler);
-                    }
+                    self.persist_config();
                 }
             }
 
@@ -2156,52 +2160,31 @@ impl cosmic::Application for AppModel {
                 };
                 // Every arm falls back to the field's current value when
                 // the draft doesn't parse — reverting the display, not
-                // guessing. Clamping matches the ± steppers' ranges.
+                // guessing. Clamping matches the ± steppers' ranges. One
+                // flat, exhaustive match: a new `NumericField` variant is a
+                // compile error here, not a runtime `unreachable!`.
                 match field {
-                    NumericField::CropX
-                    | NumericField::CropY
-                    | NumericField::CropWidth
-                    | NumericField::CropHeight => {
-                        let Some(index) = self.selected_page else {
-                            return Task::none();
-                        };
-                        let Some(page) = self.document.pages().get(index) else {
-                            return Task::none();
-                        };
-                        let Ok((max_w, max_h)) = self.document.rotated_dimensions(index) else {
-                            return Task::none();
-                        };
-                        let crop = page.crop.unwrap_or(CropRect {
-                            x: 0,
-                            y: 0,
-                            width: max_w,
-                            height: max_h,
+                    NumericField::CropX => {
+                        return self.commit_crop_field(|crop, max_w, _| {
+                            crop.x = parse_clamped_u32(&text, 0, max_w.saturating_sub(1))
+                                .unwrap_or(crop.x);
                         });
-                        let mut crop = crop;
-                        match field {
-                            NumericField::CropX => {
-                                crop.x = parse_clamped(&text, 0.0, (max_w.saturating_sub(1)) as f64)
-                                    .unwrap_or(crop.x as f64)
-                                    .round() as u32;
-                            }
-                            NumericField::CropY => {
-                                crop.y = parse_clamped(&text, 0.0, (max_h.saturating_sub(1)) as f64)
-                                    .unwrap_or(crop.y as f64)
-                                    .round() as u32;
-                            }
-                            NumericField::CropWidth => {
-                                crop.width = parse_clamped(&text, 1.0, max_w as f64)
-                                    .unwrap_or(crop.width as f64)
-                                    .round() as u32;
-                            }
-                            NumericField::CropHeight => {
-                                crop.height = parse_clamped(&text, 1.0, max_h as f64)
-                                    .unwrap_or(crop.height as f64)
-                                    .round() as u32;
-                            }
-                            _ => unreachable!("non-crop field in crop arm"),
-                        }
-                        return self.update(Message::SetCrop(crop));
+                    }
+                    NumericField::CropY => {
+                        return self.commit_crop_field(|crop, _, max_h| {
+                            crop.y = parse_clamped_u32(&text, 0, max_h.saturating_sub(1))
+                                .unwrap_or(crop.y);
+                        });
+                    }
+                    NumericField::CropWidth => {
+                        return self.commit_crop_field(|crop, max_w, _| {
+                            crop.width = parse_clamped_u32(&text, 1, max_w).unwrap_or(crop.width);
+                        });
+                    }
+                    NumericField::CropHeight => {
+                        return self.commit_crop_field(|crop, _, max_h| {
+                            crop.height = parse_clamped_u32(&text, 1, max_h).unwrap_or(crop.height);
+                        });
                     }
                     NumericField::SplitPosition => {
                         let Some(index) = self.selected_page else {
@@ -2216,104 +2199,88 @@ impl cosmic::Application for AppModel {
                         }
                         .saturating_sub(1)
                         .max(1);
-                        let position = parse_clamped(&text, 1.0, max as f64)
-                            .map(|value| value.round() as u32)
+                        let position = parse_clamped_u32(&text, 1, max)
                             .unwrap_or_else(|| self.split_position.unwrap_or(max / 2));
                         return self.update(Message::SetSplitPosition(position));
                     }
-                    NumericField::Brightness
-                    | NumericField::Contrast
-                    | NumericField::UnsharpenSigma
-                    | NumericField::UnsharpenThreshold
-                    | NumericField::ThresholdCutoff => {
-                        let Some(index) = self.selected_page else {
-                            return Task::none();
-                        };
-                        let Some(page) = self.document.pages().get(index) else {
-                            return Task::none();
-                        };
-                        let mut adjustments = page.adjustments;
-                        let (unsharpen_sigma, unsharpen_threshold) =
-                            adjustments.unsharpen.unwrap_or((1.0, 5));
-                        let threshold_cutoff = adjustments.threshold.unwrap_or(128);
-                        match field {
-                            NumericField::Brightness => {
-                                adjustments.brightness = parse_clamped(&text, -255.0, 255.0)
-                                    .map(|value| value.round() as i32)
-                                    .unwrap_or(adjustments.brightness);
-                            }
-                            NumericField::Contrast => {
-                                adjustments.contrast = parse_clamped(&text, -100.0, 100.0)
-                                    .map(|value| value as f32)
-                                    .unwrap_or(adjustments.contrast);
-                            }
-                            NumericField::UnsharpenSigma => {
-                                let sigma = parse_clamped(&text, 0.0, 10.0)
-                                    .map(|value| value as f32)
-                                    .unwrap_or(unsharpen_sigma);
-                                adjustments.unsharpen = Some((sigma, unsharpen_threshold));
-                            }
-                            NumericField::UnsharpenThreshold => {
-                                let threshold = parse_clamped(&text, 0.0, 255.0)
-                                    .map(|value| value.round() as i32)
-                                    .unwrap_or(unsharpen_threshold);
-                                adjustments.unsharpen = Some((unsharpen_sigma, threshold));
-                            }
-                            NumericField::ThresholdCutoff => {
-                                let cutoff = parse_clamped(&text, 0.0, 255.0)
-                                    .map(|value| value.round() as u8)
-                                    .unwrap_or(threshold_cutoff);
-                                adjustments.threshold = Some(cutoff);
-                            }
-                            _ => unreachable!("non-adjustment field in adjustments arm"),
-                        }
-                        return self.update(Message::SetAdjustments(adjustments));
+                    NumericField::Brightness => {
+                        return self.commit_adjustment_field(|adjustments| {
+                            adjustments.brightness = parse_clamped(&text, -255.0, 255.0)
+                                .map(|value| value.round() as i32)
+                                .unwrap_or(adjustments.brightness);
+                        });
                     }
-                    NumericField::BlankThreshold | NumericField::DarkThreshold => {
-                        let value = parse_clamped(&text, 0.0, 1.0);
-                        match field {
-                            NumericField::BlankThreshold => {
-                                if let Some(value) = value {
-                                    return self.update(Message::SetBlankThreshold(value as f32));
-                                }
-                            }
-                            _ => {
-                                if let Some(value) = value {
-                                    return self.update(Message::SetDarkThreshold(value as f32));
-                                }
-                            }
+                    NumericField::Contrast => {
+                        return self.commit_adjustment_field(|adjustments| {
+                            adjustments.contrast = parse_clamped(&text, -100.0, 100.0)
+                                .map(|value| value as f32)
+                                .unwrap_or(adjustments.contrast);
+                        });
+                    }
+                    NumericField::UnsharpenSigma => {
+                        return self.commit_adjustment_field(|adjustments| {
+                            let (sigma, threshold) = adjustments.unsharpen.unwrap_or((1.0, 5));
+                            let sigma = parse_clamped(&text, 0.0, 10.0)
+                                .map(|value| value as f32)
+                                .unwrap_or(sigma);
+                            adjustments.unsharpen = Some((sigma, threshold));
+                        });
+                    }
+                    NumericField::UnsharpenThreshold => {
+                        return self.commit_adjustment_field(|adjustments| {
+                            let (sigma, threshold) = adjustments.unsharpen.unwrap_or((1.0, 5));
+                            let threshold = parse_clamped(&text, 0.0, 255.0)
+                                .map(|value| value.round() as i32)
+                                .unwrap_or(threshold);
+                            adjustments.unsharpen = Some((sigma, threshold));
+                        });
+                    }
+                    NumericField::ThresholdCutoff => {
+                        return self.commit_adjustment_field(|adjustments| {
+                            let cutoff = parse_clamped(&text, 0.0, 255.0)
+                                .map(|value| value.round() as u8)
+                                .unwrap_or(adjustments.threshold.unwrap_or(128));
+                            adjustments.threshold = Some(cutoff);
+                        });
+                    }
+                    NumericField::BlankThreshold => {
+                        if let Some(value) = parse_clamped(&text, 0.0, 1.0) {
+                            return self.update(Message::SetBlankThreshold(value as f32));
                         }
                     }
-                    NumericField::UnpaperMarginV
-                    | NumericField::UnpaperMarginH
-                    | NumericField::UnpaperWhiteThreshold
-                    | NumericField::UnpaperBlackThreshold => {
+                    NumericField::DarkThreshold => {
+                        if let Some(value) = parse_clamped(&text, 0.0, 1.0) {
+                            return self.update(Message::SetDarkThreshold(value as f32));
+                        }
+                    }
+                    NumericField::UnpaperMarginV => {
                         let mut options = self.unpaper_options;
-                        match field {
-                            NumericField::UnpaperMarginV => {
-                                let (margin_v, margin_h) = options.border_margin;
-                                options.border_margin = (
-                                    parse_clamped(&text, 0.0, 1000.0).unwrap_or(margin_v),
-                                    margin_h,
-                                );
-                            }
-                            NumericField::UnpaperMarginH => {
-                                let (margin_v, margin_h) = options.border_margin;
-                                options.border_margin = (
-                                    margin_v,
-                                    parse_clamped(&text, 0.0, 1000.0).unwrap_or(margin_h),
-                                );
-                            }
-                            NumericField::UnpaperWhiteThreshold => {
-                                options.white_threshold = parse_clamped(&text, 0.0, 1.0)
-                                    .unwrap_or(options.white_threshold);
-                            }
-                            NumericField::UnpaperBlackThreshold => {
-                                options.black_threshold = parse_clamped(&text, 0.0, 1.0)
-                                    .unwrap_or(options.black_threshold);
-                            }
-                            _ => unreachable!("non-unpaper field in unpaper arm"),
-                        }
+                        let (margin_v, margin_h) = options.border_margin;
+                        options.border_margin = (
+                            parse_clamped(&text, 0.0, 1000.0).unwrap_or(margin_v),
+                            margin_h,
+                        );
+                        return self.update(Message::SetUnpaperOptions(options));
+                    }
+                    NumericField::UnpaperMarginH => {
+                        let mut options = self.unpaper_options;
+                        let (margin_v, margin_h) = options.border_margin;
+                        options.border_margin = (
+                            margin_v,
+                            parse_clamped(&text, 0.0, 1000.0).unwrap_or(margin_h),
+                        );
+                        return self.update(Message::SetUnpaperOptions(options));
+                    }
+                    NumericField::UnpaperWhiteThreshold => {
+                        let mut options = self.unpaper_options;
+                        options.white_threshold =
+                            parse_clamped(&text, 0.0, 1.0).unwrap_or(options.white_threshold);
+                        return self.update(Message::SetUnpaperOptions(options));
+                    }
+                    NumericField::UnpaperBlackThreshold => {
+                        let mut options = self.unpaper_options;
+                        options.black_threshold =
+                            parse_clamped(&text, 0.0, 1.0).unwrap_or(options.black_threshold);
                         return self.update(Message::SetUnpaperOptions(options));
                     }
                 }
@@ -2550,7 +2517,12 @@ impl cosmic::Application for AppModel {
                 self.busy = false;
                 match result {
                     Ok(paths) => {
-                        let folder = paths[0].parent().unwrap_or(&paths[0]).to_path_buf();
+                        // `write_images` refuses an empty document, but don't
+                        // bet a panic on it: fall back to no folder.
+                        let folder = paths
+                            .first()
+                            .map(|path| path.parent().unwrap_or(path).to_path_buf())
+                            .unwrap_or_default();
                         self.status = fl!(
                             "status-exported-images",
                             count = (paths.len() as i32),
@@ -3306,12 +3278,17 @@ impl AppModel {
             // skipping the overlay, not panic and take down the whole GUI.
             if let Some(page) = self.document.pages().get(index) {
                 let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
-                let crop = page.crop.unwrap_or(CropRect {
-                    x: 0,
-                    y: 0,
-                    width: base_w,
-                    height: base_h,
-                });
+                // Clamped like `load_page_image` does, so the overlay and
+                // fields show the crop that export will actually apply.
+                let crop = page
+                    .crop
+                    .and_then(|crop| crop.clamped_to(base_w, base_h))
+                    .unwrap_or(CropRect {
+                        x: 0,
+                        y: 0,
+                        width: base_w,
+                        height: base_h,
+                    });
                 let split_line = self.show_split_panel.then(|| {
                     let max = match self.split_direction {
                         SplitDirection::Vertical => base_w,
@@ -3329,7 +3306,7 @@ impl AppModel {
                 // attach while the crop panel is open.
                 let drag_rect = match self.crop_drag {
                     Some(CropDrag::Dragging { rect, .. }) => Some(rect),
-                    _ => None,
+                    Some(CropDrag::Pressed) | None => None,
                 };
                 image_area = image_area.push(page_overlay(
                     handle,
@@ -3440,12 +3417,17 @@ impl AppModel {
             // this isn't `[index]`.
             if let Some(page) = self.document.pages().get(index) {
                 let (base_w, base_h) = self.preview_size.unwrap_or((1, 1));
-                let crop = page.crop.unwrap_or(CropRect {
-                    x: 0,
-                    y: 0,
-                    width: base_w,
-                    height: base_h,
-                });
+                // Clamped like `load_page_image` does, so the overlay and
+                // fields show the crop that export will actually apply.
+                let crop = page
+                    .crop
+                    .and_then(|crop| crop.clamped_to(base_w, base_h))
+                    .unwrap_or(CropRect {
+                        x: 0,
+                        y: 0,
+                        width: base_w,
+                        height: base_h,
+                    });
 
                 tools = tools.push(section_toggle(
                     fl!("crop-section"),
@@ -3692,13 +3674,16 @@ impl AppModel {
         self.persist_config();
     }
 
-    /// Writes the sticky export/scan settings (`Config`) to disk —
-    /// best-effort, same as every other `write_entry` call site (e.g.
-    /// `Message::ApplyPaperSizes`): a save failure here shouldn't block the
-    /// setting from taking effect for the rest of the session.
+    /// Writes the sticky export/scan settings (`Config`) to disk. The one
+    /// path for every config write. Best-effort: a save failure shouldn't
+    /// block the setting from taking effect for the rest of the session.
+    /// It is logged, though, since otherwise the user would only find out
+    /// next launch that profiles or paper sizes didn't stick.
     fn persist_config(&self) {
-        if let Some(handler) = &self.config_handler {
-            let _ = self.config.write_entry(handler);
+        if let Some(handler) = &self.config_handler
+            && let Err(err) = self.config.write_entry(handler)
+        {
+            tracing::error!("failed to save settings: {err}");
         }
     }
 
@@ -3710,11 +3695,14 @@ impl AppModel {
     }
 
     /// Launches the default viewer/file-manager on `path` if the user has
-    /// enabled "view after export" — best-effort, errors are ignored since
-    /// this is a convenience on top of an export that already succeeded.
+    /// enabled "view after export". Best-effort, since this is a
+    /// convenience on top of an export that already succeeded, but a
+    /// failure is logged (e.g. no handler registered for the type).
     fn open_after_export(&self, path: &Path) {
-        if self.config.view_after_export {
-            let _ = open::that_detached(path);
+        if self.config.view_after_export
+            && let Err(err) = open::that_detached(path)
+        {
+            tracing::warn!("could not open {path:?} after export: {err}");
         }
     }
 
@@ -4010,6 +3998,50 @@ impl AppModel {
             self.capabilities.geometry_bounds_mm,
             &self.config.custom_papers,
         )
+    }
+
+    /// `CommitNumericField` for one crop field: `edit` adjusts the
+    /// selected page's crop (or the whole page, if none is set yet) given
+    /// the page's rotated width/height, then it goes through `SetCrop`,
+    /// which clamps the rect as a whole.
+    fn commit_crop_field(
+        &mut self,
+        edit: impl FnOnce(&mut CropRect, u32, u32),
+    ) -> Task<cosmic::Action<Message>> {
+        let Some(index) = self.selected_page else {
+            return Task::none();
+        };
+        let Some(current) = self.document.pages().get(index).map(|page| page.crop) else {
+            return Task::none();
+        };
+        let Ok((max_w, max_h)) = self.document.rotated_dimensions(index) else {
+            return Task::none();
+        };
+        let mut crop = current.unwrap_or(CropRect {
+            x: 0,
+            y: 0,
+            width: max_w,
+            height: max_h,
+        });
+        edit(&mut crop, max_w, max_h);
+        cosmic::Application::update(self, Message::SetCrop(crop))
+    }
+
+    /// `CommitNumericField` for one adjustment field: `edit` changes the
+    /// selected page's adjustments, then they go through `SetAdjustments`.
+    fn commit_adjustment_field(
+        &mut self,
+        edit: impl FnOnce(&mut Adjustments),
+    ) -> Task<cosmic::Action<Message>> {
+        let Some(mut adjustments) = self
+            .selected_page
+            .and_then(|index| self.document.pages().get(index))
+            .map(|page| page.adjustments)
+        else {
+            return Task::none();
+        };
+        edit(&mut adjustments);
+        cosmic::Application::update(self, Message::SetAdjustments(adjustments))
     }
 
     /// Persists a completed scan as the document's next page. Runs on the
@@ -5496,6 +5528,12 @@ fn panel_action_row<'a>(action: impl Into<Element<'a, Message>>) -> Element<'a, 
 fn parse_clamped(text: &str, min: f64, max: f64) -> Option<f64> {
     let value: f64 = text.trim().parse().ok()?;
     value.is_finite().then(|| value.clamp(min, max))
+}
+
+/// `parse_clamped` for a whole-pixel field: rounds, and since the clamp
+/// bounds are themselves `u32`, the cast back can't truncate or wrap.
+fn parse_clamped_u32(text: &str, min: u32, max: u32) -> Option<u32> {
+    parse_clamped(text, f64::from(min), f64::from(max)).map(|value| value.round() as u32)
 }
 
 /// The live rect for a crop drag from `anchor` to `point` (both

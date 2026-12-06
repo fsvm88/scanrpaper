@@ -257,7 +257,10 @@ impl SaneContext {
             loop {
                 match frame_reader.read_frame(&mut chunk) {
                     Ok(n) => {
-                        buf.extend_from_slice(&chunk[..n]);
+                        // `n <= chunk.len()` per `read_frame`'s contract;
+                        // `min` keeps a misbehaving backend from panicking us.
+                        let n = n.min(chunk.len());
+                        buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
                         read_bytes += n as u64;
                         if let Some(total) = total_bytes.filter(|&total| total > 0) {
                             on_progress((read_bytes as f32 / total as f32).min(1.0));
@@ -355,6 +358,39 @@ fn option_string_values<S: WithSane>(
     }
 }
 
+/// Most entries `range_values` will list for one range option.
+const MAX_RANGE_VALUES: usize = 256;
+
+/// Expands a SANE range constraint (`min..=max` in steps of `quant`;
+/// `quant <= 0` means "any value", treated as 1) into a dropdown list.
+/// The step is widened to a whole multiple of `quant` when needed so the
+/// list stays within `MAX_RANGE_VALUES`: a backend reporting, say,
+/// 50..=9600 dpi in steps of 1 would otherwise produce ~9,500 entries,
+/// and a tiny fixed-point `quant` millions. Every value listed is still
+/// on the backend's grid. Inverted or
+/// non-finite bounds give an empty list.
+fn range_values(min: f64, max: f64, quant: f64) -> Vec<i32> {
+    if !(min.is_finite() && max.is_finite()) || min > max {
+        return Vec::new();
+    }
+    let quant = if quant.is_finite() && quant > 0.0 {
+        quant
+    } else {
+        1.0
+    };
+    let steps = ((max - min) / quant).floor();
+    let stride = (steps / (MAX_RANGE_VALUES - 1) as f64).ceil().max(1.0);
+    let step = quant * stride;
+    let mut values: Vec<i32> = (0..MAX_RANGE_VALUES)
+        .map(|i| min + i as f64 * step)
+        .take_while(|value| *value <= max)
+        .map(|value| value as i32)
+        .collect();
+    // Fixed-point steps below 1 can truncate to the same integer.
+    values.dedup();
+    values
+}
+
 fn option_numeric_values<S: WithSane>(
     device: &mut DeviceHandle<S>,
     name: &str,
@@ -372,19 +408,16 @@ fn option_numeric_values<S: WithSane>(
         Some(DeviceOptionConstraint::ListFixed(values)) => {
             Ok(values.iter().map(|f| f64::from(*f) as i32).collect())
         }
-        Some(DeviceOptionConstraint::RangeInt { min, max, quant }) => {
-            let step = if quant <= 0 { 1 } else { quant } as usize;
-            Ok((min..=max).step_by(step).collect())
-        }
-        Some(DeviceOptionConstraint::RangeFixed { min, max, quant }) => {
-            let (min, max) = (f64::from(min), f64::from(max));
-            let step = f64::from(quant);
-            let step = if step <= 0.0 { 1.0 } else { step };
-            let count = ((max - min) / step).floor() as i32 + 1;
-            Ok((0..count.max(1))
-                .map(|i| (min + f64::from(i) * step) as i32)
-                .collect())
-        }
+        Some(DeviceOptionConstraint::RangeInt { min, max, quant }) => Ok(range_values(
+            f64::from(min),
+            f64::from(max),
+            f64::from(quant),
+        )),
+        Some(DeviceOptionConstraint::RangeFixed { min, max, quant }) => Ok(range_values(
+            f64::from(min),
+            f64::from(max),
+            f64::from(quant),
+        )),
         _ => Err(SaneError::NotNumeric {
             name: name.to_string(),
         }),
@@ -436,8 +469,11 @@ fn range_mm<S: WithSane>(device: &mut DeviceHandle<S>, name: &str) -> Option<(f6
         DeviceOptionConstraint::RangeFixed { min, max, .. } => {
             Some((f64::from(min), f64::from(max)))
         }
-        DeviceOptionConstraint::RangeInt { min, max, .. } => Some((min as f64, max as f64)),
-        _ => None,
+        DeviceOptionConstraint::RangeInt { min, max, .. } => Some((f64::from(min), f64::from(max))),
+        DeviceOptionConstraint::ListInt(_)
+        | DeviceOptionConstraint::ListFixed(_)
+        | DeviceOptionConstraint::ListString(_)
+        | DeviceOptionConstraint::Unsupported { .. } => None,
     }
 }
 
@@ -481,13 +517,21 @@ fn to_sane_string(s: &str) -> Result<SaneString, SaneError> {
 /// before `.name()` is ever called. Confirmed against a real device: the
 /// escl backend for a Brother DCP-L3520CDW has a "Geometry" group between
 /// its value options and crashed here before this guard was added.
+///
+/// Walks descriptors until the backend returns none, rather than calling
+/// libsane-rs's `option_count()`, which panics (`expect`/`panic!`/
+/// `unwrap`) if option 0 is missing or unreadable. A misbehaving backend
+/// then reads as "option not found" instead of a panicked task.
+/// `MAX_OPTIONS` bounds the walk against a backend that never stops.
 fn find_option<S: WithSane>(device: &mut DeviceHandle<S>, name: &str) -> Option<u32> {
-    let count = device.option_count() as u32;
-    (1..count).find(|&i| {
-        device
-            .option(i)
-            .is_some_and(|opt| opt.type_().is_value() && opt.name().to_string() == name)
-    })
+    const MAX_OPTIONS: u32 = 4096;
+    for i in 1..MAX_OPTIONS {
+        let opt = device.option(i)?;
+        if opt.type_().is_value() && opt.name().to_string() == name {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Sets an option, returning a human-readable warning if the device
@@ -632,31 +676,94 @@ fn decoded_image_to_dynamic(image: DecodedImage) -> Result<DynamicImage, SaneErr
 /// Brother device's `ListInt` — this is what caught `option_numeric_values`
 /// missing that branch entirely, now fixed above), and a full scan.
 #[cfg(test)]
-mod sane_test_backend {
-    use super::{PaperGeometry, SaneContext, ScanRequest};
-    use std::sync::Once;
+mod range_values_probe {
+    use super::{MAX_RANGE_VALUES, range_values};
 
-    /// Points `SANE_CONFIG_DIR` at a fixture `dll.conf` containing only
-    /// `test`, so `Sane::init_no_auth()` loads solely the virtual test
-    /// backend — no real hardware probing. Must run before any
-    /// `SaneContext::new()` call in this process; `Once`-guarded since
-    /// this is the only test in the binary that touches SANE.
-    fn use_test_backend() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            let config_dir = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/sane-test-config"
-            );
-            // SAFETY: single-threaded `Once`-guarded call before any other
-            // test in this binary touches SANE or reads this variable.
-            unsafe { std::env::set_var("SANE_CONFIG_DIR", config_dir) };
-        });
+    #[test]
+    fn a_coarse_range_lists_every_step() {
+        assert_eq!(range_values(75.0, 300.0, 75.0), vec![75, 150, 225, 300]);
     }
 
     #[test]
+    fn a_fine_range_is_thinned_but_stays_on_the_grid() {
+        let values = range_values(50.0, 9600.0, 1.0);
+        assert!(values.len() <= MAX_RANGE_VALUES, "{} values", values.len());
+        assert_eq!(values.first(), Some(&50));
+        assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(values.iter().all(|value| (value - 50) % 38 == 0));
+        assert!(*values.last().unwrap() > 9500);
+    }
+
+    #[test]
+    fn a_tiny_fixed_point_step_stays_bounded() {
+        let values = range_values(0.0, 1200.0, 0.0001);
+        assert!(values.len() <= MAX_RANGE_VALUES);
+        assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn a_non_positive_quant_means_any_value() {
+        assert_eq!(range_values(1.0, 4.0, 0.0), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn inverted_or_non_finite_bounds_list_nothing() {
+        assert!(range_values(10.0, 5.0, 1.0).is_empty());
+        assert!(range_values(f64::NAN, 5.0, 1.0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sane_test_backend {
+    use super::{PaperGeometry, SaneContext, ScanRequest};
+
+    const FIXTURE_CONFIG_DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/sane-test-config"
+    );
+
+    /// Runs `scan_against_test_backend` in a child copy of this test
+    /// binary whose `SANE_CONFIG_DIR` points at a fixture `dll.conf`
+    /// containing only `test`, so SANE loads solely the virtual test
+    /// backend (no real hardware probing). The variable is set on the
+    /// child at spawn, not with `std::env::set_var` here: that is
+    /// `unsafe` because it races other threads reading the environment,
+    /// and the test harness runs tests (e.g. `std::env::temp_dir()`
+    /// users) on parallel threads.
+    #[test]
     fn lists_describes_and_scans_test_backend_device() {
-        use_test_backend();
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "sane::sane_test_backend::scan_against_test_backend",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("SANE_CONFIG_DIR", FIXTURE_CONFIG_DIR)
+            .output()
+            .expect("spawn child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child SANE test failed:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// The real SANE test body; only meaningful with the fixture
+    /// `SANE_CONFIG_DIR` set, which `lists_describes_and_scans_test_backend_device`
+    /// does for it. `#[ignore]`d so a plain `cargo test` doesn't run it
+    /// against whatever SANE config the environment has.
+    #[test]
+    #[ignore = "spawned by lists_describes_and_scans_test_backend_device"]
+    fn scan_against_test_backend() {
+        assert_eq!(
+            std::env::var_os("SANE_CONFIG_DIR").as_deref(),
+            Some(std::ffi::OsStr::new(FIXTURE_CONFIG_DIR)),
+            "run via lists_describes_and_scans_test_backend_device"
+        );
 
         let context = SaneContext::new().expect("SANE init against the test backend");
         let devices = context.list_devices().expect("list_devices");

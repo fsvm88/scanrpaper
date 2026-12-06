@@ -127,7 +127,15 @@ pub fn add_text_layer(
     // `stderr_log` regardless of whether any line matches the progress
     // pattern, so `ToolFailed`'s error message is unaffected by whether
     // progress-tracking recognizes this ocrmypdf version's log format.
-    let stderr = child.stderr.take().expect("stderr was piped");
+    // Always `Some` (stderr is piped just above), but if it ever weren't,
+    // fail the OCR step rather than panic, and reap the child.
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(OcrError::ToolFailed {
+            stderr: "ocrmypdf stderr was not captured".to_string(),
+        });
+    };
     let mut stderr_log = String::new();
     let mut pages_started = HashSet::new();
     for line in BufReader::new(stderr).lines() {
@@ -292,20 +300,36 @@ fn parse_word_boxes_tsv(tsv: &str) -> Vec<crate::document::TextWord> {
     tsv.lines()
         .filter_map(|line| {
             let columns: Vec<&str> = line.split('\t').collect();
-            if columns.len() < 12 || columns[0] != "5" {
+            // level, page, block, par, line, word, left, top, width,
+            // height, conf, text
+            let [
+                level,
+                _,
+                _,
+                _,
+                _,
+                _,
+                x,
+                y,
+                width,
+                height,
+                confidence,
+                text,
+                ..,
+            ] = columns.as_slice()
+            else {
                 return None;
-            }
-            let text = columns[11].to_string();
-            if text.is_empty() {
+            };
+            if *level != "5" || text.is_empty() {
                 return None;
             }
             Some(crate::document::TextWord {
-                text,
-                x: columns[6].parse().ok()?,
-                y: columns[7].parse().ok()?,
-                width: columns[8].parse().ok()?,
-                height: columns[9].parse().ok()?,
-                confidence: columns[10].parse().ok()?,
+                text: (*text).to_string(),
+                x: x.parse().ok()?,
+                y: y.parse().ok()?,
+                width: width.parse().ok()?,
+                height: height.parse().ok()?,
+                confidence: confidence.parse().ok()?,
             })
         })
         .collect()

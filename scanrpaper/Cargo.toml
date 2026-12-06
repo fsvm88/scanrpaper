@@ -56,3 +56,17 @@ features = [
 # libcosmic = { path = "../libcosmic" }
 # cosmic-config = { path = "../libcosmic/cosmic-config" }
 # cosmic-theme = { path = "../libcosmic/cosmic-theme" }
+
+# Hardening, enforced by `scripts/ci.sh`'s clippy -D warnings. Tests are
+# exempt from the unwrap/expect/panic lints via `clippy.toml`. See
+# `ai-docs/engineering-log.md` #51.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
