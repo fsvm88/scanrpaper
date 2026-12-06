@@ -164,3 +164,12 @@ doc-author-placeholder = Author
 doc-subject-placeholder = Subject (= Title if empty)
 doc-keywords-placeholder = Keywords (comma-separated)
 suggestions-placeholder = Suggestions…
+delete-pages-confirm-title = Delete { $count ->
+    [one] this page
+   *[other] { $count } pages
+}?
+delete-pages-confirm-body = { $count ->
+    [one] The page is removed from this session.
+   *[other] The pages are removed from this session.
+} This cannot be undone from the app.
+delete-pages-confirm-delete = Delete

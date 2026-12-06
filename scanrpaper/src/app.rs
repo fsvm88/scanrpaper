@@ -569,6 +569,8 @@ pub struct AppModel {
     /// Set by `Message::ResumeSession` when the current session has pages:
     /// the same "are you leaving these pages?" question `NewSession` asks.
     confirm_resume_session: bool,
+    /// Set by `Message::AskDeletePages`; drives the delete-pages dialog.
+    confirm_delete_pages: Option<PageDeleteTarget>,
 }
 
 /// Identifies one typeable numeric field — the key for its in-flight
@@ -688,6 +690,11 @@ pub enum Message {
     SetBlankThreshold(f32),
     SetDarkThreshold(f32),
     DeleteSelectedPages,
+    /// Asks before deleting: the toolbar's trash icon and Delete Selected
+    /// send this, and the dialog's confirm sends `DeletePage` or
+    /// `DeleteSelectedPages`. There is no undo (gaps.md #4).
+    AskDeletePages(PageDeleteTarget),
+    CancelDeletePages,
     ToggleTextLayerPanel,
     RunPageOcr,
     PageOcrFinished(Result<Vec<TextWord>, AppError>),
@@ -921,6 +928,7 @@ impl cosmic::Application for AppModel {
             confirm_new_session: false,
             confirm_delete_session: false,
             confirm_resume_session: false,
+            confirm_delete_pages: None,
         };
         if !app.unpaper_available {
             app.missing_dependencies.push("unpaper".to_string());
@@ -1025,6 +1033,29 @@ impl cosmic::Application for AppModel {
                     )
                     .secondary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::CancelNewSession),
+                    )
+                    .into(),
+            );
+        }
+
+        if let Some(target) = self.confirm_delete_pages {
+            let (count, confirm) = match target {
+                PageDeleteTarget::Current => (1, Message::DeletePage),
+                PageDeleteTarget::Selected => {
+                    (self.selected_pages.len(), Message::DeleteSelectedPages)
+                }
+            };
+            return Some(
+                widget::dialog()
+                    .title(fl!("delete-pages-confirm-title", count = count))
+                    .body(fl!("delete-pages-confirm-body", count = count))
+                    .primary_action(
+                        widget::button::destructive(fl!("delete-pages-confirm-delete"))
+                            .on_press(confirm),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel"))
+                            .on_press(Message::CancelDeletePages),
                     )
                     .into(),
             );
@@ -1676,7 +1707,16 @@ impl cosmic::Application for AppModel {
                 }
             }
 
+            Message::AskDeletePages(target) => {
+                self.confirm_delete_pages = Some(target);
+            }
+
+            Message::CancelDeletePages => {
+                self.confirm_delete_pages = None;
+            }
+
             Message::DeletePage => {
+                self.confirm_delete_pages = None;
                 if let Some(index) = self.selected_page {
                     if let Err(err) = self.document.remove(index) {
                         self.status = fl!("status-error", message = err.to_string());
@@ -2112,6 +2152,7 @@ impl cosmic::Application for AppModel {
             }
 
             Message::DeleteSelectedPages => {
+                self.confirm_delete_pages = None;
                 if !self.selected_pages.is_empty() {
                     let indices: Vec<usize> = self.selected_pages.iter().copied().collect();
                     if let Err(err) = self.document.remove_many(&indices) {
@@ -5438,7 +5479,10 @@ fn selection_row(
         .push(
             widget::button::destructive(fl!("delete-selected", count = selected_count))
                 .width(Length::Fill)
-                .on_press_maybe((selected_count > 0).then_some(Message::DeleteSelectedPages)),
+                .on_press_maybe(
+                    (selected_count > 0)
+                        .then_some(Message::AskDeletePages(PageDeleteTarget::Selected)),
+                ),
         )
         .spacing(space_s)
         .into()
@@ -5509,8 +5553,9 @@ fn preview_toolbar(
                 .on_press_maybe(selected.map(|_| Message::RotatePage { clockwise: true })),
         )
         .push(
-            sized("edit-delete-symbolic", fl!("delete-page"))
-                .on_press_maybe(selected.map(|_| Message::DeletePage)),
+            sized("edit-delete-symbolic", fl!("delete-page")).on_press_maybe(
+                selected.map(|_| Message::AskDeletePages(PageDeleteTarget::Current)),
+            ),
         )
         .push(widget::divider::vertical::default().height(Length::Fixed(24.0)))
         .push(sized("zoom-out-symbolic", fl!("zoom-out")).on_press(Message::ZoomOut))
@@ -6805,6 +6850,15 @@ fn unpaper_panel(
 }
 
 /// The context page to display in the context drawer.
+/// Which pages a pending delete-pages confirmation is about.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PageDeleteTarget {
+    /// The page shown in the preview (the toolbar's trash icon).
+    Current,
+    /// Every checked page (Select… → Delete Selected).
+    Selected,
+}
+
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum ContextPage {
     #[default]
