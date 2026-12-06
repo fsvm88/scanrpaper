@@ -821,7 +821,17 @@ impl cosmic::Application for AppModel {
             .icon(widget::icon::from_svg_bytes(APP_ICON))
             .version(env!("CARGO_PKG_VERSION"))
             .links([(fl!("repository"), REPOSITORY)])
-            .license(env!("CARGO_PKG_LICENSE"));
+            .license(env!("CARGO_PKG_LICENSE"))
+            // GPLv3 section 5(d)'s "Appropriate Legal Notices": copyright,
+            // no warranty, and where the license is. Plus credit to the
+            // projects whose design this follows.
+            .license_url("https://www.gnu.org/licenses/gpl-3.0.html")
+            .comments(format!(
+                "{}\n\n{}",
+                fl!("about-credits"),
+                fl!("about-warranty")
+            ))
+            .copyright(fl!("about-copyright"));
 
         let sessions_base_dir = dirs::data_dir()
             .unwrap_or_else(std::env::temp_dir)
