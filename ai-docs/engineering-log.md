@@ -493,7 +493,7 @@ Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` all clean, **96 tests*
 
 ## 48. Dependency refresh: libcosmic, printpdf 0.13, tiff 0.11, dirs 7, checkout v7
 
-**Status:** closed (2026-12-06) — commits a4733b2..HEAD on `main`, not pushed
+**Status:** closed (2026-12-06) — commits a4733b2..HEAD on `main`, pushed
 
 User-requested "update the deps everywhere, make sure it builds". One gated commit per bump, each with `./scripts/ci.sh` green before committing:
 
