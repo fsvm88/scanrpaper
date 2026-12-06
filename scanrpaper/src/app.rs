@@ -26,9 +26,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Target width the page preview/crop-overlay fits to when no explicit
-/// zoom factor is set (`AppModel::zoom_scale`'s `None` branch) — the
-/// display height follows from the page's aspect ratio.
+/// Fallback preview width for "Fit" when layout offers no finite size to
+/// fit into (see `fit_scale`); normally Fit uses the pane's real size.
 const PREVIEW_WIDTH: f32 = 500.0;
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
@@ -476,9 +475,14 @@ pub struct AppModel {
     /// clamping crop inputs.
     preview_size: Option<(u32, u32)>,
     /// Explicit preview zoom factor (1.0 = 100%/native pixels). `None`
-    /// means "fit to `PREVIEW_WIDTH`", the default — matches scantpaper's
-    /// zoom-to-fit-by-default behavior.
+    /// means "fit the page to the preview pane" (`fit_scale`), the
+    /// default — matches scantpaper's zoom-to-fit-by-default behavior.
     zoom: Option<f32>,
+    /// The scale the last "Fit" layout actually used. Written from the
+    /// preview's `widget::responsive` closure — the only place the pane's
+    /// real size is known — so Zoom In/Out starting from Fit step from the
+    /// scale on screen. A `Cell` because layout only has `&self`.
+    last_fit_scale: std::cell::Cell<f32>,
     /// Non-empty session directories found under `sessions_base_dir` at
     /// startup, other than the fresh one just created for this launch —
     /// see `document::find_resumable_sessions`. Most-recent first.
@@ -871,6 +875,7 @@ impl cosmic::Application for AppModel {
             preview: None,
             preview_size: None,
             zoom: None,
+            last_fit_scale: std::cell::Cell::new(1.0),
             resumable_sessions,
             selected_resumable_session: None,
             unpaper_available: unpaper::is_available(),
@@ -2699,6 +2704,114 @@ const ZOOM_MIN: f32 = 0.1;
 /// too large to upload on lower-end hardware.
 const ZOOM_MAX: f32 = 2.0;
 
+/// The "Fit" zoom: the largest scale at which a `base` (width, height)
+/// pixel image fits entirely inside `available` — both dimensions, not
+/// just width — after `padding` on every side, clamped to the zoom range.
+/// `available` comes from `widget::responsive` at layout time, so this
+/// tracks the real pane size (window resizes, sidebars). A non-finite
+/// `available` (an unbounded layout pass) falls back to `PREVIEW_WIDTH`.
+fn fit_scale(base: (u32, u32), available: cosmic::iced::Size, padding: f32) -> f32 {
+    let (base_w, base_h) = (base.0.max(1) as f32, base.1.max(1) as f32);
+    if !available.width.is_finite() || !available.height.is_finite() {
+        return (PREVIEW_WIDTH / base_w).clamp(ZOOM_MIN, ZOOM_MAX);
+    }
+    // One extra pixel of slack so float rounding in `base * scale` never
+    // overflows the viewport by a hair and summons a scrollbar.
+    let width = (available.width - 2.0 * padding - 1.0).max(1.0);
+    let height = (available.height - 2.0 * padding - 1.0).max(1.0);
+    (width / base_w)
+        .min(height / base_h)
+        .clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+#[cfg(test)]
+mod suggestion_matches_probe {
+    use super::suggestion_matches;
+
+    fn history() -> Vec<String> {
+        [
+            "Tax return 2025",
+            "tax receipts",
+            "Invoice",
+            "Tax return 2024",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn empty_value_suggests_nothing() {
+        assert!(suggestion_matches("", &history()).is_empty());
+    }
+
+    #[test]
+    fn matches_are_case_insensitive_substrings_in_history_order() {
+        assert_eq!(
+            suggestion_matches("TAX", &history()),
+            ["Tax return 2025", "tax receipts", "Tax return 2024"]
+        );
+    }
+
+    #[test]
+    fn an_exact_repeat_of_the_value_is_not_suggested() {
+        assert_eq!(
+            suggestion_matches("Invoice", &history()),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn at_most_eight_suggestions() {
+        let many: Vec<String> = (0..20).map(|n| format!("doc {n}")).collect();
+        assert_eq!(suggestion_matches("doc", &many).len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod fit_scale_probe {
+    use super::{PREVIEW_WIDTH, ZOOM_MAX, ZOOM_MIN, fit_scale};
+    use cosmic::iced::Size;
+
+    #[test]
+    fn a_tall_page_is_limited_by_height() {
+        // A4-ish portrait page in a wide, short pane: height decides.
+        let scale = fit_scale((2480, 3508), Size::new(1200.0, 801.0), 0.0);
+        assert!((3508.0 * scale - 800.0).abs() < 0.01, "scale {scale}");
+        assert!(2480.0 * scale <= 1199.0);
+    }
+
+    #[test]
+    fn a_wide_page_is_limited_by_width() {
+        let scale = fit_scale((3508, 2480), Size::new(801.0, 1200.0), 0.0);
+        assert!((3508.0 * scale - 800.0).abs() < 0.01, "scale {scale}");
+        assert!(2480.0 * scale <= 1199.0);
+    }
+
+    #[test]
+    fn padding_is_taken_off_both_sides() {
+        let scale = fit_scale((1000, 1000), Size::new(521.0, 2000.0), 10.0);
+        assert!((1000.0 * scale - 500.0).abs() < 0.01, "scale {scale}");
+    }
+
+    #[test]
+    fn result_is_clamped_to_the_zoom_range() {
+        assert_eq!(
+            fit_scale((10, 10), Size::new(5000.0, 5000.0), 0.0),
+            ZOOM_MAX
+        );
+        assert_eq!(
+            fit_scale((100_000, 100_000), Size::new(50.0, 50.0), 0.0),
+            ZOOM_MIN
+        );
+    }
+
+    #[test]
+    fn unbounded_space_falls_back_to_the_fixed_preview_width() {
+        let scale = fit_scale((1000, 1400), Size::new(f32::INFINITY, f32::INFINITY), 0.0);
+        assert_eq!(scale, PREVIEW_WIDTH / 1000.0);
+    }
+}
+
 impl AppModel {
     /// Top bar: the missing-dependencies notice (when tools are absent)
     /// above three titled cards — Sessions, Profiles, Scanner — and a
@@ -3129,21 +3242,30 @@ impl AppModel {
             .into()
     }
 
-    /// Center pane: the current page's preview with its crop/split
-    /// overlays, and the preview toolbar (Rotate/Delete + zoom) pinned to
-    /// the bottom of the pane — a sibling of the scrollable image area,
-    /// not a row inside it, so it stays at a predictable spot regardless
-    /// of scroll position or how tall the page is (at anything less than
-    /// "Fit" zoom, the toolbar used to sit wherever the image happened to
-    /// end — confirmed via an interactive screenshot).
-    fn center_pane(&self) -> Element<'_, Message> {
-        let space_s = cosmic::theme::spacing().space_s;
-
+    /// The scrollable page preview (with crop/split overlays) for the
+    /// center pane, laid out for `available` — the pane's real size from
+    /// `widget::responsive`, used to resolve the "Fit" zoom.
+    fn image_area(&self, available: cosmic::iced::Size, space_s: u16) -> Element<'_, Message> {
         let mut image_area = widget::column::with_capacity(1).padding(space_s);
 
         if let Some(handle) = &self.preview {
             let index = self.selected_page.unwrap_or(0);
-            let scale = self.zoom_scale();
+            // Fit is resolved here, at layout time, against the size
+            // `widget::responsive` hands us — `PREVIEW_WIDTH` alone (the
+            // old behavior) ignored the pane entirely, so "Fit" never
+            // actually fit.
+            let scale = match self.zoom {
+                Some(zoom) => zoom,
+                None => {
+                    let fit = fit_scale(
+                        self.preview_size.unwrap_or((1, 1)),
+                        available,
+                        f32::from(space_s),
+                    );
+                    self.last_fit_scale.set(fit);
+                    fit
+                }
+            };
 
             // `.get(index)` rather than `[index]`: `self.preview`/
             // `selected_page` are normally kept in sync with
@@ -3192,7 +3314,7 @@ impl AppModel {
             image_area = image_area.push(widget::text::body(fl!("no-page-selected")));
         }
 
-        let image_scroll = widget::container(
+        widget::container(
             widget::scrollable(image_area)
                 .direction(cosmic::iced::widget::scrollable::Direction::Both {
                     vertical: cosmic::iced::widget::scrollable::Scrollbar::new(),
@@ -3204,19 +3326,35 @@ impl AppModel {
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Horizontal::Center)
-        .align_y(Vertical::Top);
+        .align_y(Vertical::Top)
+        .into()
+    }
+
+    /// Center pane: the current page's preview with its crop/split
+    /// overlays, and the preview toolbar (Rotate/Delete + zoom) pinned to
+    /// the bottom of the pane — a sibling of the scrollable image area,
+    /// not a row inside it, so it stays at a predictable spot regardless
+    /// of scroll position or how tall the page is (at anything less than
+    /// "Fit" zoom, the toolbar used to sit wherever the image happened to
+    /// end — confirmed via an interactive screenshot).
+    fn center_pane(&self) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+
+        // `responsive` so the preview can size itself to the pane: its
+        // closure runs during layout with the space actually available.
+        let image_scroll = widget::container(widget::responsive(move |available| {
+            self.image_area(available, space_s)
+        }))
+        .width(Length::Fill)
+        .height(Length::Fill);
 
         let mut center_column = widget::column::with_capacity(2).push(image_scroll);
         if self.preview.is_some() {
             center_column = center_column.push(
-                widget::container(preview_toolbar(
-                    space_s,
-                    self.selected_page,
-                    self.zoom_scale(),
-                ))
-                .width(Length::Fill)
-                .padding(space_s)
-                .align_x(Horizontal::Center),
+                widget::container(preview_toolbar(space_s, self.selected_page, self.zoom))
+                    .width(Length::Fill)
+                    .padding(space_s)
+                    .align_x(Horizontal::Center),
             );
         }
 
@@ -3521,11 +3659,10 @@ impl AppModel {
     }
 
     /// The scale factor the preview/crop-overlay is currently rendered at:
-    /// the explicit `zoom` factor if set, otherwise whatever fits the page
-    /// to `PREVIEW_WIDTH`.
+    /// the explicit `zoom` factor if set, otherwise the scale the last Fit
+    /// layout computed (see `last_fit_scale`).
     fn zoom_scale(&self) -> f32 {
-        let (base_w, _) = self.preview_size.unwrap_or((1, 1));
-        self.zoom.unwrap_or(PREVIEW_WIDTH / (base_w.max(1) as f32))
+        self.zoom.unwrap_or_else(|| self.last_fit_scale.get())
     }
 
     /// Launches the default viewer/file-manager on `path` if the user has
@@ -5227,7 +5364,11 @@ fn move_page_row(
 /// every other icon-only glyph in the row (confirmed via an interactive
 /// screenshot); the live scale readout next to Zoom Out/In is the only
 /// plain text left, since it's a running value rather than an action.
-fn preview_toolbar(space_s: u16, selected: Option<usize>, scale: f32) -> Element<'static, Message> {
+fn preview_toolbar(
+    space_s: u16,
+    selected: Option<usize>,
+    zoom: Option<f32>,
+) -> Element<'static, Message> {
     let sized =
         |name: &'static str, tooltip: String| icon_button(name, tooltip).icon_size(ICON_SIZE);
 
@@ -5246,7 +5387,13 @@ fn preview_toolbar(space_s: u16, selected: Option<usize>, scale: f32) -> Element
         )
         .push(widget::divider::vertical::default().height(Length::Fixed(24.0)))
         .push(sized("zoom-out-symbolic", fl!("zoom-out")).on_press(Message::ZoomOut))
-        .push(widget::text::body(format!("{:.0}%", scale * 100.0)))
+        // In Fit mode the label says so rather than showing a percentage:
+        // the fit scale is only known at layout time, after this toolbar
+        // is built, so a number here would lag a resize by one frame.
+        .push(widget::text::body(match zoom {
+            Some(scale) => format!("{:.0}%", scale * 100.0),
+            None => fl!("zoom-fit"),
+        }))
         .push(sized("zoom-in-symbolic", fl!("zoom-in")).on_press(Message::ZoomIn))
         .push(sized("zoom-fit-best-symbolic", fl!("zoom-fit")).on_press(Message::ZoomFit))
         .push(
@@ -5454,8 +5601,17 @@ fn warning_button_style() -> cosmic::theme::Button {
 /// (not the in-scene `dropdown()` — see this session's Wayland fix) for
 /// picking a suggestion, which fires the same `make_message` the text
 /// input's own `on_input` uses. The dropdown only appears once there's a
-/// non-empty match, so an empty/fresh field or one with no history stays a
-/// plain single-line input.
+/// non-empty match, so an empty/fresh field or one with no history shows
+/// just the input.
+///
+/// The returned tree has the **same shape on every keystroke** — always
+/// `column[text_input, slot]`, the slot holding either the dropdown or an
+/// empty `Space`. iced matches widget state to widgets by position and
+/// type, so returning a bare `text_input` when there were no matches and
+/// a `column` when there were swapped the widget at that position the
+/// moment the first letter was typed (or a match appeared/disappeared),
+/// discarding the input's state — focus included. That was the "loses
+/// focus on every letter" bug.
 fn text_input_with_suggestions<'a>(
     placeholder: String,
     value: &'a str,
@@ -5463,23 +5619,15 @@ fn text_input_with_suggestions<'a>(
     make_message: fn(String) -> Message,
 ) -> Element<'a, Message> {
     let input = widget::text_input(placeholder, value).on_input(make_message);
-    if value.is_empty() {
-        return input.into();
-    }
-    let needle = value.to_lowercase();
-    let matches: Vec<String> = history
-        .iter()
-        .filter(|past| past.as_str() != value && past.to_lowercase().contains(&needle))
-        .take(8)
-        .cloned()
-        .collect();
-    if matches.is_empty() {
-        return input.into();
-    }
-    let space_s = cosmic::theme::spacing().space_s;
-    widget::column::with_capacity(2)
-        .push(input)
-        .push(
+    let matches = suggestion_matches(value, history);
+    let slot: Element<'a, Message> = if matches.is_empty() {
+        widget::Space::new()
+            .width(Length::Shrink)
+            .height(Length::Fixed(0.0))
+            .into()
+    } else {
+        let space_s = cosmic::theme::spacing().space_s;
+        widget::container(
             widget::dropdown::popup_dropdown(
                 matches.clone(),
                 None,
@@ -5490,8 +5638,32 @@ fn text_input_with_suggestions<'a>(
             )
             .placeholder(fl!("suggestions-placeholder")),
         )
-        .spacing(space_s)
+        .padding(cosmic::iced::Padding {
+            top: f32::from(space_s),
+            ..cosmic::iced::Padding::ZERO
+        })
         .into()
+    };
+    widget::column::with_capacity(2)
+        .push(input)
+        .push(slot)
+        .into()
+}
+
+/// Up to 8 `history` entries containing `value` (case-insensitive),
+/// excluding an exact repeat of `value` itself. Empty `value` → none: the
+/// dropdown only appears once the user has started typing.
+fn suggestion_matches(value: &str, history: &[String]) -> Vec<String> {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let needle = value.to_lowercase();
+    history
+        .iter()
+        .filter(|past| past.as_str() != value && past.to_lowercase().contains(&needle))
+        .take(8)
+        .cloned()
+        .collect()
 }
 
 /// A `widget::dropdown` when `items` is non-empty, otherwise a plain body
