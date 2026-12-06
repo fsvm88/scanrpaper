@@ -33,6 +33,8 @@ const PREVIEW_WIDTH: f32 = 500.0;
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const APP_ICON: &[u8] = include_bytes!("../resources/icons/hicolor/scalable/apps/icon.svg");
 const THUMBNAIL_SIZE: u32 = 120;
+/// Wide enough for "N previous sessions detected"; see where it's used.
+const SESSION_DROPDOWN_WIDTH: f32 = 240.0;
 
 /// A built-in, localized paper size — always a top-left-anchored rectangle
 /// (no left/top offset). Supplemented, not edited in place, by
@@ -2911,7 +2913,12 @@ impl AppModel {
                         Message::Surface,
                         |message| message,
                     )
-                    .placeholder(sessions_placeholder),
+                    .placeholder(sessions_placeholder)
+                    // Fixed, not Shrink: picking a session swaps the long
+                    // placeholder for a short date, and a shrinking
+                    // dropdown slid the red Delete button under the spot
+                    // where Resume had been (log #52).
+                    .width(Length::Fixed(SESSION_DROPDOWN_WIDTH)),
                 )
                 .push(
                     widget::button::standard(fl!("resume-session-button")).on_press_maybe(
