@@ -1361,7 +1361,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2697,7 +2697,7 @@ dependencies = [
  "jpeg-decoder",
  "num-traits",
  "png 0.17.16",
- "tiff",
+ "tiff 0.9.1",
 ]
 
 [[package]]
@@ -4770,7 +4770,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tiff",
+ "tiff 0.11.3",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -5348,6 +5348,18 @@ checksum = "ba1310fcea54c6a9a4fd1aad794ecc02c31682f6bfbecdf460bf19533eed1e3e"
 dependencies = [
  "flate2",
  "jpeg-decoder",
+ "weezl",
+]
+
+[[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "flate2",
+ "half",
+ "quick-error",
  "weezl",
 ]
 

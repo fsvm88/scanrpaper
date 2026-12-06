@@ -16,8 +16,7 @@ use printpdf::{
     BuiltinFont, Image, ImageTransform, IndirectFontRef, Mm, PdfDocument, PdfDocumentReference,
     PdfLayerIndex, PdfPageIndex, TextRenderingMode,
 };
-use tiff::encoder::compression::{Deflate, Lzw, Uncompressed};
-use tiff::encoder::{TiffEncoder, colortype};
+use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
 
 /// PDF/DjVu document metadata (Title/Author/Subject/Keywords) — set by the
 /// export settings modal (`app.rs`'s `dialog()`), sticky across sessions
@@ -806,16 +805,27 @@ fn page_paths(count: usize, format: ImageExportFormat, base_path: &Path) -> Vec<
 
 /// TIFF compression scheme for `write_tiff` — mirrors the three choices
 /// scantpaper's save dialog offers for TIFF (`file_menu_mixins.py`'s
-/// compression combo: none/lzw/zip). `tiff`'s `Compressor` enum can't be
-/// used directly here since it doesn't implement the `Compression` trait
-/// itself (each concrete algorithm has its own associated `COMPRESSION_METHOD`
-/// tag) — hence the explicit match per color type/compression pair below.
+/// compression combo: none/lzw/zip). Our own type rather than `tiff`'s
+/// `Compression` because this one is persisted in `Config` (serde) and
+/// deliberately limited to the three choices scantpaper exposes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TiffCompression {
     #[default]
     None,
     Lzw,
     Deflate,
+}
+
+impl TiffCompression {
+    fn to_tiff(self) -> Compression {
+        match self {
+            TiffCompression::None => Compression::Uncompressed,
+            TiffCompression::Lzw => Compression::Lzw,
+            // `Balanced` (zlib level 6) is what `Deflate::default()` used
+            // under tiff 0.9, so output size/speed is unchanged.
+            TiffCompression::Deflate => Compression::Deflate(DeflateLevel::Balanced),
+        }
+    }
 }
 
 /// Writes every page into one multi-page TIFF (one IFD per page).
@@ -835,61 +845,20 @@ pub fn write_tiff(
         pages.len()
     );
     let mut writer = BufWriter::new(File::create(path).map_err(ExportError::CreateFile)?);
-    let mut encoder = TiffEncoder::new(&mut writer).map_err(ExportError::CreateTiffEncoder)?;
+    let mut encoder = TiffEncoder::new(&mut writer)
+        .map_err(ExportError::CreateTiffEncoder)?
+        .with_compression(compression.to_tiff());
     for image in pages {
         match image {
-            DynamicImage::ImageLuma8(gray) => match compression {
-                TiffCompression::None => encoder
-                    .write_image_with_compression::<colortype::Gray8, _>(
-                        gray.width(),
-                        gray.height(),
-                        Uncompressed,
-                        gray.as_raw(),
-                    ),
-                TiffCompression::Lzw => encoder
-                    .write_image_with_compression::<colortype::Gray8, _>(
-                        gray.width(),
-                        gray.height(),
-                        Lzw,
-                        gray.as_raw(),
-                    ),
-                TiffCompression::Deflate => encoder
-                    .write_image_with_compression::<colortype::Gray8, _>(
-                        gray.width(),
-                        gray.height(),
-                        Deflate::default(),
-                        gray.as_raw(),
-                    ),
+            DynamicImage::ImageLuma8(gray) => {
+                encoder.write_image::<colortype::Gray8>(gray.width(), gray.height(), gray.as_raw())
             }
-            .map_err(ExportError::WriteTiffPage)?,
             _ => {
                 let rgb = image.to_rgb8();
-                match compression {
-                    TiffCompression::None => encoder
-                        .write_image_with_compression::<colortype::RGB8, _>(
-                            rgb.width(),
-                            rgb.height(),
-                            Uncompressed,
-                            rgb.as_raw(),
-                        ),
-                    TiffCompression::Lzw => encoder
-                        .write_image_with_compression::<colortype::RGB8, _>(
-                            rgb.width(),
-                            rgb.height(),
-                            Lzw,
-                            rgb.as_raw(),
-                        ),
-                    TiffCompression::Deflate => encoder
-                        .write_image_with_compression::<colortype::RGB8, _>(
-                            rgb.width(),
-                            rgb.height(),
-                            Deflate::default(),
-                            rgb.as_raw(),
-                        ),
-                }
-                .map_err(ExportError::WriteTiffPage)?;
+                encoder.write_image::<colortype::RGB8>(rgb.width(), rgb.height(), rgb.as_raw())
             }
         }
+        .map_err(ExportError::WriteTiffPage)?;
     }
     Ok(())
 }
