@@ -3,7 +3,7 @@ name = "scanrpaper"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "A Rust/libcosmic clone of gscan2pdf/scantpaper: scan documents to searchable PDF/DjVu via SANE."
+description = "Scan documents to searchable PDF or DjVu: a SANE frontend in the gscan2pdf lineage, built with libcosmic."
 repository = "https://github.com/fsvm88/scanrpaper"
 
 [dependencies]

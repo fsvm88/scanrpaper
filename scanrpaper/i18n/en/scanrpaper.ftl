@@ -1,6 +1,6 @@
 app-title = Scanrpaper
-app-comment = A Rust/libcosmic clone of gscan2pdf/scantpaper: scan documents to searchable PDF/DjVu via SANE.
-app-keywords =
+app-comment = Scan documents to searchable PDF or DjVu
+app-keywords = scan;scanner;SANE;PDF;DjVu;OCR;document;
 about = About
 debug-log = Debug log
 repository = Repository

@@ -4,32 +4,58 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <name>Scanrpaper</name>
-  <summary>A Rust/libcosmic clone of gscan2pdf/scantpaper: scan documents to searchable PDF/DjVu via SANE.</summary>
-  <icon type="remote" width="64" height="64" scale="1">
-    https://github.com/fsvm88/scanrpaper/raw/main/resources/icons/hicolor/scalable/apps/icon.svg
-  </icon>
+  <summary>Scan documents to searchable PDF or DjVu</summary>
+  <developer id="io.github.fsvm88">
+    <name>Fabio Scaccabarozzi</name>
+  </developer>
+  <description>
+    <p>
+      Scanrpaper turns a stack of paper into a searchable PDF or DjVu. It is a
+      frontend for SANE scanners, written in Rust with libcosmic, and follows
+      the feature set and workflow of gscan2pdf and scantpaper.
+    </p>
+    <ul>
+      <li>Scan from any SANE device, with paper sizes and saved profiles</li>
+      <li>Rotate, crop, split, reorder and adjust pages without losing the original scan</li>
+      <li>Clean up pages with unpaper: deskew, remove noise and borders</li>
+      <li>Recognize text with tesseract, and correct it before export</li>
+      <li>Export to PDF, DjVu, TIFF, PNG, JPEG or plain text</li>
+    </ul>
+  </description>
+  <icon type="stock">io.github.fsvm88.scanrpaper</icon>
+  <url type="homepage">https://github.com/fsvm88/scanrpaper</url>
+  <url type="bugtracker">https://github.com/fsvm88/scanrpaper/issues</url>
   <url type="vcs-browser">https://github.com/fsvm88/scanrpaper</url>
   <launchable type="desktop-id">io.github.fsvm88.scanrpaper.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>A scanned page with the edit tools open</caption>
+      <image>https://raw.githubusercontent.com/fsvm88/scanrpaper/main/scanrpaper/resources/screenshot.png</image>
+    </screenshot>
+  </screenshots>
   <provides>
     <id>com.system76.CosmicApplication</id>
-    <binaries>
-      <binary>scanrpaper</binary>
-    </binaries>
+    <binary>scanrpaper</binary>
   </provides>
   <requires>
-    <display_length compare="ge">360</display_length>
+    <display_length compare="ge">960</display_length>
   </requires>
   <supports>
     <control>keyboard</control>
     <control>pointing</control>
-    <control>touch</control>
   </supports>
   <categories>
-    <category>COSMIC</category>
+    <category>Graphics</category>
+    <category>Scanning</category>
+    <category>OCR</category>
   </categories>
   <keywords>
-    <keyword>COSMIC</keyword>
+    <keyword>scan</keyword>
+    <keyword>scanner</keyword>
+    <keyword>SANE</keyword>
+    <keyword>PDF</keyword>
+    <keyword>DjVu</keyword>
+    <keyword>OCR</keyword>
   </keywords>
   <content_rating type="oars-1.1" />
 </component>
-

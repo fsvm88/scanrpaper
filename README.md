@@ -11,6 +11,8 @@ Jeffrey Ratcliffe. They set the feature set and the day-to-day workflow
 that scanrpaper aims to match; the code is written from scratch. scanrpaper
 is an independent project, not affiliated with or endorsed by either.
 
+![The main window: a scanned invoice, its page list, and the OCR panel listing recognized words](scanrpaper/resources/screenshot.png)
+
 > **Status: early.** It works end to end (scan, edit, OCR, export), but it
 > has been tested against a single real scanner (a Brother network
 > scanner over eSCL) and SANE's virtual `test` backend. There are no

@@ -1,2 +1,42 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg"/>
+<!-- scanrpaper app icon. Original artwork, GPL-3.0-only like the rest of the project. -->
+<svg viewBox="0 0 128 128" width="128" height="128" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a7bd5"/>
+      <stop offset="1" stop-color="#1f4fa3"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7ff6ff" stop-opacity="0"/>
+      <stop offset="0.15" stop-color="#7ff6ff"/>
+      <stop offset="0.85" stop-color="#7ff6ff"/>
+      <stop offset="1" stop-color="#7ff6ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7ff6ff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#7ff6ff" stop-opacity="0.45"/>
+    </linearGradient>
+    <clipPath id="page">
+      <path d="M36 16h40l18 18v78a4 4 0 0 1-4 4H36a4 4 0 0 1-4-4V20a4 4 0 0 1 4-4z"/>
+    </clipPath>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <!-- page with folded corner -->
+  <path d="M36 16h40l18 18v78a4 4 0 0 1-4 4H36a4 4 0 0 1-4-4V20a4 4 0 0 1 4-4z" fill="#ffffff"/>
+  <path d="M76 16v14a4 4 0 0 0 4 4h14z" fill="#c9d6ea"/>
+  <!-- text lines: faint above the beam (not yet scanned), dark below (scanned) -->
+  <g fill="#b9c4d4">
+    <rect x="41" y="28" width="28" height="5" rx="2.5"/>
+    <rect x="41" y="40" width="44" height="5" rx="2.5"/>
+    <rect x="41" y="52" width="38" height="5" rx="2.5"/>
+  </g>
+  <g fill="#2d3a4f">
+    <rect x="41" y="76" width="44" height="5" rx="2.5"/>
+    <rect x="41" y="88" width="34" height="5" rx="2.5"/>
+    <rect x="41" y="100" width="40" height="5" rx="2.5"/>
+  </g>
+  <!-- light trailing the beam, on the page only -->
+  <rect x="32" y="50" width="62" height="16" fill="url(#glow)" clip-path="url(#page)"/>
+  <!-- scan beam -->
+  <rect x="18" y="64" width="92" height="6" rx="3" fill="url(#beam)"/>
+</svg>
