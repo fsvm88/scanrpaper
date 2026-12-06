@@ -529,3 +529,25 @@ Verified: `./scripts/ci.sh` clean, **121 tests** (112 → 121).
 - Absolute moves need flat pointer acceleration. Set `profile: Some(Flat), speed: 0.0` in `~/.config/cosmic/com.system76.CosmicComp/v1/input_default`, and restore the file afterwards.
 - With flat acceleration, ydotool units are logical pixels, so screenshot pixels ÷ 1.25 at 125 % scale.
 - Keystrokes go to whatever window is focused, so check focus in a screenshot before typing.
+
+## 50. Fix: PDF encryption refused by Ubuntu 26.04's AppArmor profile for `qpdf`
+
+**Status:** fixed (2026-12-06). Local CI is green (126 tests). Whether it passes on GitHub's `ubuntu-26.04` runner, the only place the profile is enforced, is confirmed by the CI run on the push.
+
+**Symptom.** CI went red on the first push after the dependency refresh (#48). `app::export_ocr::atomic_export_leaves_no_partial_or_leftover_files` failed with `qpdf: open /tmp/…/.encrypted.pdf.image-PID.tmp: Permission denied`. The cause wasn't a code change. `ubuntu-latest` had moved to `ubuntu-26.04`. The last green run, in September, used the older image.
+
+**Cause.** Ubuntu 26.04 ships an AppArmor profile for `/usr/bin/qpdf` (`/etc/apparmor.d/qpdf`, read from a `ubuntu:26.04` container).
+- It only allows `*.pdf`, `*.json` and `*.qdf` (plus qpdf's own `~qpdf-temp#` names), owner-only.
+- Only under `@{HOME}/[^.]**`, `/tmp/**`, `/var/tmp/**`, `/mnt/**` and `/media/**`, with read-only access under `/usr` and `/opt`.
+
+Our encrypt step passed qpdf hidden `*.tmp` siblings of the export target. Those are refused anywhere. Renaming them to `.pdf` would not be enough: any export folder outside those roots (for example `/data/…` or `/srv/…`) is refused too. This was a **real user-facing bug** on Ubuntu 26.04, not just a CI quirk: encrypted PDF export failed every time.
+
+**Fix.** `export::encrypt_pdf` no longer hands qpdf the caller's paths. A `QpdfStaging` directory is created fresh under `std::env::temp_dir()`. It is owner-only (0700), named `scanrpaper-qpdf-PID-N`, and removed on drop. The input is copied in as `input.pdf`, qpdf writes `output.pdf`, and the result is copied back to the caller's sibling temp path. The existing atomic rename into place is unchanged. `create_dir` refuses an existing path, so a planted directory or symlink in `/tmp` can't redirect the write. The cost is one extra copy of the PDF each way.
+
+Not covered: a `TMPDIR` pointing outside `/tmp` and `/var/tmp` would be refused again under the profile. That's rare enough to leave.
+
+Tests in `pdf_encrypt_probe`:
+- `qpdf_staging_is_private_pdf_named_and_cleaned_up` checks the staging directory.
+- `encrypting_between_hidden_tmp_paths_works` reproduces the failing shape. It only fails where AppArmor is enforced, i.e. in CI, not on the Arch dev machine.
+
+`ocrmypdf` was unaffected: it uses pikepdf (the library), not the `qpdf` binary, and has no profile.

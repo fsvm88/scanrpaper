@@ -48,6 +48,8 @@ pub enum ExportError {
     SpawnQpdf(#[source] std::io::Error),
     #[error("qpdf failed: {stderr}")]
     EncryptFailed { stderr: String },
+    #[error("failed to stage files for qpdf: {0}")]
+    StageForQpdf(#[source] std::io::Error),
     #[error("failed to rename temp file into place: {0}")]
     Rename(#[source] std::io::Error),
     #[error("failed to create TIFF encoder: {0}")]
@@ -306,9 +308,19 @@ pub fn qpdf_available() -> bool {
 /// (protecting a PDF in transit/at rest from casual access, not from a
 /// co-resident adversary who can already read `/proc`), same as
 /// scantpaper's own behavior.
+///
+/// `qpdf` never sees `input` or `output` directly: it works on copies in
+/// a private staging directory (`QpdfStaging`). Ubuntu 26.04 confines
+/// `qpdf` with an AppArmor profile (`/etc/apparmor.d/qpdf`) that only
+/// lets it touch `*.pdf`/`*.json`/`*.qdf` files under `$HOME`, `/tmp`,
+/// `/var/tmp`, `/mnt` and `/media`. Our hidden `*.tmp` sibling paths
+/// failed that with "Permission denied", and so would any export folder
+/// outside those roots. See `engineering-log.md` #50.
 pub fn encrypt_pdf(input: &Path, output: &Path, password: &str) -> Result<(), ExportError> {
     // Deliberately never logs `password` itself.
     tracing::info!("encrypting {input:?} -> {output:?} via qpdf");
+    let staging = QpdfStaging::new().map_err(ExportError::StageForQpdf)?;
+    std::fs::copy(input, staging.input()).map_err(ExportError::StageForQpdf)?;
     let result = std::process::Command::new("qpdf")
         .arg("--encrypt")
         .arg(format!("--owner-password={password}"))
@@ -316,18 +328,61 @@ pub fn encrypt_pdf(input: &Path, output: &Path, password: &str) -> Result<(), Ex
         .arg("--bits=256")
         .arg("--allow-insecure")
         .arg("--")
-        .arg(input)
-        .arg(output)
+        .arg(staging.input())
+        .arg(staging.output())
         .output()
         .map_err(ExportError::SpawnQpdf)?;
 
     if result.status.success() {
+        std::fs::copy(staging.output(), output).map_err(ExportError::StageForQpdf)?;
         tracing::info!("encrypted {output:?}");
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
         tracing::error!("qpdf encryption of {input:?} failed: {stderr}");
         Err(ExportError::EncryptFailed { stderr })
+    }
+}
+
+/// A fresh, owner-only (0700) directory in the system temp dir holding
+/// `input.pdf`/`output.pdf` for one `qpdf` run, removed on drop. Names end
+/// in `.pdf` and live under `/tmp` (the usual `std::env::temp_dir()`) so
+/// Ubuntu's AppArmor profile for `qpdf` allows them; see `encrypt_pdf`.
+/// `create_dir` fails rather than reuse an existing path, so another
+/// local user can't plant a directory or symlink for us to write into.
+struct QpdfStaging {
+    dir: PathBuf,
+}
+
+impl QpdfStaging {
+    fn new() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "scanrpaper-qpdf-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self { dir })
+    }
+
+    fn input(&self) -> PathBuf {
+        self.dir.join("input.pdf")
+    }
+
+    fn output(&self) -> PathBuf {
+        self.dir.join("output.pdf")
+    }
+}
+
+impl Drop for QpdfStaging {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.dir) {
+            tracing::warn!("could not remove qpdf staging dir {:?}: {err}", self.dir);
+        }
     }
 }
 
@@ -363,8 +418,59 @@ fn page_size_pt(image: &DynamicImage, dpi: f32) -> (f32, f32) {
 
 #[cfg(test)]
 mod pdf_encrypt_probe {
-    use super::{DocumentMetadata, encrypt_pdf, write_pdf};
+    use super::{DocumentMetadata, QpdfStaging, encrypt_pdf, write_pdf};
     use std::process::Command;
+
+    /// What Ubuntu's AppArmor profile for `qpdf` needs (see
+    /// `encrypt_pdf`): `.pdf` names under the temp dir. Also private, and
+    /// gone once the run is over.
+    #[test]
+    fn qpdf_staging_is_private_pdf_named_and_cleaned_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let staging = QpdfStaging::new().unwrap();
+        let dir = staging.dir.clone();
+        assert!(dir.starts_with(std::env::temp_dir()));
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "mode {mode:o}");
+        for path in [staging.input(), staging.output()] {
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("pdf"));
+            assert!(!path.file_name().unwrap().to_str().unwrap().starts_with('.'));
+        }
+        std::fs::write(staging.input(), b"x").unwrap();
+        drop(staging);
+        assert!(!dir.exists(), "staging dir must be removed on drop");
+    }
+
+    /// The case that failed on Ubuntu 26.04: input and output are hidden
+    /// `*.tmp` siblings, the shape `export_with_optional_ocr` uses.
+    #[test]
+    fn encrypting_between_hidden_tmp_paths_works() {
+        let image = image::DynamicImage::new_luma8(40, 40);
+        let input = temp_path("hidden-in")
+            .with_file_name(format!(".scanrpaper-enc-{}.image.tmp", std::process::id()));
+        let output = input.with_file_name(format!(
+            ".scanrpaper-enc-{}.encrypted.tmp",
+            std::process::id()
+        ));
+        write_pdf(
+            &[image],
+            100.0,
+            None,
+            &input,
+            &DocumentMetadata::default(),
+            &[],
+            &mut |_| {},
+        )
+        .unwrap();
+        let result = encrypt_pdf(&input, &output, "pw");
+        let written = output.exists();
+        let _ = std::fs::remove_file(&input);
+        let _ = std::fs::remove_file(&output);
+        result.unwrap();
+        assert!(written);
+    }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
