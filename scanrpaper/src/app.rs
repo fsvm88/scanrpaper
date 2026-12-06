@@ -1912,7 +1912,7 @@ impl cosmic::Application for AppModel {
                 .then(|| self.pdf_encrypt_password.clone());
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                        .title(fl!("export-dialog-title"))
+                        .title(fl!("export-dialog-title", format = "PDF"))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response
@@ -2489,7 +2489,7 @@ impl cosmic::Application for AppModel {
                 let file_name = self.document_file_name("djvu");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                        .title(fl!("export-dialog-title"))
+                        .title(fl!("export-dialog-title", format = "DjVu"))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response
@@ -2580,7 +2580,10 @@ impl cosmic::Application for AppModel {
                 let file_name = self.document_file_name(extension);
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                        .title(fl!("export-dialog-title"))
+                        .title(fl!(
+                            "export-dialog-title",
+                            format = extension.to_uppercase()
+                        ))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response
@@ -2651,7 +2654,7 @@ impl cosmic::Application for AppModel {
                 let file_name = self.document_file_name("tiff");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                        .title(fl!("export-dialog-title"))
+                        .title(fl!("export-dialog-title", format = "TIFF"))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response
@@ -2711,7 +2714,7 @@ impl cosmic::Application for AppModel {
                 let file_name = self.document_file_name("txt");
                 return cosmic::task::future(async move {
                     let dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                        .title(fl!("export-dialog-title"))
+                        .title(fl!("export-dialog-title", format = fl!("export-text")))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
                         Ok(response) => response
