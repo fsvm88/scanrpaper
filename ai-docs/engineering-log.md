@@ -554,7 +554,15 @@ Tests in `pdf_encrypt_probe`:
 
 ## 51. Hardening pass: panics, wildcards, ignored errors, unsafe
 
-**Status:** done (2026-12-06). Local CI is green: 145 tests, plus 1 ignored on purpose (the SANE test body, which a child process runs). Driven by a user request to find anything not safe (`unsafe`, `expect`, `unwrap`, default-matched match arms) and harden it. **The `CommitNumericField` refactor was not driven hands-on.** It is a mechanical restructure, reviewed arm by arm against the old code.
+**Status:** done (2026-12-06). Local CI is green: 145 tests, plus 1 ignored on purpose (the SANE test body, which a child process runs). Driven by a user request to find anything not safe (`unsafe`, `expect`, `unwrap`, default-matched match arms) and harden it.
+
+**Hands-on check (same day, ydotool, SANE test backend, a fresh scan).**
+- **Resolution:** the dropdown defaults to 300 dpi. The test backend's 1..=1200 step-1 range shows the thinned grid (1, 6, 11, …) with 75, 100 and 150 merged in.
+- **Crop W = 1000 + Enter:** committed (the overlay narrowed to 1000/2362 of the page).
+- **Crop X = 5000:** clamped to 2361, with W shrunk to 1. The crop stays inside the page, as `clamped_to` intends.
+- **Brightness 80:** committed to the manifest, and the thumbnail turned from black to (80, 80, 80). The main preview shows the unadjusted base image by design (`refresh_preview` loads the base).
+- **Brightness 999:** clamped to 255 in the field and in the manifest.
+- **Recipe note:** the pointer needs `profile: Flat` *and* `speed: 0.0`. With Flat alone, at the user's 0.15 speed, clicks miss.
 
 **Method.**
 - `cargo clippy --bins` (production code only) with restriction lints: `unwrap_used`, `expect_used`, `panic`, `unreachable`, `indexing_slicing`, `string_slice`, `wildcard_enum_match_arm`, `let_underscore_must_use`, the `cast_*` family and `arithmetic_side_effects`. That gave 218 hits to triage.
