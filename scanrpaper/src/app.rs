@@ -3084,16 +3084,22 @@ impl AppModel {
                         Message::SelectResolution,
                     )
                 }))
-                .push_maybe((!paper_formats.is_empty()).then(|| {
+                // Shown whenever the device has a scan area, even if no paper
+                // size fits it yet: the editor is how a fitting custom size
+                // gets added, so hiding it with the dropdown left no way in
+                // (log #52).
+                .push_maybe(self.capabilities.geometry_bounds_mm.is_some().then(|| {
                     widget::row::with_capacity(2)
-                        .push(widget::dropdown::popup_dropdown(
-                            paper_size_names,
-                            Some(self.selected_paper_size),
-                            Message::SelectPaperSize,
-                            cosmic::iced::window::Id::RESERVED,
-                            Message::Surface,
-                            |message| message,
-                        ))
+                        .push_maybe((!paper_formats.is_empty()).then(|| {
+                            widget::dropdown::popup_dropdown(
+                                paper_size_names,
+                                Some(self.selected_paper_size),
+                                Message::SelectPaperSize,
+                                cosmic::iced::window::Id::RESERVED,
+                                Message::Surface,
+                                |message| message,
+                            )
+                        }))
                         .push(
                             widget::button::standard(fl!("paper-edit"))
                                 .on_press(Message::EditPaperSizes),
