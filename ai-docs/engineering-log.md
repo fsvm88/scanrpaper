@@ -610,9 +610,9 @@ Tests in `pdf_encrypt_probe`:
 - `build.rs` is exempt, because a build script fails the build by panicking.
 - `scripts/ci.sh` already runs clippy with `-D warnings`, so a regression fails CI.
 
-## 52. Exploratory UI pass: findings (no code change yet)
+## 52. Exploratory UI pass: findings, then fixes
 
-**Status:** findings only (2026-12-06). Driven with ydotool against the SANE test backend, using a scratch `test.conf` with `test-picture "Color pattern"` so rotation and splits are visible. Test sessions were removed and the app config restored afterwards.
+**Status:** fixed and retested hands-on (2026-12-06); see "Fixes" at the end of this entry. Driven with ydotool against the SANE test backend, using a scratch `test.conf` with `test-picture "Color pattern"` so rotation and splits are visible. Test sessions were removed and the app config restored afterwards.
 
 **Breaking.**
 - **The View menu (About, Debug log) does nothing.**
@@ -663,3 +663,24 @@ Tests in `pdf_encrypt_probe`:
 - The toolbar trash icon.
 - Confirming Delete Session.
 - Keyboard-only navigation.
+
+**Fixes (same day), one commit each, then retested hands-on:**
+- **View menu:** the menu bar now gets `.on_surface_action(Message::Surface)` and `.window_id_maybe(main_window_id)`, which confirms the suspected cause. About and Debug log open.
+- **Resume:**
+  - The session you leave moves to the front of the list (`swap_resumable_session`). It removes the resumed session before inserting the outgoing one, so a swap can't trip the 5-session cap.
+  - It asks first when the current session has pages.
+  - Retested: the session left was listed, and the count stayed at 4.
+- **Session dropdown:** fixed width (`SESSION_DROPDOWN_WIDTH`). Resume and Delete no longer move when a session is picked (retested).
+- **Page deletion:** the trash icon and Delete Selected ask first ("Delete this page?", "Delete 2 pages?"). Cancel keeps the pages (retested).
+- **Thumbnails:** they use `DynamicImage::thumbnail`; 2:1 pages show letterboxed. Tests were mutation-checked against the old call.
+- **OCR:** whitespace-only words are dropped. The stripe page now says "No words found." The test was mutation-checked.
+- **New Session prompt:** it now says what happens; it no longer claims the pages weren't exported.
+- **Default filenames:** every export names its file after the Title, with the template as fallback, and the dialog's preview shows the name that will be offered (retested on Text export).
+- **Extensions:** a save name typed without an extension gets the format's extension, but never when that longer name already exists, because the chooser's overwrite prompt only covered the typed name. Retested: `scanrpaperuitest` was saved as `scanrpaperuitest.txt`.
+- **Profiles:** the profile just saved is selected (retested).
+- **Device labels:** same-named devices show their SANE name, e.g. "Noname frontend-tester (test:0)" (retested).
+- **Paper sizes:** "Edit paper sizes…" shows whenever the device has a scan area, even if no paper size fits (retested).
+- **File chooser title:** found during the retest: it said "Export document as PDF" for every format. It now names the format. That one is not retested hands-on; it's a string change.
+
+**Still open:** the long resolution list (a spin box would match gscan2pdf), and `cap_resumable_sessions` deleting unexported sessions past 5.
+
