@@ -3,3 +3,5 @@ target/
 # Phase 1 spike saves scans next to the binary's cwd; a real document
 # model/save-dialog will replace this in Phase 2+.
 scanrpaper-scan.png
+# Local session checkpoint: machine-specific, never committed (see CLAUDE.md).
+.claude/session-state.md

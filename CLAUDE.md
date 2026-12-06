@@ -54,11 +54,11 @@ This repo is indexed in the `codebase-memory` MCP server (project name `data-pro
 
 If the user says **"resume scanrpaper prompt"** (or a close variation: "resume", "where were we"), read `.claude/session-state.md` end-to-end and continue from where the previous session left off, if that file exists yet. After reading, state briefly where things stand and either ask for direction or proceed with the queued next step.
 
-When wrapping a session at a logical break point (a substantive set of edits has been committed), update `.claude/session-state.md` so the next resume is accurate.
+When wrapping a session at a logical break point (a substantive set of edits has been committed), update `.claude/session-state.md` so the next resume is accurate. The file is local only (gitignored, never committed): it holds machine-specific notes, so don't `git add` it even though the shared conventions say to stage checkpoint updates; durable content still goes in `ai-docs/`.
 
 ## File-system landmarks
 
 - `CLAUDE.md` — this file (symlinked as `AGENTS.md`).
 - `ai-docs/` — project knowledge. Start at `ai-docs/README.md`.
-- `.claude/session-state.md` — last-known session state; read on "resume scanrpaper prompt" (created once a session first needs it).
+- `.claude/session-state.md` — last-known session state, local only (gitignored); read on "resume scanrpaper prompt".
 - `crates/` — main system code, once it exists.
