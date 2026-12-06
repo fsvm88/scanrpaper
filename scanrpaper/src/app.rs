@@ -1904,7 +1904,10 @@ impl cosmic::Application for AppModel {
                         .title(fl!("export-dialog-title"))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
-                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Ok(response) => response
+                            .url()
+                            .and_then(|url| url.to_file_path().ok())
+                            .map(|path| with_default_extension(path, "pdf")),
                         Err(_) => None,
                     };
                     Message::ExportPathChosen(downsample_dpi, encrypt_password, path)
@@ -2478,7 +2481,10 @@ impl cosmic::Application for AppModel {
                         .title(fl!("export-dialog-title"))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
-                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Ok(response) => response
+                            .url()
+                            .and_then(|url| url.to_file_path().ok())
+                            .map(|path| with_default_extension(path, "djvu")),
                         Err(_) => None,
                     };
                     Message::ExportDjvuPathChosen(path)
@@ -2566,7 +2572,10 @@ impl cosmic::Application for AppModel {
                         .title(fl!("export-dialog-title"))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
-                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Ok(response) => response
+                            .url()
+                            .and_then(|url| url.to_file_path().ok())
+                            .map(|path| with_default_extension(path, extension)),
                         Err(_) => None,
                     };
                     Message::ExportImagesPathChosen(format, path)
@@ -2634,7 +2643,10 @@ impl cosmic::Application for AppModel {
                         .title(fl!("export-dialog-title"))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
-                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Ok(response) => response
+                            .url()
+                            .and_then(|url| url.to_file_path().ok())
+                            .map(|path| with_default_extension(path, "tiff")),
                         Err(_) => None,
                     };
                     Message::ExportTiffPathChosen(compression, path)
@@ -2691,7 +2703,10 @@ impl cosmic::Application for AppModel {
                         .title(fl!("export-dialog-title"))
                         .file_name(file_name);
                     let path = match dialog.save_file().await {
-                        Ok(response) => response.url().and_then(|url| url.to_file_path().ok()),
+                        Ok(response) => response
+                            .url()
+                            .and_then(|url| url.to_file_path().ok())
+                            .map(|path| with_default_extension(path, "txt")),
                         Err(_) => None,
                     };
                     Message::ExportTextPathChosen(path)
@@ -5981,6 +5996,34 @@ fn swap_resumable_session(
     }
 }
 
+/// Adds `.extension` to a save path whose name doesn't already end in it
+/// (case-insensitive; `.jpeg` counts as `jpg` and `.tif` as `tiff`), so a
+/// name typed without one ("receipt") still gets a usable file (log #52).
+/// If that longer name already exists, the path is returned unchanged:
+/// the file chooser's overwrite prompt only covered the name as typed, so
+/// appending must never replace a file the user wasn't asked about.
+fn with_default_extension(path: std::path::PathBuf, extension: &str) -> std::path::PathBuf {
+    let has_extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case(extension)
+                || (extension == "jpg" && ext.eq_ignore_ascii_case("jpeg"))
+                || (extension == "tiff" && ext.eq_ignore_ascii_case("tif"))
+        });
+    if has_extension {
+        return path;
+    }
+    let Some(name) = path.file_name() else {
+        return path;
+    };
+    let mut name = name.to_os_string();
+    name.push(".");
+    name.push(extension);
+    let candidate = path.with_file_name(name);
+    if candidate.exists() { path } else { candidate }
+}
+
 fn to_handle(image: &DynamicImage) -> widget::image::Handle {
     let rgba = image.to_rgba8();
     widget::image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
@@ -6981,5 +7024,54 @@ mod thumbnail_probe {
             (thumb.width(), thumb.height()),
             (THUMBNAIL_SIZE, THUMBNAIL_SIZE / 2)
         );
+    }
+}
+
+#[cfg(test)]
+mod default_extension_probe {
+    use super::with_default_extension;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_name_without_an_extension_gets_one() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("scanrpaper-ext-probe-missing");
+        assert_eq!(
+            with_default_extension(path, "pdf"),
+            dir.join("scanrpaper-ext-probe-missing.pdf")
+        );
+    }
+
+    #[test]
+    fn a_matching_extension_is_kept_whatever_its_case() {
+        for (name, ext) in [
+            ("a.PDF", "pdf"),
+            ("a.jpeg", "jpg"),
+            ("a.tif", "tiff"),
+            ("a.txt", "txt"),
+        ] {
+            assert_eq!(
+                with_default_extension(PathBuf::from(name), ext),
+                PathBuf::from(name)
+            );
+        }
+    }
+
+    #[test]
+    fn another_extension_gets_the_right_one_added() {
+        assert_eq!(
+            with_default_extension(PathBuf::from("/nonexistent-dir/report.v2"), "pdf"),
+            PathBuf::from("/nonexistent-dir/report.v2.pdf")
+        );
+    }
+
+    #[test]
+    fn an_existing_file_under_the_longer_name_is_never_targeted() {
+        let dir = std::env::temp_dir().join(format!("scanrpaper-ext-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("receipt.pdf"), b"keep me").unwrap();
+        let chosen = dir.join("receipt");
+        assert_eq!(with_default_extension(chosen.clone(), "pdf"), chosen);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
