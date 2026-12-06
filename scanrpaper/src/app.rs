@@ -2940,11 +2940,7 @@ impl AppModel {
     fn top_bar(&self) -> Element<'_, Message> {
         let space_s = cosmic::theme::spacing().space_s;
 
-        let device_names: Vec<String> = self
-            .devices
-            .iter()
-            .map(|d| format!("{} {}", d.vendor, d.model))
-            .collect();
+        let device_names = device_labels(&self.devices);
         let resolution_names: Vec<String> = self
             .capabilities
             .resolutions
@@ -3153,16 +3149,14 @@ impl AppModel {
         // outer-widget width dance as the Scan button for no extra
         // clarity; see `left_sidebar`'s scan-button comment.)
         let mut device_rows = widget::column::with_capacity(self.devices.len());
+        let labels = device_labels(&self.devices);
         if self.devices.is_empty() {
             device_rows = device_rows.push(widget::text::body(fl!("no-devices")));
         }
-        for (index, device) in self.devices.iter().enumerate() {
+        for (index, label) in labels.into_iter().enumerate() {
             device_rows = device_rows.push(
                 widget::row::with_capacity(2)
-                    .push(
-                        widget::text::body(format!("{} {}", device.vendor, device.model))
-                            .width(Length::Fill),
-                    )
+                    .push(widget::text::body(label).width(Length::Fill))
                     .push(
                         widget::button::suggested(fl!("setup-choose"))
                             .on_press_maybe((!self.busy).then_some(Message::SelectDevice(index))),
@@ -6035,6 +6029,28 @@ fn with_default_extension(path: std::path::PathBuf, extension: &str) -> std::pat
     if candidate.exists() { path } else { candidate }
 }
 
+/// "Vendor Model" for each device, with the SANE device name added in
+/// parentheses when two devices would otherwise read the same: one
+/// scanner reachable through two backends (USB and eSCL, say) or two
+/// units of one model were indistinguishable (log #52).
+fn device_labels(devices: &[crate::sane::DeviceInfo]) -> Vec<String> {
+    let plain: Vec<String> = devices
+        .iter()
+        .map(|d| format!("{} {}", d.vendor, d.model))
+        .collect();
+    plain
+        .iter()
+        .zip(devices)
+        .map(|(label, device)| {
+            if plain.iter().filter(|other| *other == label).count() > 1 {
+                format!("{label} ({})", device.name)
+            } else {
+                label.clone()
+            }
+        })
+        .collect()
+}
+
 fn to_handle(image: &DynamicImage) -> widget::image::Handle {
     let rgba = image.to_rgba8();
     widget::image::Handle::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
@@ -7084,5 +7100,48 @@ mod default_extension_probe {
         let chosen = dir.join("receipt");
         assert_eq!(with_default_extension(chosen.clone(), "pdf"), chosen);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod device_labels_probe {
+    use super::device_labels;
+    use crate::sane::DeviceInfo;
+
+    fn device(name: &str, vendor: &str, model: &str) -> DeviceInfo {
+        DeviceInfo {
+            name: name.into(),
+            vendor: vendor.into(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn distinct_devices_keep_plain_labels() {
+        let devices = [
+            device("test:0", "Noname", "frontend-tester"),
+            device("escl:x", "HP", "OfficeJet"),
+        ];
+        assert_eq!(
+            device_labels(&devices),
+            ["Noname frontend-tester", "HP OfficeJet"]
+        );
+    }
+
+    #[test]
+    fn devices_that_read_the_same_show_their_sane_names() {
+        let devices = [
+            device("test:0", "Noname", "frontend-tester"),
+            device("test:1", "Noname", "frontend-tester"),
+            device("escl:x", "HP", "OfficeJet"),
+        ];
+        assert_eq!(
+            device_labels(&devices),
+            [
+                "Noname frontend-tester (test:0)",
+                "Noname frontend-tester (test:1)",
+                "HP OfficeJet"
+            ]
+        );
     }
 }
