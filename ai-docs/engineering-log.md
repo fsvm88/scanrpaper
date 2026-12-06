@@ -490,3 +490,18 @@ A user-requested full-repo review (every module read; `./scripts/ci.sh` verified
 Also deferred explicitly rather than silently: M3 (async/incremental thumbnail pipeline; moving blank/dark statistics off the UI thread — `refresh_thumbnails` re-decodes every page per mutation, O(N)) — added to `roadmap.md`'s backlog; plus small review nits recorded in `.claude/session-state.md` (zero-size-crop guard, same-second session-dir collision, dir-fsync after manifest rename, untranslated "profile-device-not-found" literal, silent exit(1) on SANE-init failure, tokio "full" features).
 
 Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` all clean, **96 tests** (93 → 96, all three new ones in `add_page_naming_probe`). Code changes not UI-visible (no new panels/buttons); not screenshot-verified.
+
+## 48. Dependency refresh: libcosmic, printpdf 0.13, tiff 0.11, dirs 7, checkout v7
+
+**Status:** closed (2026-12-06) — commits a4733b2/93bc979/a0737e7/f331059/b004be1/117c667, not pushed
+
+User-requested "update the deps everywhere, make sure it builds". One gated commit per bump, each with `./scripts/ci.sh` green before committing:
+
+- **Compatible bumps** — tokio 1.54.1, open 5.4.5, rust-embed 8.14.0.
+- **libcosmic `1f8d878` → `93eb5d7`** (116 upstream commits). This was forced, not optional: the old pin no longer resolved at all, since it pulls the branch-tracked `dbus-settings-bindings` git dependency, which no longer contains `cosmic-settings-daemon`, so even a plain `cargo update` failed. Only three source breaks: upstream `a8fe59f` typed surface actions on their message (`cosmic::surface::Action<Message>`, routed via `cosmic::Action::Surface` instead of `cosmic::app::Action::Surface`), and taffy 0.15 turned alignment values into consts (`JustifyContent::CENTER`). **Not interactively re-checked** after the bump — dropdown popups (all `popup_dropdown` call sites go through `Message::Surface`) and the export button row's centering are the places to look.
+- **dirs 6 → 7** — Linux `data_dir()` unchanged (`$XDG_DATA_HOME`, else `~/.local/share`; read from the 7.0.0 source), so existing sessions stay where they are. Dedupes with cosmic-config's own dirs 7.
+- **tiff 0.9 → 0.11** — compression moved from a per-call generic to `TiffEncoder::with_compression(Compression::…)`, which collapses `write_tiff`'s 3×2 match to one. Deflate kept at level 6. 0.11.0 also fixes a short-write bug in the uncompressed encoder that could silently drop data.
+- **printpdf 0.7 → 0.13** — full API rewrite; see ADR 0003's 2026-12-06 amendment for the details. The one that matters most: **printpdf's default save options are lossy** (JPEG q0.85 for color, nearest-neighbour downscale over 2 MB). A naive port would have quietly degraded every color scan, and no existing test would have noticed: the shared fixture is small and grayscale. The new `pdf_lossless_probe` test (3.2 MB color page, pixel-exact `pdfimages -png` round trip) was confirmed to fail under the defaults before relying on it. The other two traps were `SetTextCursor` being a relative `Td`, so each word gets its own text object, and `save_writer` swallowing I/O errors, so we write the bytes ourselves. The PNG round-trip workaround is gone, along with the duplicate `image` 0.24/`tiff` 0.9 in the tree.
+- **CI** — `actions/checkout@v4` → `@v7`; `rust-cache@v2`/`rust-toolchain@stable` already current. libsane-rs was already at its upstream HEAD.
+
+Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` all clean, **110 tests** (109 → 110, the new lossless probe). Not run under `act`; UI not screenshot-verified after the libcosmic bump.
