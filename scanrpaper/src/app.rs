@@ -963,7 +963,13 @@ impl cosmic::Application for AppModel {
                     menu::Item::Button(fl!("debug-log"), None, MenuAction::DebugLog),
                 ],
             ),
-        )]);
+        )])
+        // Without these two, libcosmic draws the menu inside the window and
+        // a click on an item only closes the menu: the item's message never
+        // reaches `update` (seen hands-on, log #52). libcosmic's own
+        // `responsive_menu_bar` always passes both.
+        .on_surface_action(Message::Surface)
+        .window_id_maybe(self.core.main_window_id());
 
         vec![menu_bar.into()]
     }
