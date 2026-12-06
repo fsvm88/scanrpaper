@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use image::DynamicImage;
 use image::codecs::jpeg::JpegEncoder;
 use printpdf::{
-    BuiltinFont, Mm, Op, PdfDocument, PdfFontHandle, PdfPage, PdfParseErrorSeverity,
-    PdfSaveOptions, Point, Pt, RawImage, TextItem, TextRenderingMode, XObjectTransform,
+    BuiltinFont, Op, PdfDocument, PdfFontHandle, PdfPage, PdfParseErrorSeverity, PdfSaveOptions,
+    Point, Pt, RawImage, Rect, TextItem, TextRenderingMode, XObjectTransform,
 };
 use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
 
@@ -114,15 +114,21 @@ pub fn write_pdf(
     let mut pdf_pages = Vec::with_capacity(total);
     for (index, image) in pages.iter().enumerate() {
         let (effective_image, effective_dpi) = effective_image_and_dpi(image, dpi, downsample_dpi);
-        let (page_w_mm, page_h_mm) = page_size_mm(&effective_image, effective_dpi);
+        let (page_w_pt, page_h_pt) = page_size_pt(&effective_image, effective_dpi);
         let image_id = doc.add_image(&to_raw_image(effective_image)?);
-        // printpdf sizes the placed image as `pixels * 72 / dpi` pt
-        // (`XObjectTransform::get_ctms`), the same pixels/DPI invariant
-        // `page_size_mm` uses — so the image exactly fills its page.
+        // The image is scaled to the page size ourselves rather than via
+        // `dpi`: printpdf's own pixel->pt conversion (`Px::into_pt`) goes
+        // through millimetres and lands a few 1e-5 pt off (900px @ 300dpi
+        // -> 216.00002pt), so renderers at native DPI round the page up
+        // by a pixel. With `no_auto_scale`, PDF's unit image square is
+        // scaled by exactly `scale_x`/`scale_y` — the same numbers as the
+        // page box, so the image fills its page exactly.
         let mut ops = vec![Op::UseXobject {
             id: image_id,
             transform: XObjectTransform {
-                dpi: Some(effective_dpi),
+                no_auto_scale: true,
+                scale_x: Some(page_w_pt),
+                scale_y: Some(page_h_pt),
                 ..Default::default()
             },
         }];
@@ -130,9 +136,17 @@ pub fn write_pdf(
         // ops actually select it, so a plain image-only export (the
         // overwhelming common case) gets no unused font object.
         if let Some(words) = stored_text_layers.get(index).and_then(Option::as_ref) {
-            push_invisible_text(&mut ops, words, dpi, page_h_mm);
+            push_invisible_text(&mut ops, words, dpi, page_h_pt);
         }
-        pdf_pages.push(PdfPage::new(Mm(page_w_mm), Mm(page_h_mm), ops));
+        // Boxes set in points directly: `PdfPage::new` takes `Mm`, and the
+        // mm round-trip has the same few-1e-5-pt error as above.
+        let page_box = Rect::from_wh(Pt(page_w_pt), Pt(page_h_pt));
+        pdf_pages.push(PdfPage {
+            media_box: page_box.clone(),
+            trim_box: page_box.clone(),
+            crop_box: page_box,
+            ops,
+        });
         on_progress((index + 1) as f32 / total as f32);
     }
     doc.with_pages(pdf_pages);
@@ -201,7 +215,7 @@ fn to_raw_image(image: std::borrow::Cow<'_, DynamicImage>) -> Result<RawImage, E
 /// pixel space regardless of whether this particular page ended up
 /// downsampled for export (downsampling shrinks pixels but keeps the
 /// physical page size, so word positions converted via the original `dpi`
-/// still land in the right place in mm). Font size is derived from each
+/// still land in the right place in points). Font size is derived from each
 /// word's own box height, not a fixed value — an approximation of true
 /// glyph metrics (this is invisible text; only search/copy positioning is
 /// affected, not appearance), same spirit as `ocrmypdf`'s own "sandwich"
@@ -215,9 +229,8 @@ fn push_invisible_text(
     ops: &mut Vec<Op>,
     words: &[crate::document::TextWord],
     dpi: f32,
-    page_h_mm: f32,
+    page_h_pt: f32,
 ) {
-    const MM_PER_INCH: f32 = 25.4;
     const POINTS_PER_INCH: f32 = 72.0;
 
     ops.push(Op::SaveGraphicsState);
@@ -225,9 +238,9 @@ fn push_invisible_text(
         if word.text.is_empty() {
             continue;
         }
-        let x_mm = word.x as f32 / dpi * MM_PER_INCH;
-        let y_mm_from_top = (word.y + word.height) as f32 / dpi * MM_PER_INCH;
-        let y_mm = (page_h_mm - y_mm_from_top).max(0.0);
+        let x_pt = word.x as f32 / dpi * POINTS_PER_INCH;
+        let y_pt_from_top = (word.y + word.height) as f32 / dpi * POINTS_PER_INCH;
+        let y_pt = (page_h_pt - y_pt_from_top).max(0.0);
 
         // Font size from box height alone can render *wider* than the
         // box — Helvetica's average glyph width is roughly 0.6x its
@@ -255,7 +268,10 @@ fn push_invisible_text(
                 size: Pt(font_size_pt),
             },
             Op::SetTextCursor {
-                pos: Point::new(Mm(x_mm), Mm(y_mm)),
+                pos: Point {
+                    x: Pt(x_pt),
+                    y: Pt(y_pt),
+                },
             },
             Op::ShowText {
                 items: vec![TextItem::Text(word.text.clone())],
@@ -335,11 +351,13 @@ fn effective_image_and_dpi<'a>(
     }
 }
 
-fn page_size_mm(image: &DynamicImage, dpi: f32) -> (f32, f32) {
-    const MM_PER_INCH: f32 = 25.4;
+/// Page size in points, `pixels * 72 / dpi` — used for both the page boxes
+/// and the image's scale in `write_pdf`, so the two always agree exactly.
+fn page_size_pt(image: &DynamicImage, dpi: f32) -> (f32, f32) {
+    const POINTS_PER_INCH: f32 = 72.0;
     (
-        image.width() as f32 / dpi * MM_PER_INCH,
-        image.height() as f32 / dpi * MM_PER_INCH,
+        image.width() as f32 * POINTS_PER_INCH / dpi,
+        image.height() as f32 * POINTS_PER_INCH / dpi,
     )
 }
 
@@ -455,6 +473,57 @@ mod invisible_text_probe {
             text.contains("XCORRECTEDX"),
             "expected the stored word to be extractable, got {text:?}"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Non-ASCII words (accents, `€`) are everyday content on the
+    /// documents this tool scans, and the builtin Helvetica path has to
+    /// map them into its single-byte encoding — `pdftotext` must read
+    /// each one back exactly, not as mojibake or with characters dropped.
+    #[test]
+    fn non_ascii_words_round_trip_exactly() {
+        let path = std::env::temp_dir().join(format!(
+            "scanrpaper-invisible-text-non-ascii-test-{}.pdf",
+            std::process::id()
+        ));
+        let texts = ["perché", "città", "€1.234,00", "Größe"];
+        let words: Vec<TextWord> = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| TextWord {
+                text: (*text).to_string(),
+                x: 20,
+                y: 20 + index as u32 * 80,
+                width: 300,
+                height: 60,
+                confidence: 99.0,
+            })
+            .collect();
+
+        write_pdf(
+            &[fixture()],
+            300.0,
+            None,
+            &path,
+            &super::DocumentMetadata::default(),
+            &[Some(words)],
+            &mut |_| {},
+        )
+        .expect("write_pdf");
+
+        let output = std::process::Command::new("pdftotext")
+            .arg(&path)
+            .arg("-")
+            .output()
+            .expect("run pdftotext");
+        let text = String::from_utf8_lossy(&output.stdout);
+        for expected in texts {
+            assert!(
+                text.contains(expected),
+                "expected {expected:?} to round-trip, got {text:?}"
+            );
+        }
 
         let _ = std::fs::remove_file(&path);
     }
@@ -669,6 +738,60 @@ mod pdf_lossless_probe {
             extracted.to_rgb8() == page.to_rgb8(),
             "embedded pixels differ from the source page"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Placement: rendered at the export DPI, the page must be exactly the
+    /// source's pixel size and the image must fill it edge to edge. A
+    /// solid color page makes any white margin (mis-scaled or rounded-up
+    /// page box) show up on the outermost rows/columns. 150 dpi, not 300,
+    /// so a non-default DPI is exercised too.
+    #[test]
+    fn the_image_fills_its_page_exactly() {
+        const COLOR: [u8; 3] = [200, 40, 30];
+        let page = DynamicImage::ImageRgb8(RgbImage::from_pixel(600, 450, image::Rgb(COLOR)));
+        let dir = std::env::temp_dir().join(format!(
+            "scanrpaper-pdf-placement-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pdf_path = dir.join("page.pdf");
+
+        write_pdf(
+            std::slice::from_ref(&page),
+            150.0,
+            None,
+            &pdf_path,
+            &DocumentMetadata::default(),
+            &[],
+            &mut |_| {},
+        )
+        .expect("write_pdf");
+
+        let status = Command::new("pdftoppm")
+            .args(["-r", "150", "-png", "-singlefile"])
+            .arg(&pdf_path)
+            .arg(dir.join("rendered"))
+            .status()
+            .expect("run pdftoppm");
+        assert!(status.success());
+        let rendered = image::open(dir.join("rendered.png"))
+            .expect("open rendered page")
+            .to_rgb8();
+        assert_eq!(rendered.dimensions(), (600, 450), "page size off");
+
+        let (w, h) = rendered.dimensions();
+        let edges = (0..w)
+            .flat_map(|x| [(x, 0), (x, h - 1)])
+            .chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
+        for (x, y) in edges {
+            let pixel = rendered.get_pixel(x, y).0;
+            assert!(
+                pixel.iter().zip(COLOR).all(|(a, b)| a.abs_diff(b) <= 8),
+                "edge pixel ({x}, {y}) is {pixel:?}, expected ~{COLOR:?}"
+            );
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }
