@@ -2704,6 +2704,17 @@ const ZOOM_MIN: f32 = 0.1;
 /// too large to upload on lower-end hardware.
 const ZOOM_MAX: f32 = 2.0;
 
+/// The width to give the preview's content so a page narrower than the
+/// pane can be centered in it: the pane width (less a pixel of float
+/// slack, as in `fit_scale`) or the content's own width, whichever is
+/// larger. `None` for an unbounded layout pass, where there is no pane
+/// width to center in.
+fn centered_width(available: f32, content: f32) -> Option<f32> {
+    available
+        .is_finite()
+        .then(|| (available - 1.0).max(content))
+}
+
 /// The "Fit" zoom: the largest scale at which a `base` (width, height)
 /// pixel image fits entirely inside `available` — both dimensions, not
 /// just width — after `padding` on every side, clamped to the zoom range.
@@ -2769,8 +2780,23 @@ mod suggestion_matches_probe {
 
 #[cfg(test)]
 mod fit_scale_probe {
-    use super::{PREVIEW_WIDTH, ZOOM_MAX, ZOOM_MIN, fit_scale};
+    use super::{PREVIEW_WIDTH, ZOOM_MAX, ZOOM_MIN, centered_width, fit_scale};
     use cosmic::iced::Size;
+
+    #[test]
+    fn a_narrow_page_is_widened_to_the_pane_for_centering() {
+        assert_eq!(centered_width(1000.0, 400.0), Some(999.0));
+    }
+
+    #[test]
+    fn a_page_wider_than_the_pane_keeps_its_width() {
+        assert_eq!(centered_width(1000.0, 2400.0), Some(2400.0));
+    }
+
+    #[test]
+    fn an_unbounded_pane_does_not_center() {
+        assert_eq!(centered_width(f32::INFINITY, 400.0), None);
+    }
 
     #[test]
     fn a_tall_page_is_limited_by_height() {
@@ -3156,11 +3182,14 @@ impl AppModel {
                                 .width(Length::Fixed(THUMBNAIL_SIZE as f32))
                                 .height(Length::Fixed(THUMBNAIL_SIZE as f32)),
                         )
-                        .class(if is_selected {
-                            cosmic::theme::Button::Suggested
-                        } else {
-                            cosmic::theme::Button::Standard
-                        })
+                        // `Image`, not `Suggested`/`Standard`: those are
+                        // pill-shaped (radius_xl), which on a square
+                        // thumbnail draws a round accent blob over the
+                        // page. `Image` has small corners and marks the
+                        // selected page with an accent border instead.
+                        .class(cosmic::theme::Button::Image)
+                        .selected(is_selected)
+                        .padding(space_xxs)
                         .on_press(Message::SelectPage(index)),
                     )
                     .spacing(space_s)
@@ -3247,6 +3276,8 @@ impl AppModel {
     /// `widget::responsive`, used to resolve the "Fit" zoom.
     fn image_area(&self, available: cosmic::iced::Size, space_s: u16) -> Element<'_, Message> {
         let mut image_area = widget::column::with_capacity(1).padding(space_s);
+        // The displayed page width, padding included, once known.
+        let mut content_width = None;
 
         if let Some(handle) = &self.preview {
             let index = self.selected_page.unwrap_or(0);
@@ -3292,6 +3323,7 @@ impl AppModel {
                         .min(max.saturating_sub(1).max(1));
                     (self.split_direction, position)
                 });
+                content_width = Some(base_w as f32 * scale + 2.0 * f32::from(space_s));
                 // While a crop drag is live its rect renders instead of
                 // the committed crop; the drag handlers themselves only
                 // attach while the crop panel is open.
@@ -3313,6 +3345,18 @@ impl AppModel {
         } else {
             image_area = image_area.push(widget::text::body(fl!("no-page-selected")));
         }
+
+        // A two-way scrollable lays its content out from the left edge, so
+        // a page narrower than the pane sat flush left. Widening the
+        // content to the pane and centering inside it fixes that; a page
+        // wider than the pane keeps its own width and scrolls as before.
+        let image_area = match content_width.and_then(|w| centered_width(available.width, w)) {
+            Some(width) => widget::container(image_area)
+                .width(Length::Fixed(width))
+                .align_x(Horizontal::Center)
+                .into(),
+            None => Element::from(image_area),
+        };
 
         widget::container(
             widget::scrollable(image_area)
@@ -5390,10 +5434,16 @@ fn preview_toolbar(
         // In Fit mode the label says so rather than showing a percentage:
         // the fit scale is only known at layout time, after this toolbar
         // is built, so a number here would lag a resize by one frame.
-        .push(widget::text::body(match zoom {
-            Some(scale) => format!("{:.0}%", scale * 100.0),
-            None => fl!("zoom-fit"),
-        }))
+        // Fixed width, centered, so the buttons on either side don't
+        // shift as the label changes between "Fit", "50%" and "400%".
+        .push(
+            widget::text::body(match zoom {
+                Some(scale) => format!("{:.0}%", scale * 100.0),
+                None => fl!("zoom-fit"),
+            })
+            .width(Length::Fixed(48.0))
+            .align_x(Horizontal::Center),
+        )
         .push(sized("zoom-in-symbolic", fl!("zoom-in")).on_press(Message::ZoomIn))
         .push(sized("zoom-fit-best-symbolic", fl!("zoom-fit")).on_press(Message::ZoomFit))
         .push(

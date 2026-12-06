@@ -508,10 +508,24 @@ Verified: `cargo fmt`/`clippy -D warnings`/`build`/`test` all clean, **112 tests
 
 ## 49. Fix: "Fit" zoom never fit; metadata fields lost focus while typing
 
-**Status:** fixed in code (2026-12-06), CI green. **Not yet interactively verified.** Both bugs were user-reported.
+**Status:** fixed (2026-12-06), CI green, **verified interactively** the same day (see the end of this entry). Both bugs were user-reported.
 
 **Fit / default zoom.** `zoom: None` ("Fit", also the default) scaled every page to a fixed 500 px width (`PREVIEW_WIDTH`) and never looked at the pane, so neither the default view nor the Fit button fitted anything. The preview is now built inside `widget::responsive`, which passes the pane's real size during layout. The new `fit_scale` picks the largest scale that fits **both** width and height (minus padding, with 1 px of slack, clamped to `ZOOM_MIN..ZOOM_MAX`), and is unit-tested in `fit_scale_probe`. The scale actually used is kept in `AppModel::last_fit_scale` (a `Cell`, since layout only has `&self`), so Zoom In/Out step from what's on screen. In Fit mode the toolbar reads "Fit" instead of a percentage: the fit scale is only known after the toolbar is built, so a number there would lag a resize. Crop-drag coordinates were already converted with the rendered scale inside the view, so they need no change.
 
 **Focus loss in the PDF/DjVu metadata fields.** `text_input_with_suggestions` returned a bare `text_input` when no history entry matched, and a `column[text_input, dropdown]` when one did. iced (and libcosmic's `text_input`, whose focus lives in its tree state) matches state to widgets by position and type. So the first typed letter, and every time a match appeared or disappeared, put a different widget at that position, and the input's state, focus included, was dropped. The tree now always has the same shape, `column[text_input, slot]`, with the slot holding either the dropdown or an empty `Space`. The matching logic was split out into `suggestion_matches` (tested in `suggestion_matches_probe`). The suggestions popup appearing to have stopped working is believed to be the same bug, since the row kept vanishing along with focus; the popup's parent id (`Id::RESERVED`) is still libcosmic's main window id at `93eb5d7`.
 
-Verified: `./scripts/ci.sh` clean, **121 tests** (112 → 121). Still needs hands-on checks: Fit at different window sizes and with sidebars changing; typing continuously into Title, Author, Subject and Keywords with and without history; picking a suggestion from the popup.
+Verified: `./scripts/ci.sh` clean, **121 tests** (112 → 121).
+
+**Hands-on pass (same day), with three follow-up fixes.** The app was driven with `ydotool` against the SANE test backend, resuming a real one-page session, at 1600×1000 and maximized on a 4K display at 125 % scale.
+- Confirmed: Fit fills the pane and refits on maximize. Zoom In then the Fit button returns to the fit. All four metadata fields take continuous typing, including prefixes that make the Suggestions row appear and disappear. The Suggestions popup opens and picking an entry fills the field.
+- Fixed: a page narrower than the pane sat flush left. This predates #49: a two-way scrollable lays its content out from the left. Now, when the pane width is known (`responsive`), the content is widened to it and centered (`centered_width`, 3 tests in `fit_scale_probe`).
+- Fixed: the selected thumbnail drew a round accent blob over the page, because `Button::Suggested` is pill-shaped (`radius_xl`) and the thumbnail is square. It now uses `Button::Image` with `.selected()`, which gives small corners and an accent border.
+- Fixed: the zoom buttons shifted a few pixels as the label changed between "Fit" and "50%". The label now has a fixed width.
+
+`./scripts/ci.sh` clean, **124 tests**.
+
+**Driving the app with ydotool on COSMIC** (for next time):
+- Start the daemon with `systemctl --user start ydotool`.
+- Absolute moves need flat pointer acceleration. Set `profile: Some(Flat), speed: 0.0` in `~/.config/cosmic/com.system76.CosmicComp/v1/input_default`, and restore the file afterwards.
+- With flat acceleration, ydotool units are logical pixels, so screenshot pixels ÷ 1.25 at 125 % scale.
+- Keystrokes go to whatever window is focused, so check focus in a screenshot before typing.
