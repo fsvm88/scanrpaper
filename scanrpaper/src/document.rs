@@ -710,6 +710,7 @@ pub fn delete_session(session_dir: &Path) -> io::Result<()> {
 }
 
 /// How many resumable sessions `cap_resumable_sessions` keeps around.
+/// Deliberately small: sessions are temporary, not storage (ADR 0007).
 pub const MAX_RESUMABLE_SESSIONS: usize = 5;
 
 /// Keeps at most `MAX_RESUMABLE_SESSIONS` entries in `sessions` (assumed

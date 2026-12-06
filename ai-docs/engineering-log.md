@@ -682,5 +682,7 @@ Tests in `pdf_encrypt_probe`:
 - **Paper sizes:** "Edit paper sizes…" shows whenever the device has a scan area, even if no paper size fits (retested).
 - **File chooser title:** found during the retest: it said "Export document as PDF" for every format. It now names the format. That one is not retested hands-on; it's a string change.
 
-**Still open:** the long resolution list (a spin box would match gscan2pdf), and `cap_resumable_sessions` deleting unexported sessions past 5.
+**Follow-up decisions (user, same day):**
+- **Resolution list:** a range scanner now gets only the standard resolutions inside its range and on its grid (its two ends if none fits). No number field for now. ADR 0006.
+- **Session cap:** deleting sessions past 5, exported or not, is intended: sessions are temporary, not storage. ADR 0007.
 
