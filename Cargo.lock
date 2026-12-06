@@ -994,7 +994,7 @@ dependencies = [
  "atomicwrites",
  "cosmic-config-derive 1.0.0 (git+https://github.com/pop-os/libcosmic.git?rev=93eb5d71aa748795465b2ec2e8f3f2f845c967ae)",
  "cosmic-settings-daemon-zbus",
- "dirs 7.0.0",
+ "dirs",
  "futures-util",
  "iced_futures 0.14.0 (git+https://github.com/pop-os/libcosmic.git?rev=93eb5d71aa748795465b2ec2e8f3f2f845c967ae)",
  "known-folders",
@@ -1014,7 +1014,7 @@ source = "git+https://github.com/pop-os/libcosmic#93eb5d71aa748795465b2ec2e8f3f2
 dependencies = [
  "atomicwrites",
  "cosmic-config-derive 1.0.0 (git+https://github.com/pop-os/libcosmic)",
- "dirs 7.0.0",
+ "dirs",
  "iced_futures 0.14.0 (git+https://github.com/pop-os/libcosmic)",
  "known-folders",
  "notify",
@@ -1143,7 +1143,7 @@ dependencies = [
  "almost",
  "configparser",
  "cosmic-config 1.0.0 (git+https://github.com/pop-os/libcosmic.git?rev=93eb5d71aa748795465b2ec2e8f3f2f845c967ae)",
- "dirs 7.0.0",
+ "dirs",
  "hex_color",
  "iced_core 0.14.0 (git+https://github.com/pop-os/libcosmic.git?rev=93eb5d71aa748795465b2ec2e8f3f2f845c967ae)",
  "palette",
@@ -1345,15 +1345,6 @@ dependencies = [
 
 [[package]]
 name = "dirs"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
-dependencies = [
- "dirs-sys",
-]
-
-[[package]]
-name = "dirs"
 version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
@@ -1370,7 +1361,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4766,7 +4757,7 @@ name = "scanrpaper"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "dirs 6.0.0",
+ "dirs",
  "futures",
  "i18n-embed",
  "i18n-embed-fl",
