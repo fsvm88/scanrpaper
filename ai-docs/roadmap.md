@@ -173,7 +173,7 @@ blocked (ADF: no hardware; canvas overlay: no click-testing) or tracked in
   screenshot/click-verified.
 - Removed (was ✅): cut/copy/paste in-app clipboard — landed per
   `engineering-log.md` #42 (`Document::paste_pages`, `AppModel::clipboard`)
-  and removed again later the same phase by commit 5a01128, per explicit
+  and removed again later the same phase by commit 471634d, per explicit
   user direction: move-up/move-down reordering covers the same ground.
   Deliberate out-of-scope call, not a regression — see the correction in
   `gaps.md` #9.
@@ -214,7 +214,7 @@ blocked (ADF: no hardware; canvas overlay: no click-testing) or tracked in
   tested, test proven to fail against the old naming), made thumbnails
   stay index-aligned when a page image fails to load (placeholder instead
   of silent drop), and reconciled docs that still claimed cut/copy/paste
-  shipped after commit 5a01128 deliberately removed it — see
+  shipped after commit 471634d deliberately removed it — see
   `engineering-log.md` #47. 93 → 96 tests.
 
 **Backlog** (ordered, not all committed to — re-prioritize as needed):
