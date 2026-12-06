@@ -604,7 +604,7 @@ pub enum CropDrag {
 /// Messages emitted by the application and its widgets.
 #[derive(Debug, Clone)]
 pub enum Message {
-    Surface(cosmic::surface::Action),
+    Surface(cosmic::surface::Action<Message>),
     LaunchUrl(String),
     ToggleContextPage(ContextPage),
     UpdateConfig(Config),
@@ -2683,9 +2683,7 @@ impl cosmic::Application for AppModel {
                 }
             }
             Message::Surface(action) => {
-                return cosmic::task::message(cosmic::Action::Cosmic(
-                    cosmic::app::Action::Surface(action),
-                ));
+                return cosmic::task::message(cosmic::Action::Surface(action));
             }
         }
         Task::none()
@@ -3423,7 +3421,7 @@ impl AppModel {
             .row_spacing(space_s)
             .column_spacing(space_s)
             .width(Length::Fill)
-            .justify_content(widget::JustifyContent::Center);
+            .justify_content(widget::JustifyContent::CENTER);
 
         // Vertical-only, not `Direction::Both`: a scrollable with horizontal
         // scrolling enabled hands its content an *unbounded* width limit

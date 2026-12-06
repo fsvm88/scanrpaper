@@ -33,7 +33,7 @@ xdgen = "0.1"
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
-rev = "1f8d8786940cc6db59d412153c5a03f69a20375c"
+rev = "93eb5d71aa748795465b2ec2e8f3f2f845c967ae"
 # See https://github.com/pop-os/libcosmic/blob/master/Cargo.toml for available features.
 # Remove features if not needed.
 features = [
